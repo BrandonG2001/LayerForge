@@ -2,7 +2,7 @@
 
 LayerForge is a 3D print slicer written in Rust, with features modelled on Creality Print. It turns STL, 3MF, OBJ and STEP models into G-code for Creality printers.
 
-**Status:** Phase 1 (geometry and model I/O). Models load and report their size, volume and mesh health; nothing slices yet. The [roadmap](https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt) has the full plan.
+**Status:** Phase 2 (slicing). Models load, repair and cut; they slice into layers whose regions are sorted into top, bottom, bridge, solid and sparse surfaces, with overhangs marked. No toolpaths or G-code yet. The [roadmap](https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt) has the full plan.
 
 ## Platforms
 

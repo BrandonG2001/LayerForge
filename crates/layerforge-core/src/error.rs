@@ -78,4 +78,10 @@ pub enum CoreError {
         /// The rejected cusp height in millimetres.
         value_mm: f64,
     },
+    /// The overhang angle is not between 0 and 90 degrees.
+    #[error("overhang angle {value_deg} degrees must be between 0 and 90")]
+    InvalidOverhangAngle {
+        /// The rejected angle in degrees.
+        value_deg: f64,
+    },
 }

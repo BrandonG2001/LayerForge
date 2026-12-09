@@ -8,6 +8,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Region detection: `classify_layers` sorts each layer into top, bottom,
+  bridge, internal solid and sparse surfaces in parallel, using the top and
+  bottom shell layer counts and thicknesses, and marks overhangs steeper
+  than a given angle. 550 layers of a 1M-triangle model take about 210 ms.
+- `intersection` and `offset` (miter or round joins) for regions.
+- `layerforge slice` reads the project's shell settings (else Creality's
+  defaults), prints the area of each surface kind, and colours the SVG by
+  surface, with overhangs outlined.
 - Slicing (Phase 2): `fixed_layers` and `adaptive_layers` (cusp-height
   method) plan layers; `slice_mesh` intersects each layer's plane with the
   mesh and chains the crossings into closed loops in parallel; `slice_object`
