@@ -21,4 +21,5 @@ shared doc: https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt. Tick items there 
 - [x] Phase 1: core math types (glam + Coord), indexed triangle mesh, STL import, transforms
 - [x] Phase 1: face adjacency map, 3MF import/export, OBJ import, split into parts
 - [ ] Phase 1: Creality Print 3MF project metadata (needs sample project files)
-- [ ] Phase 1: mesh repair, plane cut, STEP import (evaluate libraries first)
+- [x] Phase 1: mesh repair (self-intersections handled at slice time), plane cut
+- [ ] Phase 1: STEP import (evaluate libraries first)

@@ -57,6 +57,9 @@ pub enum CoreError {
         /// Number of triangles in the mesh.
         triangle_count: usize,
     },
+    /// A plane or direction was given with a zero-length or non-finite normal.
+    #[error("normal vector has zero length or is not finite")]
+    ZeroLengthNormal,
     /// A triangle has zero area, so it has no normal.
     #[error("triangle {triangle} has zero area")]
     DegenerateTriangle {

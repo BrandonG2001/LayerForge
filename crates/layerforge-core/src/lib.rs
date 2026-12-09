@@ -5,9 +5,12 @@
 //! polygon clipping and offsetting are exact and repeatable.
 
 mod coord;
+mod cut;
 mod error;
 mod mesh;
 mod model;
+mod polygon;
+mod repair;
 
 // `pub use` re-exports items so callers write `layerforge_core::Coord`
 // instead of `layerforge_core::coord::Coord` (like `from .coord import Coord`
@@ -18,3 +21,4 @@ pub use error::CoreError;
 pub use glam;
 pub use mesh::{Aabb, EdgeReport, FaceAdjacency, TriangleMesh};
 pub use model::{Model, ModelObject};
+pub use repair::RepairReport;

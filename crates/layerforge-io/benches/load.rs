@@ -1,10 +1,10 @@
 //! Load-path benchmarks on a 1M-triangle model: STL and 3MF read and write,
-//! then the mesh checks run on every load.
+//! the mesh checks run on every load, and repair and cut.
 
 use std::hint::black_box;
 use std::io::Cursor;
 
-use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use layerforge_core::glam::Vec3;
 use layerforge_core::{Model, ModelObject, TriangleMesh};
 use layerforge_io::{parse_3mf, parse_stl, write_3mf, write_binary_stl};
@@ -90,6 +90,17 @@ fn bench_load(criterion: &mut Criterion) {
     });
     group.bench_function("edge_report", |bencher| {
         bencher.iter(|| black_box(&mesh).edge_report());
+    });
+    // The sheet's open rim is one 3000-edge hole, so this also times hole filling.
+    group.bench_function("repair", |bencher| {
+        bencher.iter_batched(
+            || mesh.clone(),
+            |mut copy| copy.repair(),
+            BatchSize::LargeInput,
+        );
+    });
+    group.bench_function("cut_by_plane", |bencher| {
+        bencher.iter(|| black_box(&mesh).cut_by_plane(Vec3::new(0.0, 0.0, 1.0), Vec3::Z));
     });
     group.finish();
 }

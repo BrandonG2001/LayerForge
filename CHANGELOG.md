@@ -8,6 +8,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Mesh repair (`TriangleMesh::repair`): removes degenerate and duplicate
+  triangles, makes winding consistent, fills holes (ear clipping, including
+  non-planar and nested rims), and turns inside-out shells right way out.
+  Self-intersections are left for the slicer, which unions layer outlines.
+- Plane cut (`TriangleMesh::cut_by_plane`): splits a mesh into two closed
+  halves with capped cut faces, including caps with holes.
+- `write_model` saves a model as 3MF (objects kept) or STL (objects merged).
+- `layerforge repair <in> <out>` and `layerforge cut <in> --height <mm> <out>`.
+- Benchmarks for repair and plane cut.
 - 3MF import (core spec plus Production-extension part references, units,
   nested components and transforms; vertex and triangle lists parse in
   parallel) and 3MF export.
