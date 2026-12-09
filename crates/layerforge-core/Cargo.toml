@@ -1,0 +1,23 @@
+[package]
+name = "layerforge-core"
+description = "Core geometry types for the LayerForge slicer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+# `harness = false` lets Criterion supply its own `main` instead of libtest's.
+[[bench]]
+name = "coord"
+harness = false
+
+[lints]
+workspace = true

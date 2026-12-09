@@ -1,0 +1,25 @@
+[package]
+name = "layerforge-cli"
+description = "Command-line interface for the LayerForge slicer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+# The executable is `layerforge`, not `layerforge-cli`.
+[[bin]]
+name = "layerforge"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+
+# Build scripts (build.rs) run on the build machine before compiling the crate.
+# winresource embeds the icon into Windows executables.
+[build-dependencies]
+winresource.workspace = true
+
+[lints]
+workspace = true

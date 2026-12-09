@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=LayerForge
+Comment=3D print slicer
+Exec=layerforge %F
+Icon=layerforge
+Terminal=false
+Categories=Graphics;3DGraphics;Engineering;
+MimeType=model/stl;model/3mf;model/obj;

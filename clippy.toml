@@ -1,0 +1,2 @@
+# ".." keeps clippy's default list and adds the project name.
+doc-valid-idents = ["LayerForge", ".."]
