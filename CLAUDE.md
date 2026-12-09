@@ -24,3 +24,7 @@ shared doc: https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt. Tick items there 
       project settings; read and write)
 - [x] Phase 1: mesh repair (self-intersections handled at slice time), plane cut
 - [x] Phase 1: STEP import (truck; assembly placements not applied yet)
+- [x] Phase 2: clipping library chosen (clipper2-rust), ExPolygon, fixed and adaptive layers,
+      parallel slicing into regions, negative volumes, `slice` command with SVG preview
+- [ ] Phase 2: offsetting, region detection (top, bottom, internal, bridges, overhangs)
+- [ ] Phase 2: modifier meshes and per-region setting overrides

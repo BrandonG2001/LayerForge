@@ -1,6 +1,9 @@
 //! `layerforge` command-line entry point.
 
+mod slice;
+
 use std::fmt::Write as _;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -44,6 +47,9 @@ enum Command {
         /// Where to save the pieces (.3mf keeps them as separate objects).
         output: PathBuf,
     },
+    /// Slice every object into layers, summarise them and optionally draw
+    /// one layer as SVG.
+    Slice(slice::SliceArgs),
 }
 
 /// Parse the command line and run the chosen subcommand.
@@ -73,6 +79,14 @@ fn main() -> Result<()> {
                 model.objects.len(),
                 output.display()
             )
+        }
+        Command::Slice(args) => {
+            let slices = slice::slice_model(&load(&args.input)?, &args)?;
+            if let Some(path) = &args.svg {
+                fs::write(path, slice::layer_svg(&slices, args.svg_z)?)
+                    .with_context(|| format!("could not write {}", path.display()))?;
+            }
+            slice::describe_slices(&slices)
         }
     };
     print!("{report}");
@@ -280,6 +294,11 @@ mod tests {
     fn tetrahedron(triangles: &[[u32; 3]]) -> TriangleMesh {
         let vertices = vec![Vec3::ZERO, Vec3::X * 6.0, Vec3::Y * 6.0, Vec3::Z * 6.0];
         TriangleMesh::new(vertices, triangles.to_vec()).expect("valid tetrahedron")
+    }
+
+    /// A one-object model holding a closed 6 mm tetrahedron named `tet`.
+    pub(crate) fn tetrahedron_model() -> Model {
+        model(tetrahedron(&CLOSED))
     }
 
     fn model(mesh: TriangleMesh) -> Model {

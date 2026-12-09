@@ -66,4 +66,16 @@ pub enum CoreError {
         /// Index of the degenerate triangle.
         triangle: usize,
     },
+    /// A layer height (or layer-height limit) is not positive.
+    #[error("layer height {value_mm} mm must be greater than zero")]
+    InvalidLayerHeight {
+        /// The rejected height in millimetres.
+        value_mm: f64,
+    },
+    /// The adaptive-layer cusp height is not a positive finite number.
+    #[error("cusp height {value_mm} mm must be a positive finite number")]
+    InvalidCuspHeight {
+        /// The rejected cusp height in millimetres.
+        value_mm: f64,
+    },
 }

@@ -7,18 +7,24 @@
 mod coord;
 mod cut;
 mod error;
+mod expolygon;
 mod mesh;
 mod model;
 mod polygon;
 mod repair;
+mod slice;
 
 // `pub use` re-exports items so callers write `layerforge_core::Coord`
 // instead of `layerforge_core::coord::Coord` (like `from .coord import Coord`
 // in a package's `__init__.py`).
 pub use coord::{Coord, MAX_ABS_MM, Point2, UNITS_PER_MM};
 pub use error::CoreError;
+pub use expolygon::{ExPolygon, Polygon, difference, union, union_each};
 /// Re-exported so every crate uses the same `glam` version as the mesh API.
 pub use glam;
 pub use mesh::{Aabb, EdgeReport, FaceAdjacency, TriangleMesh};
 pub use model::{Model, ModelObject, ObjectPart, PartKind, Plate, SettingValue, Settings};
 pub use repair::RepairReport;
+pub use slice::{
+    AdaptiveLayerSettings, Layer, adaptive_layers, fixed_layers, slice_mesh, slice_object,
+};

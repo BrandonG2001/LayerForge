@@ -289,6 +289,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
+name = "clipper2-rust"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ee7a7e462a45c08525ead258b22ac14f663e48ce9a7250d2a92fdc79655c1e8"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "colorchoice"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -647,6 +656,7 @@ dependencies = [
 name = "layerforge-core"
 version = "0.1.0"
 dependencies = [
+ "clipper2-rust",
  "criterion",
  "earcut",
  "glam",
