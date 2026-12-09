@@ -10,6 +10,7 @@ mod error;
 mod expolygon;
 mod mesh;
 mod model;
+mod overrides;
 mod polygon;
 mod regions;
 mod repair;
@@ -27,7 +28,8 @@ pub use expolygon::{
 pub use glam;
 pub use mesh::{Aabb, EdgeReport, FaceAdjacency, TriangleMesh};
 pub use model::{Model, ModelObject, ObjectPart, PartKind, Plate, SettingValue, Settings};
-pub use regions::{LayerSurfaces, ShellSettings, classify_layers};
+pub use overrides::{SlicedObject, slice_object_regions};
+pub use regions::{LayerSurfaces, ShellSettings, classify_layers, classify_regions};
 pub use repair::RepairReport;
 pub use slice::{
     AdaptiveLayerSettings, Layer, adaptive_layers, fixed_layers, slice_mesh, slice_object,

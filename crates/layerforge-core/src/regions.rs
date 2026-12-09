@@ -6,10 +6,11 @@
 use rayon::prelude::*;
 
 use crate::expolygon::{difference, intersection, offset};
-use crate::{Coord, CoreError, ExPolygon, Layer, OffsetJoin};
+use crate::{Coord, CoreError, ExPolygon, Layer, OffsetJoin, SlicedObject};
 
-/// How thick the solid shells are and how steep an overhang may be.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// How thick the solid shells under top surfaces and over bottom surfaces
+/// are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShellSettings {
     /// Solid layers under every top surface, counting the surface itself.
     pub top_layers: usize,
@@ -20,10 +21,6 @@ pub struct ShellSettings {
     pub bottom_layers: usize,
     /// Least total thickness of the bottom shell. Zero to count layers only.
     pub bottom_thickness: Coord,
-    /// Steepest overhang, in degrees from vertical, that prints without
-    /// support: each layer may stick out `height * tan(angle)` past the
-    /// layer below. 90 disables overhang detection.
-    pub max_overhang_angle_deg: f64,
 }
 
 /// One layer's area, sorted by how it is printed.
@@ -56,7 +53,11 @@ pub struct LayerSurfaces {
 /// * `layers` - The object's layers, bottom up.
 /// * `regions` - The regions of each layer, as made by
 ///   [`crate::slice_object`].
-/// * `settings` - Shell thicknesses and the overhang limit.
+/// * `shells` - Shell thicknesses.
+/// * `max_overhang_angle_deg` - Steepest overhang, in degrees from
+///   vertical, that prints without support: each layer may stick out
+///   `height * tan(angle)` past the layer below. 90 disables overhang
+///   detection.
 ///
 /// # Returns
 ///
@@ -80,15 +81,14 @@ pub struct LayerSurfaces {
 ///     corner(0.0, 0.0), corner(10.0, 0.0), corner(10.0, 10.0), corner(0.0, 10.0),
 /// ])]);
 /// let regions = vec![square; layers.len()];
-/// let settings = ShellSettings {
+/// let shells = ShellSettings {
 ///     top_layers: 1,
 ///     top_thickness: Coord::default(),
 ///     bottom_layers: 1,
 ///     bottom_thickness: Coord::default(),
-///     max_overhang_angle_deg: 45.0,
 /// };
 ///
-/// let surfaces = classify_layers(&layers, &regions, &settings)?;
+/// let surfaces = classify_layers(&layers, &regions, &shells, 45.0)?;
 ///
 /// assert_eq!(surfaces[0].bottom.len(), 1);
 /// assert_eq!(surfaces[1].sparse.len(), 1);
@@ -98,70 +98,156 @@ pub struct LayerSurfaces {
 pub fn classify_layers(
     layers: &[Layer],
     regions: &[Vec<ExPolygon>],
-    settings: &ShellSettings,
+    shells: &ShellSettings,
+    max_overhang_angle_deg: f64,
 ) -> Result<Vec<LayerSurfaces>, CoreError> {
-    let angle = settings.max_overhang_angle_deg;
+    let classified = classify(
+        layers,
+        regions,
+        None,
+        std::slice::from_ref(shells),
+        max_overhang_angle_deg,
+    )?;
+    // Each layer holds exactly one region's surfaces; unwrap that list.
+    Ok(classified.into_iter().flatten().collect())
+}
+
+/// Sort every setting region of an object into surfaces, each with its
+/// own shell settings, in parallel.
+///
+/// Exposed surfaces and overhangs are found from the whole object, so a
+/// region's top is only where the object itself is exposed, and then split
+/// between the regions. Only the solid shells depend on a region's
+/// settings.
+///
+/// # Arguments
+///
+/// * `layers` - The object's layers, bottom up.
+/// * `sliced` - The object's setting regions, from
+///   [`crate::slice_object_regions`].
+/// * `shells` - Shell settings of each region, in region order.
+/// * `max_overhang_angle_deg` - Steepest overhang that prints without
+///   support, as for [`classify_layers`].
+///
+/// # Returns
+///
+/// The surfaces of each region on each layer, `[layer][region]`.
+///
+/// # Errors
+///
+/// Returns [`CoreError::RegionCountMismatch`] if `shells` does not have one
+/// entry per region, and [`CoreError::InvalidOverhangAngle`] for an overhang
+/// angle outside 0 to 90 degrees.
+pub fn classify_regions(
+    layers: &[Layer],
+    sliced: &SlicedObject,
+    shells: &[ShellSettings],
+    max_overhang_angle_deg: f64,
+) -> Result<Vec<Vec<LayerSurfaces>>, CoreError> {
+    let region_count = sliced.regions().len();
+    if shells.len() != region_count {
+        return Err(CoreError::RegionCountMismatch {
+            expected: region_count,
+            found: shells.len(),
+        });
+    }
+    // With one region its area is the whole outline: no splitting needed.
+    let split = (region_count > 1).then_some(sliced);
+    classify(
+        layers,
+        sliced.outline(),
+        split,
+        shells,
+        max_overhang_angle_deg,
+    )
+}
+
+/// Shared work of [`classify_layers`] and [`classify_regions`]: surfaces of
+/// each region of each layer, `[layer][region]`. `split` gives the
+/// regions' areas; without it there is one region, the whole outline.
+fn classify(
+    layers: &[Layer],
+    outline: &[Vec<ExPolygon>],
+    split: Option<&SlicedObject>,
+    shells: &[ShellSettings],
+    max_overhang_angle_deg: f64,
+) -> Result<Vec<Vec<LayerSurfaces>>, CoreError> {
+    let angle = max_overhang_angle_deg;
     if !(0.0..=90.0).contains(&angle) {
         return Err(CoreError::InvalidOverhangAngle { value_deg: angle });
     }
     let empty = Vec::new();
-    let region =
-        |index: Option<usize>| index.and_then(|index| regions.get(index)).unwrap_or(&empty);
+    let layer_area =
+        |index: Option<usize>| index.and_then(|index| outline.get(index)).unwrap_or(&empty);
     // Area of each layer not covered by the layer above, and by the one below.
-    let exposed_up: Vec<Vec<ExPolygon>> = (0..regions.len())
+    let exposed_up: Vec<Vec<ExPolygon>> = (0..outline.len())
         .into_par_iter()
-        .map(|index| difference(&regions[index], region(Some(index + 1))))
+        .map(|index| difference(&outline[index], layer_area(Some(index + 1))))
         .collect();
-    let exposed_down: Vec<Vec<ExPolygon>> = (0..regions.len())
+    let exposed_down: Vec<Vec<ExPolygon>> = (0..outline.len())
         .into_par_iter()
-        .map(|index| difference(&regions[index], region(index.checked_sub(1))))
+        .map(|index| difference(&outline[index], layer_area(index.checked_sub(1))))
         .collect();
 
-    Ok((0..regions.len())
+    Ok((0..outline.len())
         .into_par_iter()
         .map(|index| {
-            let layer = &regions[index];
+            let layer = &outline[index];
             let down = &exposed_down[index];
             // A surface exposed both ways is printed as a bottom or bridge.
             let top = difference(&exposed_up[index], down);
-            let (bottom, bridge) = if index == 0 {
-                (down.clone(), Vec::new())
-            } else {
-                (Vec::new(), down.clone())
-            };
-
-            let shell_sources: Vec<ExPolygon> = shell_above(layers, index, settings)
-                .flat_map(|above| exposed_up[above].iter().cloned())
-                .chain(
-                    shell_below(layers, index, settings)
-                        .flat_map(|below| exposed_down[below].iter().cloned()),
-                )
-                .collect();
             let exposed: Vec<ExPolygon> = top.iter().chain(down).cloned().collect();
-            let inside = difference(layer, &exposed);
-            // The sources overlap; the non-zero fill rule merges them as clips.
-            let internal_solid = intersection(&inside, &shell_sources);
-            let sparse = difference(&inside, &internal_solid);
-
             let overhang = match index.checked_sub(1) {
                 Some(below) if angle < 90.0 => {
                     let reach = layers[index].height().to_mm() * angle.to_radians().tan();
                     // `reach` is under a layer height times tan(90 deg), so in range.
                     let supported = Coord::from_mm(reach)
-                        .map(|reach| offset(&regions[below], reach, OffsetJoin::Miter))
+                        .map(|reach| offset(&outline[below], reach, OffsetJoin::Miter))
                         .unwrap_or_default();
                     difference(layer, &supported)
                 }
                 _ => Vec::new(),
             };
-            LayerSurfaces {
-                top,
-                bottom,
-                bridge,
-                internal_solid,
-                sparse,
-                overhang,
-            }
+
+            shells
+                .iter()
+                .enumerate()
+                .map(|(region, shell)| {
+                    let area = split.map_or(layer.as_slice(), |sliced| sliced.area(index, region));
+                    if area.is_empty() {
+                        return LayerSurfaces::default();
+                    }
+                    // The part of a whole-layer surface in this region.
+                    let within = |surface: &[ExPolygon]| match split {
+                        Some(_) => intersection(surface, area),
+                        None => surface.to_vec(),
+                    };
+                    let shell_sources: Vec<ExPolygon> = shell_above(layers, index, shell)
+                        .flat_map(|above| exposed_up[above].iter().cloned())
+                        .chain(
+                            shell_below(layers, index, shell)
+                                .flat_map(|below| exposed_down[below].iter().cloned()),
+                        )
+                        .collect();
+                    let inside = difference(area, &exposed);
+                    // The sources overlap; the non-zero fill rule merges them as clips.
+                    let internal_solid = intersection(&inside, &shell_sources);
+                    let sparse = difference(&inside, &internal_solid);
+                    let (bottom, bridge) = if index == 0 {
+                        (within(down), Vec::new())
+                    } else {
+                        (Vec::new(), within(down))
+                    };
+                    LayerSurfaces {
+                        top: within(&top),
+                        bottom,
+                        bridge,
+                        internal_solid,
+                        sparse,
+                        overhang: within(&overhang),
+                    }
+                })
+                .collect()
         })
         .collect())
 }
@@ -197,6 +283,8 @@ fn shell_below<'a>(
 
 #[cfg(test)]
 mod tests {
+    use glam::Vec3;
+
     use super::*;
     use crate::{Point2, Polygon, fixed_layers, union};
 
@@ -224,7 +312,6 @@ mod tests {
             top_thickness: mm(0.0),
             bottom_layers,
             bottom_thickness: mm(0.0),
-            max_overhang_angle_deg: 45.0,
         }
     }
 
@@ -241,7 +328,7 @@ mod tests {
     fn block_has_bottom_and_top_shells_around_sparse_infill() {
         let (layers, regions) = block(10);
 
-        let surfaces = classify_layers(&layers, &regions, &settings(3, 3)).expect("valid");
+        let surfaces = classify_layers(&layers, &regions, &settings(3, 3), 45.0).expect("valid");
 
         let kinds: Vec<&str> = surfaces
             .iter()
@@ -283,7 +370,7 @@ mod tests {
             ..settings(1, 1)
         };
 
-        let surfaces = classify_layers(&layers, &regions, &thick).expect("valid");
+        let surfaces = classify_layers(&layers, &regions, &thick, 45.0).expect("valid");
 
         // Top surface on layer 9, solid on the two below it to reach 0.6 mm.
         assert!((area(&surfaces[7].internal_solid) - 100.0).abs() < 1e-9);
@@ -299,7 +386,7 @@ mod tests {
             *layer = rectangle(0.0, 0.0, 5.0, 10.0);
         }
 
-        let surfaces = classify_layers(&layers, &regions, &settings(2, 2)).expect("valid");
+        let surfaces = classify_layers(&layers, &regions, &settings(2, 2), 45.0).expect("valid");
 
         assert!((area(&surfaces[4].top) - 50.0).abs() < 1e-9);
         assert!((area(&surfaces[4].internal_solid) - 0.0).abs() < 1e-9);
@@ -315,7 +402,7 @@ mod tests {
             *layer = rectangle(4.0, 0.0, 6.0, 10.0);
         }
 
-        let surfaces = classify_layers(&layers, &regions, &settings(2, 2)).expect("valid");
+        let surfaces = classify_layers(&layers, &regions, &settings(2, 2), 45.0).expect("valid");
 
         let first_plate = &surfaces[5];
         assert!((area(&first_plate.bridge) - 80.0).abs() < 1e-9);
@@ -331,23 +418,78 @@ mod tests {
     fn overhang_detection_can_be_disabled() {
         let (layers, mut regions) = block(4);
         regions[0] = rectangle(4.0, 4.0, 6.0, 6.0);
-        let mut vertical = settings(1, 1);
-        vertical.max_overhang_angle_deg = 90.0;
-
-        let surfaces = classify_layers(&layers, &regions, &vertical).expect("valid");
+        let surfaces = classify_layers(&layers, &regions, &settings(1, 1), 90.0).expect("valid");
 
         assert!(surfaces.iter().all(|layer| layer.overhang.is_empty()));
+    }
+
+    #[test]
+    fn regions_get_their_own_shells() {
+        // A 10 x 10 x 2 mm block whose right half has a modifier asking for
+        // three top layers instead of one.
+        let mut object = crate::ModelObject::from_mesh(
+            "block",
+            crate::slice::tests::cuboid(Vec3::ZERO, Vec3::new(10.0, 10.0, 2.0), false),
+        );
+        let mut thick = crate::Settings::default();
+        thick.insert("top_shell_layers", crate::SettingValue::Single("3".into()));
+        object.parts.push(crate::ObjectPart {
+            name: "modifier".into(),
+            kind: crate::PartKind::Modifier,
+            mesh: crate::slice::tests::cuboid(
+                Vec3::new(5.0, -1.0, -1.0),
+                Vec3::new(11.0, 11.0, 3.0),
+                false,
+            ),
+            settings: thick,
+        });
+        let layers = fixed_layers(mm(2.0), mm(0.2), mm(0.2)).expect("valid heights");
+        let sliced = crate::slice_object_regions(&object, &layers).expect("in range");
+        let shells = [settings(1, 1), settings(3, 1)];
+
+        let surfaces = classify_regions(&layers, &sliced, &shells, 45.0).expect("valid");
+
+        // Two layers under the top: sparse on the left, solid on the right.
+        assert!((area(&surfaces[8][0].sparse) - 50.0).abs() < 1e-9);
+        assert!((area(&surfaces[8][1].internal_solid) - 50.0).abs() < 1e-9);
+        assert!((area(&surfaces[9][0].top) - 50.0).abs() < 1e-9);
+        assert!((area(&surfaces[9][1].top) - 50.0).abs() < 1e-9);
+        assert!(matches!(
+            classify_regions(&layers, &sliced, &shells[..1], 45.0),
+            Err(CoreError::RegionCountMismatch {
+                expected: 2,
+                found: 1
+            })
+        ));
+    }
+
+    #[test]
+    fn one_region_is_classified_whole() {
+        let (layers, regions) = block(3);
+        let object = crate::ModelObject::from_mesh(
+            "block",
+            crate::slice::tests::cuboid(Vec3::ZERO, Vec3::new(10.0, 10.0, 0.6), false),
+        );
+        let sliced = crate::slice_object_regions(&object, &layers).expect("in range");
+
+        let surfaces = classify_regions(&layers, &sliced, &[settings(1, 1)], 45.0).expect("valid");
+
+        let whole = classify_layers(&layers, &regions, &settings(1, 1), 45.0).expect("valid");
+        assert_eq!(surfaces.len(), 3);
+        assert!(
+            surfaces
+                .iter()
+                .zip(&whole)
+                .all(|(split, whole)| (area(&split[0].sparse) - area(&whole.sparse)).abs() < 1e-9)
+        );
     }
 
     #[test]
     fn invalid_overhang_angles_are_rejected() {
         let (layers, regions) = block(2);
         for angle in [-1.0, 91.0, f64::NAN] {
-            let mut bad = settings(1, 1);
-            bad.max_overhang_angle_deg = angle;
-
             assert!(matches!(
-                classify_layers(&layers, &regions, &bad),
+                classify_layers(&layers, &regions, &settings(1, 1), angle),
                 Err(CoreError::InvalidOverhangAngle { .. })
             ));
         }

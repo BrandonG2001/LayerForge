@@ -78,6 +78,14 @@ pub enum CoreError {
         /// The rejected cusp height in millimetres.
         value_mm: f64,
     },
+    /// A different number of shell settings than setting regions was given.
+    #[error("{found} shell settings given for {expected} setting regions")]
+    RegionCountMismatch {
+        /// Number of setting regions.
+        expected: usize,
+        /// Number of shell settings given.
+        found: usize,
+    },
     /// The overhang angle is not between 0 and 90 degrees.
     #[error("overhang angle {value_deg} degrees must be between 0 and 90")]
     InvalidOverhangAngle {
