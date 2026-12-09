@@ -20,5 +20,5 @@ pub use error::CoreError;
 /// Re-exported so every crate uses the same `glam` version as the mesh API.
 pub use glam;
 pub use mesh::{Aabb, EdgeReport, FaceAdjacency, TriangleMesh};
-pub use model::{Model, ModelObject};
+pub use model::{Model, ModelObject, ObjectPart, PartKind, Plate, SettingValue, Settings};
 pub use repair::RepairReport;

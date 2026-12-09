@@ -6,6 +6,7 @@
 
 mod error;
 mod obj;
+mod project;
 #[cfg(feature = "step")]
 mod step;
 mod stl;
@@ -57,8 +58,9 @@ pub fn read_model(path: &Path) -> Result<Model, IoError> {
 
 /// Save a model, choosing the format from the file extension.
 ///
-/// Supported extensions (case-insensitive): `3mf`, which keeps each object,
-/// and `stl`, which merges all objects into one mesh.
+/// Supported extensions (case-insensitive): `3mf`, which keeps objects,
+/// parts, plates and settings as a slicer project, and `stl`, which merges
+/// every object's normal parts into one mesh.
 ///
 /// # Arguments
 ///
@@ -86,7 +88,7 @@ pub fn write_model(path: &Path, model: &Model) -> Result<(), IoError> {
     } else {
         let mut merged = TriangleMesh::default();
         for object in &model.objects {
-            merged.append(&object.mesh)?;
+            merged.append(&object.printable_mesh()?)?;
         }
         write_binary_stl(&merged, &mut writer)?;
     }
@@ -109,7 +111,8 @@ fn single_object(path: &Path, mesh: TriangleMesh) -> Model {
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default();
     Model {
-        objects: vec![ModelObject { name, mesh }],
+        objects: vec![ModelObject::from_mesh(name, mesh)],
+        ..Model::default()
     }
 }
 

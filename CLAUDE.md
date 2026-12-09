@@ -20,7 +20,7 @@ shared doc: https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt. Tick items there 
 - [x] Phase 0: CI green on Windows x86-64, Linux x86-64, Linux ARM64
 - [x] Phase 1: core math types (glam + Coord), indexed triangle mesh, STL import, transforms
 - [x] Phase 1: face adjacency map, 3MF import/export, OBJ import, split into parts
-- [ ] Phase 1: Creality Print 3MF project metadata (needs a 3MF saved by Creality Print itself;
-      a CAD-exported 3MF has no project data)
+- [x] Phase 1: Creality Print 3MF project metadata (names, part types, overrides, plates,
+      project settings; read and write)
 - [x] Phase 1: mesh repair (self-intersections handled at slice time), plane cut
 - [x] Phase 1: STEP import (truck; assembly placements not applied yet)

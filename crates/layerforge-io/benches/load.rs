@@ -42,10 +42,8 @@ fn bench_load(criterion: &mut Criterion) {
     write_binary_stl(&mesh, &mut stl).expect("writing to a Vec cannot fail");
     let triangles = mesh.triangle_count() as u64;
     let model = Model {
-        objects: vec![ModelObject {
-            name: "grid".into(),
-            mesh: mesh.clone(),
-        }],
+        objects: vec![ModelObject::from_mesh("grid", mesh.clone())],
+        ..Model::default()
     };
     let mut three_mf = Cursor::new(Vec::new());
     write_3mf(&model, &mut three_mf).expect("writing to a Vec cannot fail");
