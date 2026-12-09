@@ -6,6 +6,8 @@
 
 mod error;
 mod obj;
+#[cfg(feature = "step")]
+mod step;
 mod stl;
 mod threemf;
 
@@ -18,12 +20,15 @@ use layerforge_core::{Model, ModelObject, TriangleMesh};
 
 pub use error::IoError;
 pub use obj::{parse_obj, read_obj};
+#[cfg(feature = "step")]
+pub use step::{parse_step, read_step};
 pub use stl::{parse_stl, read_stl, write_binary_stl};
 pub use threemf::{parse_3mf, read_3mf, write_3mf};
 
 /// Load a model file, choosing the format from its extension.
 ///
-/// Supported extensions (case-insensitive): `stl`, `obj`, `3mf`. STL and OBJ
+/// Supported extensions (case-insensitive): `stl`, `obj`, `3mf`, and with
+/// the `step` feature (on by default) `step` and `stp`. STL, OBJ and STEP
 /// files load as one object named after the file.
 ///
 /// # Arguments
@@ -44,6 +49,8 @@ pub fn read_model(path: &Path) -> Result<Model, IoError> {
         "stl" => Ok(single_object(path, read_stl(path)?)),
         "obj" => Ok(single_object(path, read_obj(path)?)),
         "3mf" => read_3mf(path),
+        #[cfg(feature = "step")]
+        "step" | "stp" => Ok(single_object(path, read_step(path)?)),
         _ => Err(IoError::UnsupportedFormat { extension }),
     }
 }
@@ -156,7 +163,14 @@ mod tests {
 
     #[test]
     fn read_model_dispatches_each_format_case_insensitively() {
-        for name in ["missing.STL", "missing.Obj", "missing.3MF"] {
+        let names = ["missing.STL", "missing.Obj", "missing.3MF"];
+        // `cfg!` is a compile-time bool, so both branches type-check.
+        let step_names: &[&str] = if cfg!(feature = "step") {
+            &["missing.Step", "missing.stp"]
+        } else {
+            &[]
+        };
+        for name in names.iter().chain(step_names) {
             let result = read_model(Path::new(name));
 
             assert!(matches!(result, Err(IoError::Read { .. })), "{name}");

@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- STEP import (`.step`, `.stp`) through the pure-Rust `truck` kernel: shells
+  are tessellated in parallel to within 0.01 mm, and metric, inch and foot
+  units are converted to millimetres. Assembly placements are not applied
+  yet. It sits behind the default `step` feature of `layerforge-io`.
 - Mesh repair (`TriangleMesh::repair`): removes degenerate and duplicate
   triangles, makes winding consistent, fills holes (ear clipping, including
   non-planar and nested rims), and turns inside-out shells right way out.
