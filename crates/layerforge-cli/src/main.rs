@@ -21,20 +21,20 @@ struct Cli {
 enum Command {
     /// Load a model and print each object's size, volume and mesh checks.
     Info {
-        /// Model file to inspect (.stl, .obj or .3mf).
+        /// Model file to inspect (.stl, .obj, .3mf or .step).
         path: PathBuf,
     },
     /// Repair every object (holes, flipped and duplicate triangles) and save
     /// the result.
     Repair {
-        /// Model file to repair (.stl, .obj or .3mf).
+        /// Model file to repair (.stl, .obj, .3mf or .step).
         input: PathBuf,
         /// Where to save the repaired model (.3mf or .stl).
         output: PathBuf,
     },
     /// Cut every object at a height and save the pieces as separate objects.
     Cut {
-        /// Model file to cut (.stl, .obj or .3mf).
+        /// Model file to cut (.stl, .obj, .3mf or .step).
         input: PathBuf,
         /// Cut height in millimetres above the bed (Z).
         #[arg(long)]

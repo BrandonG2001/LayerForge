@@ -25,6 +25,10 @@ memchr = "2.7"
 quick-xml = "0.42"
 rayon = "1.11"
 thiserror = "2.0"
+# STEP import: the VTK feature (C code via lzma-sys) is left out so every
+# target cross-compiles.
+truck-meshalgo = { version = "0.4", default-features = false, features = ["tessellation"] }
+truck-stepio = "0.3"
 winresource = "0.1.34"
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 

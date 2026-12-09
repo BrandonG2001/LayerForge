@@ -1,5 +1,6 @@
 //! Load-path benchmarks on a 1M-triangle model: STL and 3MF read and write,
-//! the mesh checks run on every load, and repair and cut.
+//! the mesh checks run on every load, and repair and cut. Also STEP
+//! tessellation of a small curved part.
 
 use std::hint::black_box;
 use std::io::Cursor;
@@ -105,5 +106,16 @@ fn bench_load(criterion: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_load);
+fn bench_step(criterion: &mut Criterion) {
+    let block = include_bytes!("../tests/data/block.step");
+    assert!(
+        layerforge_io::parse_step(block).is_ok(),
+        "benchmark STEP parses"
+    );
+    criterion.bench_function("parse_step_block", |bencher| {
+        bencher.iter(|| layerforge_io::parse_step(black_box(block)));
+    });
+}
+
+criterion_group!(benches, bench_load, bench_step);
 criterion_main!(benches);

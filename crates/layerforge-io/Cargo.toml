@@ -14,7 +14,14 @@ memchr.workspace = true
 quick-xml.workspace = true
 rayon.workspace = true
 thiserror.workspace = true
+truck-meshalgo = { workspace = true, optional = true }
+truck-stepio = { workspace = true, optional = true }
 zip.workspace = true
+
+[features]
+default = ["step"]
+# STEP import through the truck CAD kernel (about 100 extra crates to build).
+step = ["dep:truck-meshalgo", "dep:truck-stepio"]
 
 [dev-dependencies]
 criterion.workspace = true
@@ -22,6 +29,7 @@ criterion.workspace = true
 [[bench]]
 name = "load"
 harness = false
+required-features = ["step"]
 
 [lints]
 workspace = true

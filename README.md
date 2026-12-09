@@ -41,7 +41,7 @@ cargo doc --workspace --no-deps --open                   # API docs
 | Crate | Purpose |
 | --- | --- |
 | `crates/layerforge-core` | Triangle meshes, transforms, mesh checks, repair, plane cut and fixed-point coordinates |
-| `crates/layerforge-io` | Model import (STL, OBJ, 3MF) and export (STL, 3MF) |
+| `crates/layerforge-io` | Model import (STL, OBJ, 3MF, STEP) and export (STL, 3MF). STEP support is the default `step` feature; build with `--no-default-features` to leave out its CAD kernel |
 | `crates/layerforge-cli` | The `layerforge` executable |
 
 New crates (`slice`, `path`, `gcode`, `profiles`, `connect`, `gui`) are added when their roadmap phase starts.

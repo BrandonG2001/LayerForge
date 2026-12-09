@@ -93,6 +93,23 @@ pub enum IoError {
         /// What was wrong.
         reason: &'static str,
     },
+    /// The data is not a STEP exchange file.
+    #[error("not a valid STEP file")]
+    StepSyntax,
+    /// The STEP file uses a length unit LayerForge does not know.
+    #[error("unsupported STEP length unit '{unit}'")]
+    StepUnit {
+        /// The unit name or SI prefix as written in the file.
+        unit: String,
+    },
+    /// A STEP shell's geometry could not be converted for tessellation.
+    #[error("STEP shell #{id} cannot be converted: {reason}")]
+    StepShell {
+        /// The shell's entity number in the file.
+        id: u64,
+        /// What the kernel reported.
+        reason: String,
+    },
     /// The file extension does not match a supported format.
     #[error("unsupported model format '{extension}'")]
     UnsupportedFormat {
