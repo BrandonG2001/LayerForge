@@ -2,7 +2,7 @@
 
 LayerForge is a 3D print slicer written in Rust, with features modelled on Creality Print. It turns STL, 3MF, OBJ and STEP models into G-code for Creality printers.
 
-**Status:** Phase 0 (foundation). Nothing slices yet. The [roadmap](https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt) has the full plan.
+**Status:** Phase 1 (geometry and model I/O). Models load and report their size, volume and mesh health; nothing slices yet. The [roadmap](https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt) has the full plan.
 
 ## Platforms
 
@@ -19,6 +19,7 @@ You need Rust 1.86 or newer (install it with [rustup](https://rustup.rs)).
 ```sh
 cargo build --release
 ./target/release/layerforge --version
+./target/release/layerforge info model.stl
 ```
 
 On Windows the build embeds `assets/icon.ico` into `layerforge.exe`. That needs the Windows SDK resource compiler (`rc.exe`), which comes with the Visual Studio Build Tools.
@@ -37,10 +38,11 @@ cargo doc --workspace --no-deps --open                   # API docs
 
 | Crate | Purpose |
 | --- | --- |
-| `crates/layerforge-core` | Fixed-point geometry types shared by every crate |
+| `crates/layerforge-core` | Triangle meshes, transforms, mesh checks and fixed-point coordinates |
+| `crates/layerforge-io` | Model file import and export (STL so far) |
 | `crates/layerforge-cli` | The `layerforge` executable |
 
-New crates (`io`, `slice`, `path`, `gcode`, `profiles`, `connect`, `gui`) are added when their roadmap phase starts.
+New crates (`slice`, `path`, `gcode`, `profiles`, `connect`, `gui`) are added when their roadmap phase starts.
 
 ## Clean-room policy
 
