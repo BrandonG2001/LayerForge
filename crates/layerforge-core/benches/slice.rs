@@ -1,5 +1,6 @@
 //! Slicing benchmarks on a closed 1M-triangle model: layer planning, plane
-//! intersection and chaining, and the union into regions.
+//! intersection and chaining, the union into regions, and sorting regions
+//! into surfaces.
 
 use std::f32::consts::TAU;
 use std::hint::black_box;
@@ -7,8 +8,8 @@ use std::hint::black_box;
 use criterion::{Criterion, criterion_group, criterion_main};
 use layerforge_core::glam::Vec3;
 use layerforge_core::{
-    AdaptiveLayerSettings, Coord, ModelObject, TriangleMesh, adaptive_layers, fixed_layers,
-    slice_mesh, slice_object, union_each,
+    AdaptiveLayerSettings, Coord, ModelObject, ShellSettings, TriangleMesh, adaptive_layers,
+    classify_layers, fixed_layers, slice_mesh, slice_object, union_each,
 };
 
 /// Segments around the ring and around the tube: 1000 x 500 quads.
@@ -61,6 +62,14 @@ fn bench_slice(criterion: &mut Criterion) {
         max_height: mm(0.32),
         max_cusp_mm: 0.05,
     };
+    let regions = slice_object(&object, &layers).expect("in range");
+    let shells = ShellSettings {
+        top_layers: 4,
+        top_thickness: mm(0.8),
+        bottom_layers: 4,
+        bottom_thickness: mm(0.0),
+        max_overhang_angle_deg: 45.0,
+    };
 
     let mut group = criterion.benchmark_group("slice_1m_triangles");
     group.sample_size(10);
@@ -72,6 +81,9 @@ fn bench_slice(criterion: &mut Criterion) {
     });
     group.bench_function("slice_object_550_layers", |bencher| {
         bencher.iter(|| slice_object(black_box(&object), &layers));
+    });
+    group.bench_function("classify_550_layers", |bencher| {
+        bencher.iter(|| classify_layers(&layers, black_box(&regions), &shells));
     });
     group.bench_function("adaptive_layers", |bencher| {
         bencher.iter(|| adaptive_layers(black_box(&mesh), &adaptive));

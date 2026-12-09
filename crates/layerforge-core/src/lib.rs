@@ -11,6 +11,7 @@ mod expolygon;
 mod mesh;
 mod model;
 mod polygon;
+mod regions;
 mod repair;
 mod slice;
 
@@ -19,11 +20,14 @@ mod slice;
 // in a package's `__init__.py`).
 pub use coord::{Coord, MAX_ABS_MM, Point2, UNITS_PER_MM};
 pub use error::CoreError;
-pub use expolygon::{ExPolygon, Polygon, difference, union, union_each};
+pub use expolygon::{
+    ExPolygon, OffsetJoin, Polygon, difference, intersection, offset, union, union_each,
+};
 /// Re-exported so every crate uses the same `glam` version as the mesh API.
 pub use glam;
 pub use mesh::{Aabb, EdgeReport, FaceAdjacency, TriangleMesh};
 pub use model::{Model, ModelObject, ObjectPart, PartKind, Plate, SettingValue, Settings};
+pub use regions::{LayerSurfaces, ShellSettings, classify_layers};
 pub use repair::RepairReport;
 pub use slice::{
     AdaptiveLayerSettings, Layer, adaptive_layers, fixed_layers, slice_mesh, slice_object,

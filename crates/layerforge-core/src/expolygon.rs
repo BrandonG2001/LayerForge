@@ -5,8 +5,8 @@
 //! rounding happens between LayerForge and the clipper.
 
 use clipper2_rust::{
-    ClipType, FillRule, Path64, Paths64, Point64, PolyTree64, boolean_op_tree_64,
-    poly_tree_to_faces64,
+    ClipType, ClipperOffset, EndType, FillRule, JoinType, Path64, Paths64, Point64, PolyTree64,
+    boolean_op_tree_64, poly_tree_to_faces64,
 };
 use rayon::prelude::*;
 
@@ -155,6 +155,88 @@ pub fn difference(subject: &[ExPolygon], clip: &[ExPolygon]) -> Vec<ExPolygon> {
     )
 }
 
+/// Overlap of `subject` and `clip`.
+///
+/// # Arguments
+///
+/// * `subject` - First set of regions.
+/// * `clip` - Second set of regions.
+///
+/// # Returns
+///
+/// The area inside both, as non-overlapping regions.
+#[must_use]
+pub fn intersection(subject: &[ExPolygon], clip: &[ExPolygon]) -> Vec<ExPolygon> {
+    if subject.is_empty() || clip.is_empty() {
+        return Vec::new();
+    }
+    boolean(
+        ClipType::Intersection,
+        &expolygon_paths(subject),
+        &expolygon_paths(clip),
+    )
+}
+
+/// How corners are joined when [`offset`] moves an outline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OffsetJoin {
+    /// Sharp corners, cut off where the point would reach more than twice
+    /// the offset distance away.
+    Miter,
+    /// Rounded corners, keeping within 0.5 um of a true arc.
+    Round,
+}
+
+/// Grow (positive `delta`) or shrink (negative `delta`) regions: every
+/// outline moves outwards by `delta` and every hole shrinks by it.
+///
+/// Shrinking drops parts narrower than twice the distance; growing merges
+/// regions that come within twice the distance of each other.
+///
+/// # Arguments
+///
+/// * `regions` - Regions to offset.
+/// * `delta` - Distance to move each outline; negative shrinks.
+/// * `join` - Corner style.
+///
+/// # Returns
+///
+/// The offset regions, non-overlapping.
+///
+/// # Examples
+///
+/// ```
+/// use layerforge_core::{Coord, OffsetJoin, Point2, Polygon, offset, union};
+///
+/// let p = |x, y| Point2::from_mm(x, y).expect("in range");
+/// let square = union(&[Polygon::new(vec![p(0.0, 0.0), p(4.0, 0.0), p(4.0, 4.0), p(0.0, 4.0)])]);
+/// let inset = offset(&square, Coord::from_mm(-1.0)?, OffsetJoin::Miter);
+/// assert!((inset[0].area_mm2() - 4.0).abs() < 1e-9);
+/// # Ok::<(), layerforge_core::CoreError>(())
+/// ```
+#[must_use]
+pub fn offset(regions: &[ExPolygon], delta: Coord, join: OffsetJoin) -> Vec<ExPolygon> {
+    if regions.is_empty() {
+        return Vec::new();
+    }
+    let (join_type, arc_tolerance) = match join {
+        OffsetJoin::Miter => (JoinType::Miter, 0.0),
+        OffsetJoin::Round => (JoinType::Round, ARC_TOLERANCE_UNITS),
+    };
+    let mut offsetter = ClipperOffset::new(MITER_LIMIT, arc_tolerance, false, false);
+    offsetter.add_paths(&expolygon_paths(regions), join_type, EndType::Polygon);
+    #[allow(clippy::cast_precision_loss)] // offsets are far below 2^52 nm
+    let distance = delta.units() as f64;
+    let mut tree = PolyTree64::new();
+    offsetter.execute_tree(distance, &mut tree);
+    faces(&tree)
+}
+
+/// Miter corners reach at most this many offset distances from the outline.
+const MITER_LIMIT: f64 = 2.0;
+/// Largest gap between a rounded corner and a true arc, in nanometres.
+const ARC_TOLERANCE_UNITS: f64 = 500.0;
+
 /// [`union`] for many independent loop sets at once, such as every layer of
 /// a model, in parallel.
 ///
@@ -185,7 +267,12 @@ fn expolygon_paths(regions: &[ExPolygon]) -> Paths64 {
 fn boolean(clip_type: ClipType, subject: &Paths64, clip: &Paths64) -> Vec<ExPolygon> {
     let mut tree = PolyTree64::new();
     boolean_op_tree_64(clip_type, FillRule::NonZero, subject, clip, &mut tree);
-    poly_tree_to_faces64(&tree)
+    faces(&tree)
+}
+
+/// Regions of a clipper result tree.
+fn faces(tree: &PolyTree64) -> Vec<ExPolygon> {
+    poly_tree_to_faces64(tree)
         .iter()
         .map(|face| ExPolygon {
             contour: Polygon::from_path(&face.outer),
@@ -304,5 +391,56 @@ mod tests {
             .map(|layer| layer.iter().map(ExPolygon::area_mm2).sum())
             .collect();
         assert_eq!(areas, [1.0, 0.0, 4.0]);
+    }
+
+    fn mm(value: f64) -> Coord {
+        Coord::from_mm(value).expect("in range")
+    }
+
+    #[test]
+    fn intersection_keeps_the_overlap() {
+        let a = union(&[square(0.0, 0.0, 10.0, false)]);
+        let b = union(&[square(5.0, 5.0, 10.0, false)]);
+
+        assert!((intersection(&a, &b)[0].area_mm2() - 25.0).abs() < 1e-9);
+        assert_eq!(intersection(&a, &[]), Vec::new());
+    }
+
+    #[test]
+    fn offset_grows_outlines_and_shrinks_holes() {
+        let frame = union(&[square(0.0, 0.0, 10.0, false), square(3.0, 3.0, 4.0, true)]);
+
+        let grown = offset(&frame, mm(1.0), OffsetJoin::Miter);
+
+        // 12 x 12 outline around a 2 x 2 hole.
+        assert_eq!(grown.len(), 1);
+        assert!((grown[0].area_mm2() - (144.0 - 4.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn round_offset_rounds_corners() {
+        let unit = union(&[square(0.0, 0.0, 2.0, false)]);
+
+        let grown = offset(&unit, mm(1.0), OffsetJoin::Round);
+
+        // 2 x 2 square, four 2 x 1 sides and four quarter circles.
+        let expected = 4.0 + 8.0 + std::f64::consts::PI;
+        let area = grown[0].area_mm2();
+        // Chords lie inside the arcs, losing at most about 2/3 x perimeter x
+        // tolerance.
+        assert!(area < expected && expected - area < 5e-3, "{area}");
+    }
+
+    #[test]
+    fn shrinking_removes_thin_parts() {
+        let strip = union(&[Polygon::new(
+            [(0.0, 0.0), (10.0, 0.0), (10.0, 0.5), (0.0, 0.5)]
+                .iter()
+                .map(|(x, y)| Point2::from_mm(*x, *y).expect("in range"))
+                .collect(),
+        )]);
+
+        assert_eq!(offset(&strip, mm(-0.3), OffsetJoin::Miter), Vec::new());
+        assert_eq!(offset(&[], mm(1.0), OffsetJoin::Round), Vec::new());
     }
 }

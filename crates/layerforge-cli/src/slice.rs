@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use layerforge_core::{
-    AdaptiveLayerSettings, Coord, ExPolygon, Layer, Model, ModelObject, Polygon, Settings,
-    adaptive_layers, fixed_layers, slice_object,
+    AdaptiveLayerSettings, Coord, ExPolygon, Layer, LayerSurfaces, Model, ModelObject, Polygon,
+    Settings, ShellSettings, adaptive_layers, classify_layers, fixed_layers, slice_object,
 };
 
 /// Layer heights used when neither the command line nor the project sets
@@ -16,6 +16,14 @@ use layerforge_core::{
 const DEFAULT_LAYER_HEIGHT: f64 = 0.2;
 const DEFAULT_MIN_LAYER_HEIGHT: f64 = 0.08;
 const DEFAULT_MAX_LAYER_HEIGHT: f64 = 0.32;
+/// Shell sizes used when the project does not set them (Creality's own
+/// defaults): layer counts, and least thicknesses in mm.
+const DEFAULT_TOP_SHELL_LAYERS: usize = 4;
+const DEFAULT_TOP_SHELL_THICKNESS: f64 = 0.8;
+const DEFAULT_BOTTOM_SHELL_LAYERS: usize = 4;
+const DEFAULT_BOTTOM_SHELL_THICKNESS: f64 = 0.0;
+/// Steepest overhang, in degrees from vertical, printed without support.
+const MAX_OVERHANG_ANGLE_DEG: f64 = 45.0;
 
 /// Options of `layerforge slice`. Doc comments become `--help` text.
 #[derive(Debug, Args)]
@@ -46,6 +54,7 @@ pub struct ObjectSlices {
     name: String,
     layers: Vec<Layer>,
     regions: Vec<Vec<ExPolygon>>,
+    surfaces: Vec<LayerSurfaces>,
 }
 
 /// Slice every object in the model.
@@ -55,6 +64,7 @@ pub struct ObjectSlices {
 /// Returns an error for invalid layer heights or geometry outside the
 /// supported coordinate range.
 pub fn slice_model(model: &Model, args: &SliceArgs) -> Result<Vec<ObjectSlices>> {
+    let shells = shell_settings(&model.settings)?;
     model
         .objects
         .iter()
@@ -62,23 +72,44 @@ pub fn slice_model(model: &Model, args: &SliceArgs) -> Result<Vec<ObjectSlices>>
             let layers = plan_layers(object, &model.settings, args)?;
             let regions = slice_object(object, &layers)
                 .with_context(|| format!("could not slice {}", object.name))?;
+            let surfaces = classify_layers(&layers, &regions, &shells)?;
             Ok(ObjectSlices {
                 name: object.name.clone(),
                 layers,
                 regions,
+                surfaces,
             })
         })
         .collect()
 }
 
+/// Parse a project setting as a number, ignoring it if it is not one.
+fn number<T: std::str::FromStr>(project: &Settings, key: &str) -> Option<T> {
+    project
+        .first(key)
+        .and_then(|value| value.trim().parse::<T>().ok())
+}
+
+/// Shell sizes from the project settings, else Creality's defaults.
+fn shell_settings(project: &Settings) -> Result<ShellSettings> {
+    Ok(ShellSettings {
+        top_layers: number(project, "top_shell_layers").unwrap_or(DEFAULT_TOP_SHELL_LAYERS),
+        top_thickness: Coord::from_mm(
+            number(project, "top_shell_thickness").unwrap_or(DEFAULT_TOP_SHELL_THICKNESS),
+        )?,
+        bottom_layers: number(project, "bottom_shell_layers")
+            .unwrap_or(DEFAULT_BOTTOM_SHELL_LAYERS),
+        bottom_thickness: Coord::from_mm(
+            number(project, "bottom_shell_thickness").unwrap_or(DEFAULT_BOTTOM_SHELL_THICKNESS),
+        )?,
+        max_overhang_angle_deg: MAX_OVERHANG_ANGLE_DEG,
+    })
+}
+
 /// Layers for one object: adaptive when asked for, else fixed. Heights come
 /// from the command line, then the project settings, then the defaults.
 fn plan_layers(object: &ModelObject, project: &Settings, args: &SliceArgs) -> Result<Vec<Layer>> {
-    let setting = |key| {
-        project
-            .first(key)
-            .and_then(|value| value.trim().parse::<f64>().ok())
-    };
+    let setting = |key| number::<f64>(project, key);
     let layer_height = args
         .layer_height
         .or_else(|| setting("layer_height"))
@@ -150,6 +181,15 @@ pub fn describe_slices(slices: &[ObjectSlices]) -> String {
             })
             .sum();
         let _ = writeln!(text, "  Sliced volume: {volume:.3} mm^3");
+        text.push_str("  Surface area over all layers (mm^2):\n");
+        for (kind, _) in SURFACE_KINDS {
+            let total: f64 = object
+                .surfaces
+                .iter()
+                .map(|layer| area(surface(layer, kind)))
+                .sum();
+            let _ = writeln!(text, "    {:<15}{total:.1}", kind.name());
+        }
     }
     text
 }
@@ -167,16 +207,24 @@ pub fn layer_svg(slices: &[ObjectSlices], z_mm: Option<f64>) -> Result<String> {
         .map(|layer| layer.top.to_mm())
         .fold(0.0_f64, f64::max);
     let z = z_mm.unwrap_or(tallest / 2.0);
-    let regions: Vec<&ExPolygon> = slices
+    let surfaces: Vec<&LayerSurfaces> = slices
         .iter()
         .filter_map(|object| {
             let index = object
                 .layers
                 .iter()
                 .position(|layer| layer.bottom.to_mm() <= z && z < layer.top.to_mm())?;
-            Some(&object.regions[index])
+            Some(&object.surfaces[index])
         })
-        .flatten()
+        .collect();
+    // Every surface but the overhangs, which overlap the others.
+    let regions: Vec<&ExPolygon> = surfaces
+        .iter()
+        .flat_map(|layer| {
+            SURFACE_KINDS[..SURFACE_KINDS.len() - 1]
+                .iter()
+                .flat_map(|&(kind, _)| surface(layer, kind))
+        })
         .collect();
     if regions.is_empty() {
         bail!("no object has a layer at {z} mm");
@@ -202,8 +250,7 @@ pub fn layer_svg(slices: &[ObjectSlices], z_mm: Option<f64>) -> Result<String> {
             r#"viewBox="{x:.3} {y:.3} {w:.3} {h:.3}">"#,
             "\n<title>Layer at {z:.3} mm</title>\n",
             // SVG's Y axis points down; flip it so the drawing matches the bed.
-            r##"<g transform="scale(1,-1)" fill="#4a90d9" stroke="#1d3d5c" "##,
-            r#"stroke-width="0.05" fill-rule="evenodd">"#,
+            r#"<g transform="scale(1,-1)" stroke-width="0.05" fill-rule="evenodd">"#,
             "\n"
         ),
         x = min_x - margin,
@@ -212,15 +259,87 @@ pub fn layer_svg(slices: &[ObjectSlices], z_mm: Option<f64>) -> Result<String> {
         h = height,
         z = z,
     );
-    for region in regions {
-        svg.push_str("<path d=\"");
-        for polygon in std::iter::once(&region.contour).chain(&region.holes) {
-            push_path(&mut svg, polygon);
+    for &(kind, style) in &SURFACE_KINDS {
+        let regions = surfaces.iter().flat_map(|layer| surface(layer, kind));
+        let mut paths = String::new();
+        for region in regions {
+            for polygon in std::iter::once(&region.contour).chain(&region.holes) {
+                push_path(&mut paths, polygon);
+            }
         }
-        svg.push_str("\"/>\n");
+        if !paths.is_empty() {
+            let _ = writeln!(
+                svg,
+                "<path class=\"{}\" {style} d=\"{paths}\"/>",
+                kind.name()
+            );
+        }
     }
     svg.push_str("</g>\n</svg>\n");
     Ok(svg)
+}
+
+/// The kinds of surface in [`LayerSurfaces`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SurfaceKind {
+    Bottom,
+    Bridge,
+    InternalSolid,
+    Sparse,
+    Top,
+    Overhang,
+}
+
+impl SurfaceKind {
+    /// Name used in the summary and as the SVG class.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Bottom => "bottom",
+            Self::Bridge => "bridge",
+            Self::InternalSolid => "internal-solid",
+            Self::Sparse => "sparse",
+            Self::Top => "top",
+            Self::Overhang => "overhang",
+        }
+    }
+}
+
+/// Every surface kind with its SVG style, drawn in this order. Overhang is
+/// last: it overlaps the others, so it is outlined, not filled.
+const SURFACE_KINDS: [(SurfaceKind, &str); 6] = [
+    (SurfaceKind::Sparse, r##"fill="#c8d6e5" stroke="#576574""##),
+    (
+        SurfaceKind::InternalSolid,
+        r##"fill="#4a90d9" stroke="#1d3d5c""##,
+    ),
+    (SurfaceKind::Bottom, r##"fill="#10ac84" stroke="#0a5e48""##),
+    (SurfaceKind::Bridge, r##"fill="#f39c12" stroke="#8a5a0a""##),
+    (SurfaceKind::Top, r##"fill="#e74c3c" stroke="#7d2318""##),
+    (
+        SurfaceKind::Overhang,
+        r##"fill="none" stroke="#8e44ad" stroke-dasharray="0.3 0.2""##,
+    ),
+];
+
+/// One kind of surface of a layer.
+fn surface(layer: &LayerSurfaces, kind: SurfaceKind) -> &[ExPolygon] {
+    match kind {
+        SurfaceKind::Bottom => &layer.bottom,
+        SurfaceKind::Bridge => &layer.bridge,
+        SurfaceKind::InternalSolid => &layer.internal_solid,
+        SurfaceKind::Sparse => &layer.sparse,
+        SurfaceKind::Top => &layer.top,
+        SurfaceKind::Overhang => &layer.overhang,
+    }
+}
+
+/// Total area of some regions in mm^2.
+fn area(regions: &[ExPolygon]) -> f64 {
+    // `sum()` of no floats is -0.0, which would print as "-0.0".
+    regions
+        .iter()
+        .map(ExPolygon::area_mm2)
+        .fold(0.0, |total, area| total + area)
 }
 
 /// Append one closed polygon as SVG path commands.
@@ -320,7 +439,9 @@ mod tests {
         assert_eq!(
             text,
             "tet\n  Layers:  30 (0.200 to 0.200 mm)\n  Most regions in a layer: 1, holes: 0\n  \
-             Sliced volume: 35.990 mm^3\n"
+             Sliced volume: 35.990 mm^3\n  Surface area over all layers (mm^2):\n    \
+             sparse         71.0\n    internal-solid 75.3\n    bottom         17.4\n    \
+             bridge         0.0\n    top            16.2\n    overhang       0.0\n"
         );
     }
 
@@ -333,7 +454,11 @@ mod tests {
         assert!(svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\""));
         assert!(svg.contains("<title>Layer at 3.000 mm</title>"));
         assert!(svg.contains("scale(1,-1)"));
-        assert_eq!(svg.matches("<path ").count(), 1);
+        // A narrowing shape: sparse inside, solid shell, exposed top ring.
+        assert_eq!(svg.matches("<path ").count(), 3);
+        for kind in ["sparse", "internal-solid", "top"] {
+            assert!(svg.contains(&format!("class=\"{kind}\"")));
+        }
     }
 
     #[test]
