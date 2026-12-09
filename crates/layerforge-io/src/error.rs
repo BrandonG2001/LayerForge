@@ -18,6 +18,15 @@ pub enum IoError {
         #[source]
         source: io::Error,
     },
+    /// The output file could not be created.
+    #[error("failed to create {}", path.display())]
+    Create {
+        /// The file that failed.
+        path: PathBuf,
+        /// The underlying operating-system error.
+        #[source]
+        source: io::Error,
+    },
     /// A stream or archive entry could not be read or written.
     #[error("I/O error while reading or writing model data")]
     Io(#[from] io::Error),

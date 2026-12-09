@@ -9,6 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+earcut.workspace = true
 glam.workspace = true
 rayon.workspace = true
 thiserror.workspace = true

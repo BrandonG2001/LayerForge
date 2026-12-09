@@ -117,17 +117,17 @@ impl FaceAdjacency {
 
 /// One triangle's use of an edge, for sorting edges together.
 #[derive(Debug, Clone, Copy)]
-struct EdgeUse {
+pub(crate) struct EdgeUse {
     /// Lower vertex index in the high 32 bits, higher in the low 32 bits.
-    key: u64,
+    pub(crate) key: u64,
     /// `triangle * 3 + side`.
-    corner: u32,
+    pub(crate) corner: u32,
     /// Whether the triangle traverses the edge from lower to higher vertex.
-    forward: bool,
+    pub(crate) forward: bool,
 }
 
 impl EdgeUse {
-    fn triangle_and_side(self) -> (u32, usize) {
+    pub(crate) fn triangle_and_side(self) -> (u32, usize) {
         (self.corner / 3, (self.corner % 3) as usize)
     }
 }
@@ -179,8 +179,8 @@ impl DisjointSets {
 /// the precision every mesh file format stores.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TriangleMesh {
-    vertices: Vec<Vec3>,
-    triangles: Vec<[u32; 3]>,
+    pub(crate) vertices: Vec<Vec3>,
+    pub(crate) triangles: Vec<[u32; 3]>,
 }
 
 impl TriangleMesh {
@@ -502,7 +502,7 @@ impl TriangleMesh {
     }
 
     /// Every triangle edge, sorted so uses of the same edge are adjacent.
-    fn sorted_edge_uses(&self) -> Vec<EdgeUse> {
+    pub(crate) fn sorted_edge_uses(&self) -> Vec<EdgeUse> {
         let mut edges: Vec<EdgeUse> =
             self.triangles
                 .par_iter()
