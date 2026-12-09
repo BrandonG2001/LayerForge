@@ -17,5 +17,5 @@ shared doc: https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt. Tick items there 
 ## Next steps
 
 - [x] Phase 0: workspace, licences, README, CHANGELOG, icon, CI, benchmark harness
-- [ ] Phase 0: confirm CI is green on all three targets
+- [x] Phase 0: CI green on Windows x86-64, Linux x86-64, Linux ARM64
 - [ ] Phase 1: core math types, indexed triangle mesh, STL import
