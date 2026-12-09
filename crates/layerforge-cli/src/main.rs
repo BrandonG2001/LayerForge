@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use layerforge_core::TriangleMesh;
+use layerforge_core::{Model, TriangleMesh};
 
 /// LayerForge 3D print slicer.
 #[derive(Debug, Parser)]
@@ -18,9 +18,9 @@ struct Cli {
 /// Subcommands. Doc comments on variants become `--help` text.
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Load a model and print its size, volume and mesh checks.
+    /// Load a model and print each object's size, volume and mesh checks.
     Info {
-        /// Model file to inspect (.stl).
+        /// Model file to inspect (.stl, .obj or .3mf).
         path: PathBuf,
     },
 }
@@ -40,31 +40,45 @@ fn main() -> Result<()> {
 
 /// Load `path` and describe it.
 fn info(path: &Path) -> Result<String> {
-    let mesh = layerforge_io::read_model(path)
+    let model = layerforge_io::read_model(path)
         .with_context(|| format!("could not load {}", path.display()))?;
-    Ok(describe(&mesh))
+    Ok(describe_model(&model))
 }
 
-/// Human-readable summary of a mesh.
-fn describe(mesh: &TriangleMesh) -> String {
+/// Human-readable summary of every object in a model.
+fn describe_model(model: &Model) -> String {
+    let mut text = format!("Objects: {}\n", model.objects.len());
+    for (index, object) in model.objects.iter().enumerate() {
+        // `write!` into a String cannot fail; `let _ =` discards the `Ok(())`.
+        let _ = writeln!(text, "\n[{}] {}", index + 1, object.name);
+        text.push_str(&describe_mesh(&object.mesh));
+    }
+    text
+}
+
+/// Human-readable summary of one mesh, indented under its object.
+fn describe_mesh(mesh: &TriangleMesh) -> String {
     let mut text = format!(
-        "Triangles: {}\nVertices:  {}\n",
+        "  Triangles: {}\n  Vertices:  {}\n",
         mesh.triangle_count(),
         mesh.vertex_count()
     );
-    // `write!` into a String cannot fail; `let _ =` discards the `Ok(())`.
     if let Some(bounds) = mesh.bounding_box() {
         let [x, y, z] = bounds.size().to_array();
-        let _ = writeln!(text, "Size:      {x:.3} x {y:.3} x {z:.3} mm");
+        let _ = writeln!(text, "  Size:      {x:.3} x {y:.3} x {z:.3} mm");
+    }
+    let parts = mesh.split_into_parts().len();
+    if parts > 1 {
+        let _ = writeln!(text, "  Parts:     {parts} separate shells");
     }
     let edges = mesh.edge_report();
     if edges.is_watertight() {
-        let _ = writeln!(text, "Volume:    {:.3} mm^3", mesh.volume());
-        let _ = writeln!(text, "Mesh:      watertight ({} edges)", edges.edge_count);
+        let _ = writeln!(text, "  Volume:    {:.3} mm^3", mesh.volume());
+        let _ = writeln!(text, "  Mesh:      watertight ({} edges)", edges.edge_count);
     } else {
         let _ = writeln!(
             text,
-            "Mesh:      needs repair: {} open, {} non-manifold, {} flipped edges",
+            "  Mesh:      needs repair: {} open, {} non-manifold, {} flipped edges",
             edges.boundary_edges, edges.non_manifold_edges, edges.misoriented_edges
         );
     }
@@ -74,13 +88,16 @@ fn describe(mesh: &TriangleMesh) -> String {
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory;
-    use layerforge_core::glam::Vec3;
+    use layerforge_core::ModelObject;
+    use layerforge_core::glam::{Affine3A, Vec3};
 
     use super::*;
 
-    fn tetrahedron(triangles: Vec<[u32; 3]>) -> TriangleMesh {
+    const CLOSED: [[u32; 3]; 4] = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+
+    fn tetrahedron(triangles: &[[u32; 3]]) -> TriangleMesh {
         let vertices = vec![Vec3::ZERO, Vec3::X * 6.0, Vec3::Y * 6.0, Vec3::Z * 6.0];
-        TriangleMesh::new(vertices, triangles).expect("valid tetrahedron")
+        TriangleMesh::new(vertices, triangles.to_vec()).expect("valid tetrahedron")
     }
 
     #[test]
@@ -97,25 +114,54 @@ mod tests {
 
     #[test]
     fn describe_watertight_mesh_reports_volume() {
-        let mesh = tetrahedron(vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]);
-
-        let text = describe(&mesh);
+        let text = describe_mesh(&tetrahedron(&CLOSED));
 
         assert_eq!(
             text,
-            "Triangles: 4\nVertices:  4\nSize:      6.000 x 6.000 x 6.000 mm\n\
-             Volume:    36.000 mm^3\nMesh:      watertight (6 edges)\n"
+            "  Triangles: 4\n  Vertices:  4\n  Size:      6.000 x 6.000 x 6.000 mm\n\
+             \x20 Volume:    36.000 mm^3\n  Mesh:      watertight (6 edges)\n"
         );
     }
 
     #[test]
     fn describe_open_mesh_reports_repair_need() {
-        let mesh = tetrahedron(vec![[0, 2, 1], [0, 1, 3], [0, 3, 2]]);
-
-        let text = describe(&mesh);
+        let text = describe_mesh(&tetrahedron(&CLOSED[..3]));
 
         assert!(text.contains("needs repair: 3 open, 0 non-manifold, 0 flipped edges"));
         assert!(!text.contains("Volume"));
+    }
+
+    #[test]
+    fn describe_reports_separate_shells() {
+        let mut mesh = tetrahedron(&CLOSED);
+        let mut moved = tetrahedron(&CLOSED);
+        moved.apply_transform(&Affine3A::from_translation(Vec3::X * 50.0));
+        mesh.append(&moved).expect("small meshes fit");
+
+        let text = describe_mesh(&mesh);
+
+        assert!(text.contains("Parts:     2 separate shells"));
+    }
+
+    #[test]
+    fn describe_model_lists_each_object() {
+        let model = Model {
+            objects: vec![
+                ModelObject {
+                    name: "left".into(),
+                    mesh: tetrahedron(&CLOSED),
+                },
+                ModelObject {
+                    name: "right".into(),
+                    mesh: tetrahedron(&CLOSED),
+                },
+            ],
+        };
+
+        let text = describe_model(&model);
+
+        assert!(text.starts_with("Objects: 2\n\n[1] left\n  Triangles: 4\n"));
+        assert!(text.contains("\n[2] right\n"));
     }
 
     #[test]

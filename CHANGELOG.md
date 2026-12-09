@@ -8,6 +8,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- 3MF import (core spec plus Production-extension part references, units,
+  nested components and transforms; vertex and triangle lists parse in
+  parallel) and 3MF export.
+- OBJ import (polygons fan-triangulated, relative indices, `v/vt/vn` forms).
+- `Model` and `ModelObject` types: `read_model` now returns every object in a
+  file; `layerforge info` reports each object and counts separate shells.
+- `TriangleMesh::face_adjacency`, `split_into_parts` and `append`.
 - `layerforge-io` crate: ASCII and binary STL import (parallel binary decode),
   binary STL export, and `read_model` dispatch by file extension.
 - `TriangleMesh` in `layerforge-core`: vertex welding from triangle soups,
@@ -26,3 +33,9 @@ All notable changes to this project are documented here. The format follows
 - CI for formatting, clippy, tests, docs and benchmark builds on Windows
   x86-64, Linux x86-64 and Linux ARM64.
 - Dual MIT / Apache-2.0 licensing.
+
+### Changed
+
+- `IoError::Write` is now `IoError::Io` and covers reads too.
+- `TriangleMesh::new` rejects meshes with more than `u32::MAX` corners.
+- Repository files use LF line endings on every platform (`.gitattributes`).

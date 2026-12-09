@@ -7,6 +7,7 @@
 mod coord;
 mod error;
 mod mesh;
+mod model;
 
 // `pub use` re-exports items so callers write `layerforge_core::Coord`
 // instead of `layerforge_core::coord::Coord` (like `from .coord import Coord`
@@ -15,4 +16,5 @@ pub use coord::{Coord, MAX_ABS_MM, Point2, UNITS_PER_MM};
 pub use error::CoreError;
 /// Re-exported so every crate uses the same `glam` version as the mesh API.
 pub use glam;
-pub use mesh::{Aabb, EdgeReport, TriangleMesh};
+pub use mesh::{Aabb, EdgeReport, FaceAdjacency, TriangleMesh};
+pub use model::{Model, ModelObject};

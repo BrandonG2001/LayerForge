@@ -10,14 +10,17 @@ authors.workspace = true
 
 [dependencies]
 layerforge-core.workspace = true
+memchr.workspace = true
+quick-xml.workspace = true
 rayon.workspace = true
 thiserror.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
 
 [[bench]]
-name = "stl"
+name = "load"
 harness = false
 
 [lints]

@@ -19,7 +19,7 @@ You need Rust 1.86 or newer (install it with [rustup](https://rustup.rs)).
 ```sh
 cargo build --release
 ./target/release/layerforge --version
-./target/release/layerforge info model.stl
+./target/release/layerforge info model.3mf
 ```
 
 On Windows the build embeds `assets/icon.ico` into `layerforge.exe`. That needs the Windows SDK resource compiler (`rc.exe`), which comes with the Visual Studio Build Tools.
@@ -39,7 +39,7 @@ cargo doc --workspace --no-deps --open                   # API docs
 | Crate | Purpose |
 | --- | --- |
 | `crates/layerforge-core` | Triangle meshes, transforms, mesh checks and fixed-point coordinates |
-| `crates/layerforge-io` | Model file import and export (STL so far) |
+| `crates/layerforge-io` | Model import (STL, OBJ, 3MF) and export (STL, 3MF) |
 | `crates/layerforge-cli` | The `layerforge` executable |
 
 New crates (`slice`, `path`, `gcode`, `profiles`, `connect`, `gui`) are added when their roadmap phase starts.

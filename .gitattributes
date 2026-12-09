@@ -1,0 +1,4 @@
+# Keep LF line endings on every platform; Git converts nothing.
+* text=auto eol=lf
+*.png binary
+*.ico binary
