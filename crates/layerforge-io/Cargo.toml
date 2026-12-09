@@ -13,6 +13,7 @@ layerforge-core.workspace = true
 memchr.workspace = true
 quick-xml.workspace = true
 rayon.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 truck-meshalgo = { workspace = true, optional = true }
 truck-stepio = { workspace = true, optional = true }

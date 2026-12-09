@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use layerforge_core::glam::Vec3;
-use layerforge_core::{Model, ModelObject, RepairReport, TriangleMesh};
+use layerforge_core::{
+    Model, ModelObject, ObjectPart, PartKind, Plate, RepairReport, TriangleMesh,
+};
 
 /// LayerForge 3D print slicer.
 #[derive(Debug, Parser)]
@@ -52,7 +54,7 @@ enum Command {
 /// subcommand fails.
 fn main() -> Result<()> {
     let report = match Cli::parse().command {
-        Command::Info { path } => describe_model(&load(&path)?),
+        Command::Info { path } => describe_model(&load(&path)?)?,
         Command::Repair { input, output } => {
             let mut model = load(&input)?;
             let report = repair_model(&mut model);
@@ -88,13 +90,21 @@ fn save(path: &Path, model: &Model) -> Result<()> {
         .with_context(|| format!("could not save {}", path.display()))
 }
 
-/// Repair every object in place and describe what changed.
+/// Repair every part in place and describe what changed, one line per part
+/// (labelled `object / part` when an object has several).
 fn repair_model(model: &mut Model) -> String {
     let mut text = String::new();
     for object in &mut model.objects {
-        let report = object.mesh.repair();
-        // `write!` into a String cannot fail; `let _ =` discards the `Ok(())`.
-        let _ = writeln!(text, "{}: {}", object.name, describe_repair(&report));
+        let several = object.parts.len() > 1;
+        for part in &mut object.parts {
+            let report = describe_repair(&part.mesh.repair());
+            // `write!` into a String cannot fail; `let _ =` discards the `Ok(())`.
+            let _ = if several {
+                writeln!(text, "{} / {}: {report}", object.name, part.name)
+            } else {
+                writeln!(text, "{}: {report}", object.name)
+            };
+        }
     }
     text
 }
@@ -126,36 +136,106 @@ fn describe_repair(report: &RepairReport) -> String {
     parts.join(", ")
 }
 
-/// Cut every object at `height` mm, keeping each non-empty piece as an
-/// object named `<name> (below)` or `<name> (above)`.
+/// Cut every object at `height` mm into objects named `<name> (below)` and
+/// `<name> (above)`. Each part is cut, keeping its kind and settings; a
+/// piece with no printed geometry is dropped. Pieces stay on their object's
+/// plate, and project settings are kept.
 fn cut_model(model: &Model, height: f32) -> Result<Model> {
     let origin = Vec3::new(0.0, 0.0, height);
     let mut objects = Vec::with_capacity(model.objects.len() * 2);
+    // `pieces[i]` lists the new indices of the pieces of object `i`.
+    let mut pieces = Vec::with_capacity(model.objects.len());
     for object in &model.objects {
-        let (below, above) = object
-            .mesh
-            .cut_by_plane(origin, Vec3::Z)
-            .with_context(|| format!("could not cut {}", object.name))?;
-        for (mesh, side) in [(below, "below"), (above, "above")] {
-            if !mesh.is_empty() {
-                objects.push(ModelObject {
-                    name: format!("{} ({side})", object.name),
-                    mesh,
-                });
+        let mut below = ModelObject {
+            name: format!("{} (below)", object.name),
+            parts: Vec::new(),
+            settings: object.settings.clone(),
+        };
+        let mut above = ModelObject {
+            name: format!("{} (above)", object.name),
+            ..below.clone()
+        };
+        for part in &object.parts {
+            let (behind, in_front) = part
+                .mesh
+                .cut_by_plane(origin, Vec3::Z)
+                .with_context(|| format!("could not cut {} / {}", object.name, part.name))?;
+            for (piece, mesh) in [(&mut below, behind), (&mut above, in_front)] {
+                if !mesh.is_empty() {
+                    piece.parts.push(ObjectPart {
+                        mesh,
+                        ..part.clone()
+                    });
+                }
+            }
+        }
+        let mut indices = Vec::with_capacity(2);
+        for piece in [below, above] {
+            if piece.parts.iter().any(|part| part.kind == PartKind::Normal) {
+                indices.push(objects.len());
+                objects.push(piece);
+            }
+        }
+        pieces.push(indices);
+    }
+    let plates = model
+        .plates
+        .iter()
+        .map(|plate| Plate {
+            objects: plate
+                .objects
+                .iter()
+                .flat_map(|&index| pieces.get(index).into_iter().flatten().copied())
+                .collect(),
+            ..plate.clone()
+        })
+        .collect();
+    Ok(Model {
+        objects,
+        plates,
+        settings: model.settings.clone(),
+    })
+}
+
+/// Human-readable summary of a model: project settings and plates when
+/// present, then each object's printed geometry and its other parts.
+fn describe_model(model: &Model) -> Result<String> {
+    let mut text = String::new();
+    let project = [
+        ("Printer", "printer_settings_id"),
+        ("Process", "print_settings_id"),
+        ("Filament", "filament_settings_id"),
+    ];
+    for (label, key) in project {
+        if let Some(value) = model.settings.first(key) {
+            let _ = writeln!(text, "{label}: {value}");
+        }
+    }
+    if !model.plates.is_empty() {
+        let _ = writeln!(text, "Plates:  {}", model.plates.len());
+    }
+    let _ = writeln!(text, "Objects: {}", model.objects.len());
+    for (index, object) in model.objects.iter().enumerate() {
+        let _ = writeln!(text, "\n[{}] {}", index + 1, object.name);
+        text.push_str(&describe_mesh(&object.printable_mesh()?));
+        for part in &object.parts {
+            if let Some(kind) = special_part_label(part.kind) {
+                let _ = writeln!(text, "  {kind}: {}", part.name);
             }
         }
     }
-    Ok(Model { objects })
+    Ok(text)
 }
 
-/// Human-readable summary of every object in a model.
-fn describe_model(model: &Model) -> String {
-    let mut text = format!("Objects: {}\n", model.objects.len());
-    for (index, object) in model.objects.iter().enumerate() {
-        let _ = writeln!(text, "\n[{}] {}", index + 1, object.name);
-        text.push_str(&describe_mesh(&object.mesh));
+/// Label for a part that is not printed geometry, or `None` for a normal part.
+fn special_part_label(kind: PartKind) -> Option<&'static str> {
+    match kind {
+        PartKind::Normal => None,
+        PartKind::NegativeVolume => Some("Negative volume"),
+        PartKind::Modifier => Some("Modifier"),
+        PartKind::SupportBlocker => Some("Support blocker"),
+        PartKind::SupportEnforcer => Some("Support enforcer"),
     }
-    text
 }
 
 /// Human-readable summary of one mesh, indented under its object.
@@ -190,6 +270,7 @@ fn describe_mesh(mesh: &TriangleMesh) -> String {
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory;
+    use layerforge_core::SettingValue;
     use layerforge_core::glam::Affine3A;
 
     use super::*;
@@ -203,11 +284,29 @@ mod tests {
 
     fn model(mesh: TriangleMesh) -> Model {
         Model {
-            objects: vec![ModelObject {
-                name: "tet".into(),
-                mesh,
-            }],
+            objects: vec![ModelObject::from_mesh("tet", mesh)],
+            ..Model::default()
         }
+    }
+
+    /// A tetrahedron object with a modifier part, on plate 1 of a project.
+    fn project() -> Model {
+        let mut project = model(tetrahedron(&CLOSED));
+        project.objects[0].parts.push(ObjectPart {
+            name: "dense".into(),
+            kind: PartKind::Modifier,
+            mesh: tetrahedron(&CLOSED),
+            ..ObjectPart::default()
+        });
+        project.plates.push(Plate {
+            objects: vec![0],
+            ..Plate::default()
+        });
+        project.settings.insert(
+            "printer_settings_id",
+            SettingValue::Single("Ender-3 V3 KE".into()),
+        );
+        project
     }
 
     #[test]
@@ -269,12 +368,10 @@ mod tests {
     #[test]
     fn describe_model_lists_each_object() {
         let mut two = model(tetrahedron(&CLOSED));
-        two.objects.push(ModelObject {
-            name: "right".into(),
-            mesh: tetrahedron(&CLOSED),
-        });
+        two.objects
+            .push(ModelObject::from_mesh("right", tetrahedron(&CLOSED)));
 
-        let text = describe_model(&two);
+        let text = describe_model(&two).expect("small meshes merge");
 
         assert!(text.starts_with("Objects: 2\n\n[1] tet\n  Triangles: 4\n"));
         assert!(text.contains("\n[2] right\n"));
@@ -287,7 +384,7 @@ mod tests {
         let text = repair_model(&mut open);
 
         assert_eq!(text, "tet: 1 holes filled\n");
-        assert!(open.objects[0].mesh.edge_report().is_watertight());
+        assert!(open.objects[0].parts[0].mesh.edge_report().is_watertight());
     }
 
     #[test]
@@ -307,7 +404,11 @@ mod tests {
             .map(|object| object.name.as_str())
             .collect();
         assert_eq!(names, ["tet (below)", "tet (above)"]);
-        let total: f64 = cut.objects.iter().map(|object| object.mesh.volume()).sum();
+        let total: f64 = cut
+            .objects
+            .iter()
+            .map(|object| object.parts[0].mesh.volume())
+            .sum();
         assert!((total - 36.0).abs() < 1e-3);
     }
 
@@ -324,5 +425,51 @@ mod tests {
         let error = load(Path::new("missing.stl")).expect_err("file does not exist");
 
         assert!(format!("{error:#}").starts_with("could not load missing.stl: failed to read"));
+    }
+
+    #[test]
+    fn describe_model_shows_project_and_special_parts() {
+        let text = describe_model(&project()).expect("small meshes merge");
+
+        assert!(text.starts_with(
+            "Printer: Ender-3 V3 KE
+Plates:  1
+Objects: 1
+"
+        ));
+        // Only the normal part counts towards the printed geometry.
+        assert!(text.contains(
+            "  Triangles: 4
+"
+        ));
+        assert!(text.ends_with(
+            "  Modifier: dense
+"
+        ));
+    }
+
+    #[test]
+    fn repair_model_labels_parts_of_multi_part_objects() {
+        let text = repair_model(&mut project());
+
+        assert_eq!(
+            text,
+            "tet / tet: no changes needed
+tet / dense: no changes needed
+"
+        );
+    }
+
+    #[test]
+    fn cut_model_keeps_parts_plates_and_settings() {
+        let cut = cut_model(&project(), 3.0).expect("valid cut");
+
+        assert_eq!(cut.objects.len(), 2);
+        for piece in &cut.objects {
+            let kinds: Vec<PartKind> = piece.parts.iter().map(|part| part.kind).collect();
+            assert_eq!(kinds, [PartKind::Normal, PartKind::Modifier]);
+        }
+        assert_eq!(cut.plates[0].objects, [0, 1]);
+        assert_eq!(cut.settings, project().settings);
     }
 }

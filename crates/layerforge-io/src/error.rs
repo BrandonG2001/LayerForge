@@ -93,6 +93,15 @@ pub enum IoError {
         /// What was wrong.
         reason: &'static str,
     },
+    /// A project's `project_settings.config` is not a JSON object.
+    #[error("invalid project settings: {0}")]
+    ProjectSettingsJson(#[from] serde_json::Error),
+    /// A project setting is neither a string nor a list of strings.
+    #[error("project setting '{key}' is not text or a list of text")]
+    ProjectSettingValue {
+        /// The setting's name.
+        key: String,
+    },
     /// The data is not a STEP exchange file.
     #[error("not a valid STEP file")]
     StepSyntax,

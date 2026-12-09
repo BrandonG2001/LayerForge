@@ -8,6 +8,16 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Creality Print project files: 3MF import reads object and part names,
+  part types (modifier, negative volume, support blocker and enforcer),
+  per-object and per-part setting overrides, plates, and the project's full
+  print settings. 3MF export writes the same project layout. Source-file
+  paths stored in projects are dropped on load.
+- `Model` now has `plates` and `settings`. Objects are made of `ObjectPart`s,
+  each with a `PartKind` and its own settings.
+- `layerforge info` shows the printer, process, filament and plate count,
+  and lists special parts. `repair` and `cut` work part by part and keep
+  plates and settings.
 - STEP import (`.step`, `.stp`) through the pure-Rust `truck` kernel: shells
   are tessellated in parallel to within 0.01 mm, and metric, inch and foot
   units are converted to millimetres. Assembly placements are not applied
@@ -49,6 +59,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- `ModelObject` holds `parts` instead of a single `mesh`; use
+  `ModelObject::from_mesh` and `ModelObject::printable_mesh`.
+- 3MF export uses the Creality/Bambu project layout (one model part per
+  object, Production extension).
 - `IoError::Write` is now `IoError::Io` and covers reads too.
 - `TriangleMesh::new` rejects meshes with more than `u32::MAX` corners.
 - Repository files use LF line endings on every platform (`.gitattributes`).

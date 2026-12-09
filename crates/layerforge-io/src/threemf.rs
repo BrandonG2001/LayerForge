@@ -7,8 +7,14 @@
 //! other parts through a `path` attribute, which slicer project files use to
 //! store one part per object.
 //!
-//! Import flattens each build item into one mesh in plate coordinates.
-//! Export writes one mesh object and one build item per model object.
+//! Import turns each build item into an object in plate coordinates, with
+//! one part per component (or one part for a plain mesh object). Slicer
+//! project metadata (names, part types, plates, settings; see
+//! [`crate::project`]) is applied when present.
+//!
+//! Export uses the same project layout: a root part of component objects,
+//! one `3D/Objects/object_N.model` part per object holding its part meshes,
+//! and the project metadata files.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -19,7 +25,7 @@ use std::path::Path;
 use std::str::FromStr;
 
 use layerforge_core::glam::{Affine3A, Vec3};
-use layerforge_core::{Model, ModelObject, TriangleMesh};
+use layerforge_core::{Model, ModelObject, ObjectPart, PartKind, Plate, Settings, TriangleMesh};
 use memchr::{memchr, memmem, memrchr};
 use quick_xml::escape::escape;
 use quick_xml::events::attributes::Attribute;
@@ -30,6 +36,10 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::IoError;
+use crate::project::{
+    MODEL_SETTINGS_PATH, ModelSettings, ObjectMetadata, PROJECT_SETTINGS_PATH, model_settings_xml,
+    parse_model_settings, parse_project_settings, project_settings_json,
+};
 
 /// Relationship type that marks the root model part.
 const MODEL_RELATIONSHIP: &str = "http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel";
@@ -60,6 +70,13 @@ const RELATIONSHIPS_XML: &str = concat!(
     r#"Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>"#,
     "</Relationships>"
 );
+const CORE_NAMESPACE: &str = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02";
+const PRODUCTION_NAMESPACE: &str =
+    "http://schemas.microsoft.com/3dmanufacturing/production/2015/06";
+/// Namespace of the `3mfVersion` marker that project-aware slicers look for.
+const BAMBU_NAMESPACE: &str = "http://schemas.bambulab.com/package/2021";
+/// 3MF transform for "no transform".
+const IDENTITY_TRANSFORM: &str = "1 0 0 0 1 0 0 0 1 0 0 0";
 
 /// A reference to an object: a build item or a component.
 #[derive(Debug, Clone, PartialEq)]
@@ -123,7 +140,8 @@ impl ObjectBuilder {
 ///
 /// # Returns
 ///
-/// One object per build item, in plate coordinates.
+/// One object per build item, in plate coordinates, with project plates and
+/// settings when the file has them.
 ///
 /// # Errors
 ///
@@ -147,7 +165,10 @@ pub fn read_3mf(path: &Path) -> Result<Model, IoError> {
 /// # Returns
 ///
 /// One object per build item, with component and item transforms and the
-/// model's unit applied, so coordinates are plate millimetres.
+/// model's unit applied, so coordinates are plate millimetres. Each
+/// component of an object becomes one part. Project metadata, when present,
+/// names objects and parts, sets part types and overrides, and fills
+/// [`Model::plates`] and [`Model::settings`].
 ///
 /// # Errors
 ///
@@ -159,6 +180,8 @@ pub fn read_3mf(path: &Path) -> Result<Model, IoError> {
 /// Returns [`IoError::ThreeMfComponentDepth`] for cyclic components.
 /// Returns [`IoError::ThreeMfPartTooLarge`] for oversized parts.
 /// Returns [`IoError::Mesh`] for invalid geometry.
+/// Returns [`IoError::ProjectSettingsJson`] or [`IoError::ProjectSettingValue`]
+/// for invalid project settings.
 pub fn parse_3mf<R: Read + Seek>(reader: R) -> Result<Model, IoError> {
     let mut archive = ZipArchive::new(reader)?;
     let root = root_part_path(&mut archive)?;
@@ -173,19 +196,70 @@ pub fn parse_3mf<R: Read + Seek>(reader: R) -> Result<Model, IoError> {
         .map(|(key, bytes)| Ok((key.clone(), parse_part(bytes)?)))
         .collect::<Result<HashMap<_, _>, IoError>>()?;
 
+    let metadata = match read_optional(&mut archive, MODEL_SETTINGS_PATH)? {
+        Some(bytes) => parse_model_settings(&bytes)?,
+        None => ModelSettings::default(),
+    };
+    let settings = match read_optional(&mut archive, PROJECT_SETTINGS_PATH)? {
+        Some(bytes) => parse_project_settings(&bytes)?,
+        None => Settings::default(),
+    };
+
     let root_part = parts
         .get(&root)
         .ok_or_else(|| IoError::ThreeMfMissingPart { path: root.clone() })?;
+    // Plates name (object id, instance) pairs, where the instance counts the
+    // build items placing that object so far.
+    let mut instance_counts: HashMap<u32, u32> = HashMap::new();
+    let mut object_index = HashMap::new();
     let objects = root_part
         .build
         .iter()
-        .map(|item| build_object(&parts, &root, item))
+        .enumerate()
+        .map(|(index, item)| {
+            let instance = instance_counts.entry(item.object_id).or_default();
+            object_index.insert((item.object_id, *instance), index);
+            *instance += 1;
+            build_object(&parts, &root, item, metadata.objects.get(&item.object_id))
+        })
         .collect::<Result<_, _>>()?;
-    Ok(Model { objects })
+    let plates = metadata
+        .plates
+        .into_iter()
+        .map(|plate| Plate {
+            name: plate.name,
+            locked: plate.locked,
+            objects: plate
+                .instances
+                .iter()
+                .filter_map(|key| object_index.get(key).copied())
+                .collect(),
+        })
+        .collect();
+    Ok(Model {
+        objects,
+        plates,
+        settings,
+    })
 }
 
-/// Write a model as a 3MF package: one mesh object and one build item per
-/// model object. XML is formatted in parallel.
+/// Read an entry by case-insensitive name, or `None` if there is none.
+fn read_optional<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    name: &str,
+) -> Result<Option<Vec<u8>>, IoError> {
+    let found = entry_names(archive)?
+        .into_iter()
+        .find(|entry| entry.eq_ignore_ascii_case(name));
+    found.map(|entry| read_entry(archive, &entry)).transpose()
+}
+
+/// Write a model as a 3MF project package, in the layout Creality Print
+/// and Bambu Studio save: one component object per model object in the root
+/// part, its part meshes in `3D/Objects/object_N.model`, and
+/// `Metadata/model_settings.config` with names, part types, overrides and
+/// plates. `Metadata/project_settings.config` is written when the model has
+/// settings. XML is formatted in parallel.
 ///
 /// # Arguments
 ///
@@ -205,7 +279,10 @@ pub fn parse_3mf<R: Read + Seek>(reader: R) -> Result<Model, IoError> {
 /// use layerforge_core::{Model, ModelObject, TriangleMesh};
 ///
 /// let mesh = TriangleMesh::new(vec![Vec3::ZERO, Vec3::X, Vec3::Y], vec![[0, 1, 2]])?;
-/// let model = Model { objects: vec![ModelObject { name: "tri".into(), mesh }] };
+/// let model = Model {
+///     objects: vec![ModelObject::from_mesh("tri", mesh)],
+///     ..Model::default()
+/// };
 /// let mut file = Cursor::new(Vec::new());
 /// layerforge_io::write_3mf(&model, &mut file)?;
 /// file.set_position(0);
@@ -223,31 +300,135 @@ pub fn write_3mf<W: Write + Seek>(model: &Model, writer: W) -> Result<(), IoErro
     zip.start_file("_rels/.rels", options)?;
     zip.write_all(RELATIONSHIPS_XML.as_bytes())?;
     zip.start_file("3D/3dmodel.model", options)?;
-    write_model_xml(model, &mut zip)?;
+    zip.write_all(root_model_xml(model).as_bytes())?;
+    zip.start_file("3D/_rels/3dmodel.model.rels", options)?;
+    zip.write_all(object_relationships_xml(model.objects.len()).as_bytes())?;
+    for (index, object) in model.objects.iter().enumerate() {
+        zip.start_file(object_part_path(index), options)?;
+        write_object_part(index, object, &mut zip)?;
+    }
+    zip.start_file(MODEL_SETTINGS_PATH, options)?;
+    zip.write_all(model_settings_xml(model).as_bytes())?;
+    if !model.settings.is_empty() {
+        zip.start_file(PROJECT_SETTINGS_PATH, options)?;
+        zip.write_all(project_settings_json(&model.settings)?.as_bytes())?;
+    }
     zip.finish()?;
     Ok(())
 }
 
-/// Write the root model XML.
-fn write_model_xml(model: &Model, out: &mut impl Write) -> Result<(), IoError> {
-    out.write_all(
+/// Package path of object `index`'s part meshes, without the leading slash.
+fn object_part_path(index: usize) -> String {
+    format!("3D/Objects/object_{}.model", index + 1)
+}
+
+/// A UUID that is unique within one written package: `group` says what it
+/// names (1 build, 2 item, 3 object, 4 component, 5 part mesh), `a` and `b`
+/// which one. The Production extension requires one on each build, item,
+/// object and component.
+fn package_uuid(group: u16, a: usize, b: usize) -> String {
+    format!("{a:08x}-{group:04x}-4000-8000-{b:012x}")
+}
+
+/// The XML declaration and opening `<model>` tag shared by every part.
+fn model_start_tag() -> String {
+    format!(
         concat!(
             r#"<?xml version="1.0" encoding="UTF-8"?>"#,
             "\n",
-            r#"<model unit="millimeter" xml:lang="en-US" "#,
-            r#"xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">"#,
-            "\n<resources>\n"
-        )
-        .as_bytes(),
-    )?;
+            r#"<model unit="millimeter" xml:lang="en-US" xmlns="{}" "#,
+            r#"xmlns:BambuStudio="{}" xmlns:p="{}" requiredextensions="p">"#,
+            "\n"
+        ),
+        CORE_NAMESPACE, BAMBU_NAMESPACE, PRODUCTION_NAMESPACE
+    )
+}
+
+/// The root part: one component object and one build item per model object.
+fn root_model_xml(model: &Model) -> String {
+    let mut xml = model_start_tag();
+    let _ = writeln!(
+        xml,
+        r#"<metadata name="Application">LayerForge {}</metadata>"#,
+        env!("CARGO_PKG_VERSION")
+    );
+    xml.push_str("<metadata name=\"BambuStudio:3mfVersion\">1</metadata>\n<resources>\n");
     for (index, object) in model.objects.iter().enumerate() {
-        let id = index + 1;
-        let name = escape(object.name.as_str());
+        let _ = writeln!(
+            xml,
+            r#"<object id="{}" p:UUID="{}" type="model" name="{}"><components>"#,
+            index + 1,
+            package_uuid(3, index, 0),
+            escape(object.name.as_str())
+        );
+        for part_index in 0..object.parts.len() {
+            let _ = writeln!(
+                xml,
+                r#"<component p:path="/{}" objectid="{}" p:UUID="{}" transform="{}"/>"#,
+                object_part_path(index),
+                part_index + 1,
+                package_uuid(4, index, part_index),
+                IDENTITY_TRANSFORM
+            );
+        }
+        xml.push_str("</components></object>\n");
+    }
+    let _ = writeln!(
+        xml,
+        "</resources>\n<build p:UUID=\"{}\">",
+        package_uuid(1, 0, 0)
+    );
+    for index in 0..model.objects.len() {
+        let _ = writeln!(
+            xml,
+            r#"<item objectid="{}" p:UUID="{}" transform="{}" printable="1"/>"#,
+            index + 1,
+            package_uuid(2, index, 0),
+            IDENTITY_TRANSFORM
+        );
+    }
+    xml.push_str("</build>\n</model>\n");
+    xml
+}
+
+/// Relationships from the root part to each object's part.
+fn object_relationships_xml(object_count: usize) -> String {
+    let mut xml = String::from(concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        "\n",
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+        "\n"
+    ));
+    for index in 0..object_count {
+        let _ = writeln!(
+            xml,
+            r#"<Relationship Target="/{}" Id="rel-{}" Type="{}"/>"#,
+            object_part_path(index),
+            index + 1,
+            MODEL_RELATIONSHIP
+        );
+    }
+    xml.push_str("</Relationships>\n");
+    xml
+}
+
+/// One object's part file: a mesh object per part, ids from 1.
+fn write_object_part(
+    object_index: usize,
+    object: &ModelObject,
+    out: &mut impl Write,
+) -> Result<(), IoError> {
+    out.write_all(model_start_tag().as_bytes())?;
+    out.write_all(b"<resources>\n")?;
+    for (index, part) in object.parts.iter().enumerate() {
         writeln!(
             out,
-            r#"<object id="{id}" type="model" name="{name}"><mesh><vertices>"#
+            r#"<object id="{}" p:UUID="{}" type="model" name="{}"><mesh><vertices>"#,
+            index + 1,
+            package_uuid(5, object_index, index),
+            escape(part.name.as_str())
         )?;
-        write_parallel(out, object.mesh.vertices(), |text, vertex| {
+        write_parallel(out, part.mesh.vertices(), |text, vertex| {
             let _ = writeln!(
                 text,
                 r#"<vertex x="{}" y="{}" z="{}"/>"#,
@@ -255,16 +436,12 @@ fn write_model_xml(model: &Model, out: &mut impl Write) -> Result<(), IoError> {
             );
         })?;
         out.write_all(b"</vertices><triangles>\n")?;
-        write_parallel(out, object.mesh.triangles(), |text, [v1, v2, v3]| {
+        write_parallel(out, part.mesh.triangles(), |text, [v1, v2, v3]| {
             let _ = writeln!(text, r#"<triangle v1="{v1}" v2="{v2}" v3="{v3}"/>"#);
         })?;
         out.write_all(b"</triangles></mesh></object>\n")?;
     }
-    out.write_all(b"</resources>\n<build>\n")?;
-    for id in 1..=model.objects.len() {
-        writeln!(out, r#"<item objectid="{id}"/>"#)?;
-    }
-    out.write_all(b"</build>\n</model>\n")?;
+    out.write_all(b"</resources>\n<build/>\n</model>\n")?;
     Ok(())
 }
 
@@ -644,7 +821,7 @@ fn find_attributes<'a, T, const N: usize>(
 /// Attribute values as written, without entity expansion. Used for numbers
 /// and keywords, which never contain entities, and is the hot path for
 /// vertices and triangles.
-fn raw_attributes<'a, const N: usize>(
+pub(crate) fn raw_attributes<'a, const N: usize>(
     element: &'a BytesStart<'_>,
     names: [&str; N],
 ) -> Result<[Option<Cow<'a, str>>; N], IoError> {
@@ -652,7 +829,7 @@ fn raw_attributes<'a, const N: usize>(
 }
 
 /// Attribute values with entities such as `&amp;` expanded, for free text.
-fn text_attributes<'a, const N: usize>(
+pub(crate) fn text_attributes<'a, const N: usize>(
     element: &'a BytesStart<'_>,
     names: [&str; N],
 ) -> Result<[Option<Cow<'a, str>>; N], IoError> {
@@ -672,20 +849,62 @@ fn number<T: FromStr>(
         .ok_or(IoError::ThreeMfAttribute { element, attribute })
 }
 
-/// Flatten one build item into a model object.
+/// Turn one build item into a model object: one part per component of the
+/// item's object (each flattened), or one part for a mesh object.
 fn build_object(
     parts: &HashMap<String, ModelPart>,
     root: &str,
     item: &ObjectRef,
+    metadata: Option<&ObjectMetadata>,
 ) -> Result<ModelObject, IoError> {
-    let part = item.part.as_deref().unwrap_or(root);
-    let mut mesh = TriangleMesh::default();
-    flatten(parts, part, item.object_id, item.transform, &mut mesh, 0)?;
-    let name = find_object(parts, part, item.object_id)?
-        .name
-        .clone()
+    let item_part = item.part.as_deref().unwrap_or(root);
+    let definition = find_object(parts, item_part, item.object_id)?;
+    let name = metadata
+        .and_then(|object| object.name.clone())
+        .or_else(|| definition.name.clone())
         .unwrap_or_else(|| format!("Object {}", item.object_id));
-    Ok(ModelObject { name, mesh })
+    // (part path, object id, transform) of each piece that becomes a part.
+    let pieces: Vec<(&str, u32, Affine3A)> = match &definition.content {
+        ObjectContent::Mesh(_) => vec![(item_part, item.object_id, item.transform)],
+        ObjectContent::Components(components) => components
+            .iter()
+            .map(|component| {
+                (
+                    component.part.as_deref().unwrap_or(item_part),
+                    component.object_id,
+                    // The component's own transform applies first.
+                    item.transform * component.transform,
+                )
+            })
+            .collect(),
+    };
+    let object_parts = pieces
+        .into_iter()
+        .map(|(part_path, id, transform)| {
+            let mut mesh = TriangleMesh::default();
+            flatten(parts, part_path, id, transform, &mut mesh, 0)?;
+            let part_metadata = metadata.and_then(|object| object.parts.get(&id));
+            let part_name = part_metadata
+                .and_then(|part| part.name.clone())
+                .or_else(|| find_object(parts, part_path, id).ok()?.name.clone())
+                .unwrap_or_else(|| name.clone());
+            Ok(ObjectPart {
+                name: part_name,
+                kind: part_metadata.map_or(PartKind::Normal, |part| part.kind),
+                mesh,
+                settings: part_metadata
+                    .map(|part| part.settings.clone())
+                    .unwrap_or_default(),
+            })
+        })
+        .collect::<Result<_, IoError>>()?;
+    Ok(ModelObject {
+        name,
+        parts: object_parts,
+        settings: metadata
+            .map(|object| object.settings.clone())
+            .unwrap_or_default(),
+    })
 }
 
 fn find_object<'p>(
@@ -748,6 +967,8 @@ fn flatten(
 mod tests {
     use std::io::Cursor;
 
+    use layerforge_core::SettingValue;
+
     use super::*;
 
     const MODEL_HEADER: &str = r#"<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">"#;
@@ -782,17 +1003,40 @@ mod tests {
 
     #[test]
     fn round_trip_preserves_objects_exactly() {
+        let mut second = ModelObject::from_mesh("second", tetrahedron(Vec3::new(0.1, 20.3, 1e-3)));
+        second
+            .settings
+            .insert("extruder", SettingValue::Single("2".into()));
+        second.parts.push(ObjectPart {
+            name: "denser infill".into(),
+            kind: PartKind::Modifier,
+            mesh: tetrahedron(Vec3::splat(0.25)),
+            settings: Settings::default(),
+        });
+        second.parts[1]
+            .settings
+            .insert("sparse_infill_density", SettingValue::Single("40%".into()));
+        let mut settings = Settings::default();
+        settings.insert("layer_height", SettingValue::Single("0.2".into()));
+        settings.insert("nozzle_diameter", SettingValue::List(vec!["0.4".into()]));
         let model = Model {
             objects: vec![
-                ModelObject {
-                    name: "first <&> \"part\"".into(),
-                    mesh: tetrahedron(Vec3::ZERO),
+                ModelObject::from_mesh("first <&> \"part\"", tetrahedron(Vec3::ZERO)),
+                second,
+            ],
+            plates: vec![
+                Plate {
+                    name: "left".into(),
+                    locked: false,
+                    objects: vec![0],
                 },
-                ModelObject {
-                    name: "second".into(),
-                    mesh: tetrahedron(Vec3::new(0.1, 20.3, 1e-3)),
+                Plate {
+                    name: String::new(),
+                    locked: true,
+                    objects: vec![1],
                 },
             ],
+            settings,
         };
         let mut file = Cursor::new(Vec::new());
 
@@ -814,7 +1058,7 @@ mod tests {
 
         assert_eq!(model.objects.len(), 1);
         assert_eq!(model.objects[0].name, "Object 1");
-        assert!((model.objects[0].mesh.volume() - 1.0 / 6.0).abs() < 1e-6);
+        assert!((model.objects[0].parts[0].mesh.volume() - 1.0 / 6.0).abs() < 1e-6);
     }
 
     #[test]
@@ -826,7 +1070,7 @@ mod tests {
 
         let model = parse_3mf(archive(&[("3D/3dmodel.model", &xml)])).expect("valid");
 
-        let size = model.objects[0]
+        let size = model.objects[0].parts[0]
             .mesh
             .bounding_box()
             .expect("non-empty")
@@ -856,11 +1100,11 @@ mod tests {
         .expect("valid");
 
         let object = &model.objects[0];
-        let bounds = object.mesh.bounding_box().expect("non-empty");
+        let bounds = object.parts[0].mesh.bounding_box().expect("non-empty");
         assert_eq!(object.name, "assembly");
         assert_eq!(bounds.min, Vec3::new(10.0, 100.0, 0.0));
         assert_eq!(bounds.size(), Vec3::splat(2.0));
-        assert!((object.mesh.volume() - 8.0 / 6.0).abs() < 1e-5);
+        assert!((object.parts[0].mesh.volume() - 8.0 / 6.0).abs() < 1e-5);
     }
 
     #[test]
@@ -982,7 +1226,7 @@ mod tests {
 
         let model = parse_3mf(archive(&[("3D/3dmodel.model", &xml)])).expect("valid");
 
-        let mesh = &model.objects[0].mesh;
+        let mesh = &model.objects[0].parts[0].mesh;
         assert_eq!(mesh.vertex_count(), count as usize);
         assert_eq!(mesh.triangle_count(), count as usize - 2);
         assert_eq!(mesh.vertices()[12_345], Vec3::new(12_345.0, 0.0, 0.0));
@@ -996,7 +1240,10 @@ mod tests {
 
         let model = parse_3mf(archive(&[("3D/3dmodel.model", &xml)])).expect("valid");
 
-        assert_eq!(model.objects[0].mesh.vertex_count(), count as usize);
+        assert_eq!(
+            model.objects[0].parts[0].mesh.vertex_count(),
+            count as usize
+        );
     }
 
     #[test]
@@ -1005,7 +1252,7 @@ mod tests {
 
         let model = parse_3mf(archive(&[("3D/3dmodel.model", &xml)])).expect("valid");
 
-        assert_eq!(model.objects[0].mesh.triangle_count(), 3);
+        assert_eq!(model.objects[0].parts[0].mesh.triangle_count(), 3);
     }
 
     #[test]
@@ -1020,5 +1267,57 @@ mod tests {
                 element: "vertices"
             })
         ));
+    }
+
+    /// A project saved by Creality Print 7.3 (source path anonymised): one
+    /// object on one plate, with 675 printer, process and filament settings.
+    const CREALITY_PROJECT: &[u8] = include_bytes!("../tests/data/door_hanger_creality.3mf");
+
+    #[test]
+    fn creality_project_loads_names_plates_and_settings() {
+        let model = parse_3mf(Cursor::new(CREALITY_PROJECT)).expect("valid project");
+
+        let object = &model.objects[0];
+        assert_eq!(object.name, "Door Hanger.stl");
+        assert_eq!(object.settings.first("extruder"), Some("1"));
+        assert_eq!(object.parts.len(), 1);
+        assert_eq!(object.parts[0].kind, PartKind::Normal);
+        let mesh = &object.parts[0].mesh;
+        assert!(mesh.edge_report().is_watertight());
+        assert!((mesh.volume() - 5980.13).abs() < 0.1);
+        // The build item lays the part flat in the middle of the 220 mm bed.
+        let bounds = mesh.bounding_box().expect("not empty");
+        assert!(
+            (bounds.size() - Vec3::new(61.012, 50.0, 20.0))
+                .abs()
+                .max_element()
+                < 1e-3
+        );
+        assert_eq!(model.plates.len(), 1);
+        assert_eq!(model.plates[0].objects, [0]);
+        assert_eq!(model.settings.len(), 675);
+        assert_eq!(
+            model.settings.first("printer_settings_id"),
+            Some("Creality Ender-3 V3 KE 0.4 nozzle")
+        );
+        assert_eq!(
+            model.settings.get("printable_area"),
+            Some(&SettingValue::List(
+                ["0x0", "220x0", "220x220", "0x220"]
+                    .map(String::from)
+                    .to_vec()
+            ))
+        );
+    }
+
+    #[test]
+    fn creality_project_round_trips() {
+        let model = parse_3mf(Cursor::new(CREALITY_PROJECT)).expect("valid project");
+        let mut file = Cursor::new(Vec::new());
+
+        write_3mf(&model, &mut file).expect("in-memory write");
+        file.set_position(0);
+
+        assert_eq!(parse_3mf(file).expect("valid 3MF"), model);
     }
 }
