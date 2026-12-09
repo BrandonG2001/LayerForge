@@ -18,9 +18,72 @@ pub enum IoError {
         #[source]
         source: io::Error,
     },
-    /// The file or stream could not be written.
-    #[error("failed to write model data")]
-    Write(#[from] io::Error),
+    /// A stream or archive entry could not be read or written.
+    #[error("I/O error while reading or writing model data")]
+    Io(#[from] io::Error),
+    /// A 3MF file is not a valid ZIP archive, or an entry could not be
+    /// opened.
+    #[error("invalid 3MF archive")]
+    Zip(#[from] zip::result::ZipError),
+    /// A 3MF part is not well-formed XML.
+    #[error("malformed XML in 3MF part")]
+    Xml(#[from] quick_xml::Error),
+    /// A 3MF element is missing a required attribute or has an invalid one.
+    #[error("missing or invalid '{attribute}' on 3MF <{element}>")]
+    ThreeMfAttribute {
+        /// Element name.
+        element: &'static str,
+        /// Attribute name.
+        attribute: &'static str,
+    },
+    /// A 3MF model declares a unit LayerForge does not know.
+    #[error("unknown 3MF unit '{unit}'")]
+    ThreeMfUnit {
+        /// The declared unit.
+        unit: String,
+    },
+    /// A 3MF part referenced by the package is missing.
+    #[error("3MF part '{path}' is missing")]
+    ThreeMfMissingPart {
+        /// Part path inside the archive.
+        path: String,
+    },
+    /// A 3MF build item or component refers to an object that does not exist.
+    #[error("3MF object {id} is missing from part '{part}'")]
+    ThreeMfMissingObject {
+        /// The referenced object id.
+        id: u32,
+        /// Part that should hold it.
+        part: String,
+    },
+    /// A 3MF element is never closed.
+    #[error("3MF <{element}> is never closed")]
+    ThreeMfUnclosed {
+        /// Element name.
+        element: &'static str,
+    },
+    /// 3MF components nest too deeply, usually because they form a cycle.
+    #[error("3MF components nest more than {max_depth} levels deep (possible cycle)")]
+    ThreeMfComponentDepth {
+        /// The nesting limit.
+        max_depth: usize,
+    },
+    /// A 3MF part decompresses to more than the supported size.
+    #[error("3MF part '{path}' exceeds {max_bytes} bytes")]
+    ThreeMfPartTooLarge {
+        /// Part path inside the archive.
+        path: String,
+        /// The size limit.
+        max_bytes: u64,
+    },
+    /// An OBJ line is malformed.
+    #[error("OBJ line {line}: {reason}")]
+    ObjLine {
+        /// One-based line number.
+        line: usize,
+        /// What was wrong.
+        reason: &'static str,
+    },
     /// The file extension does not match a supported format.
     #[error("unsupported model format '{extension}'")]
     UnsupportedFormat {

@@ -13,7 +13,7 @@ use layerforge_core::TriangleMesh;
 use layerforge_core::glam::Vec3;
 use rayon::prelude::*;
 
-use crate::IoError;
+use crate::{IoError, parse_ascii_number};
 
 const HEADER_LEN: usize = 80;
 const PREFIX_LEN: usize = HEADER_LEN + 4;
@@ -103,7 +103,7 @@ pub fn parse_stl(bytes: &[u8]) -> Result<TriangleMesh, IoError> {
 /// # Errors
 ///
 /// Returns [`IoError::TooManyTrianglesForStl`] if the mesh has more than `u32::MAX` triangles.
-/// Returns [`IoError::Write`] if the writer fails.
+/// Returns [`IoError::Io`] if the writer fails.
 ///
 /// # Examples
 ///
@@ -211,8 +211,7 @@ fn parse_ascii(bytes: &[u8]) -> Result<Vec<[Vec3; 3]>, IoError> {
                 let mut coordinate = || {
                     tokens
                         .next()
-                        .and_then(|token| std::str::from_utf8(token).ok())
-                        .and_then(|text| text.parse::<f32>().ok())
+                        .and_then(parse_ascii_number::<f32>)
                         .ok_or(IoError::AsciiStl {
                             facet,
                             reason: "vertex needs three numbers",

@@ -1,12 +1,13 @@
-//! Load-path benchmarks on a 1M-triangle model: binary STL parse and weld,
+//! Load-path benchmarks on a 1M-triangle model: STL and 3MF read and write,
 //! then the mesh checks run on every load.
 
 use std::hint::black_box;
+use std::io::Cursor;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use layerforge_core::TriangleMesh;
 use layerforge_core::glam::Vec3;
-use layerforge_io::{parse_stl, write_binary_stl};
+use layerforge_core::{Model, ModelObject, TriangleMesh};
+use layerforge_io::{parse_3mf, parse_stl, write_3mf, write_binary_stl};
 
 /// Grid of 1000 x 500 quads = 1,000,000 triangles.
 const COLUMNS: u32 = 1000;
@@ -39,6 +40,20 @@ fn bench_load(criterion: &mut Criterion) {
     let mut stl = Vec::new();
     write_binary_stl(&mesh, &mut stl).expect("writing to a Vec cannot fail");
     let triangles = mesh.triangle_count() as u64;
+    let model = Model {
+        objects: vec![ModelObject {
+            name: "grid".into(),
+            mesh: mesh.clone(),
+        }],
+    };
+    let mut three_mf = Cursor::new(Vec::new());
+    write_3mf(&model, &mut three_mf).expect("writing to a Vec cannot fail");
+    let three_mf = three_mf.into_inner();
+    // Timing a parse that fails early would report a meaningless speed-up.
+    let stl_mesh = parse_stl(&stl).expect("benchmark STL parses");
+    let three_mf_model = parse_3mf(Cursor::new(three_mf.as_slice())).expect("benchmark 3MF parses");
+    assert_eq!(stl_mesh.triangle_count(), mesh.triangle_count());
+    assert_eq!(three_mf_model, model);
 
     let mut group = criterion.benchmark_group("1m_triangles");
     group.sample_size(10);
@@ -51,6 +66,21 @@ fn bench_load(criterion: &mut Criterion) {
             let mut out = Vec::new();
             write_binary_stl(black_box(&mesh), &mut out).map(|()| out)
         });
+    });
+    group.bench_function("parse_3mf", |bencher| {
+        bencher.iter(|| parse_3mf(Cursor::new(black_box(three_mf.as_slice()))));
+    });
+    group.bench_function("write_3mf", |bencher| {
+        bencher.iter(|| {
+            let mut out = Cursor::new(Vec::new());
+            write_3mf(black_box(&model), &mut out).map(|()| out)
+        });
+    });
+    group.bench_function("face_adjacency", |bencher| {
+        bencher.iter(|| black_box(&mesh).face_adjacency());
+    });
+    group.bench_function("split_into_parts", |bencher| {
+        bencher.iter(|| black_box(&mesh).split_into_parts());
     });
     group.bench_function("volume", |bencher| {
         bencher.iter(|| black_box(&mesh).volume());

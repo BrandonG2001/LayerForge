@@ -78,6 +78,100 @@ impl EdgeReport {
     }
 }
 
+/// Each triangle's neighbours, from [`TriangleMesh::face_adjacency`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FaceAdjacency {
+    neighbors: Vec<[Option<u32>; 3]>,
+}
+
+impl FaceAdjacency {
+    /// Neighbours of one triangle.
+    ///
+    /// # Arguments
+    ///
+    /// * `triangle` - Triangle index.
+    ///
+    /// # Returns
+    ///
+    /// For side `k` (from corner `k` to corner `(k + 1) % 3`), the triangle
+    /// across that edge, or `None` on a hole or non-manifold edge.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `triangle` is out of range, like slice indexing.
+    #[must_use]
+    pub fn neighbors(&self, triangle: usize) -> [Option<u32>; 3] {
+        self.neighbors[triangle]
+    }
+
+    /// The whole table, indexed by triangle.
+    ///
+    /// # Returns
+    ///
+    /// One `[side 0, side 1, side 2]` entry per triangle.
+    #[must_use]
+    pub fn as_slice(&self) -> &[[Option<u32>; 3]] {
+        &self.neighbors
+    }
+}
+
+/// One triangle's use of an edge, for sorting edges together.
+#[derive(Debug, Clone, Copy)]
+struct EdgeUse {
+    /// Lower vertex index in the high 32 bits, higher in the low 32 bits.
+    key: u64,
+    /// `triangle * 3 + side`.
+    corner: u32,
+    /// Whether the triangle traverses the edge from lower to higher vertex.
+    forward: bool,
+}
+
+impl EdgeUse {
+    fn triangle_and_side(self) -> (u32, usize) {
+        (self.corner / 3, (self.corner % 3) as usize)
+    }
+}
+
+/// Union-find over vertex indices, with path halving and union by size.
+struct DisjointSets {
+    parent: Vec<u32>,
+    size: Vec<u32>,
+}
+
+impl DisjointSets {
+    fn new(count: usize) -> Self {
+        // Fits: mesh constructors cap vertex counts at u32::MAX.
+        #[allow(clippy::cast_possible_truncation)]
+        let parent = (0..count as u32).collect();
+        Self {
+            parent,
+            size: vec![1; count],
+        }
+    }
+
+    fn find(&mut self, mut item: u32) -> u32 {
+        while self.parent[item as usize] != item {
+            let grandparent = self.parent[self.parent[item as usize] as usize];
+            self.parent[item as usize] = grandparent;
+            item = grandparent;
+        }
+        item
+    }
+
+    fn union(&mut self, left: u32, right: u32) {
+        let (mut left, mut right) = (self.find(left), self.find(right));
+        if left == right {
+            return;
+        }
+        if self.size[left as usize] < self.size[right as usize] {
+            // Attach the smaller tree under the larger to keep trees shallow.
+            std::mem::swap(&mut left, &mut right);
+        }
+        self.parent[right as usize] = left;
+        self.size[left as usize] += self.size[right as usize];
+    }
+}
+
 /// A triangle mesh with shared vertices.
 ///
 /// Triangles are counter-clockwise when seen from outside, so normals point
@@ -106,6 +200,8 @@ impl TriangleMesh {
     ///
     /// Returns [`CoreError::NonFiniteVertex`] if a vertex has a NaN or infinite component.
     /// Returns [`CoreError::VertexIndexOutOfRange`] if a triangle refers to a missing vertex.
+    /// Returns [`CoreError::MeshTooLarge`] if there are more than `u32::MAX`
+    /// vertices or triangle corners.
     ///
     /// # Examples
     ///
@@ -118,6 +214,10 @@ impl TriangleMesh {
     /// # Ok::<(), layerforge_core::CoreError>(())
     /// ```
     pub fn new(vertices: Vec<Vec3>, triangles: Vec<[u32; 3]>) -> Result<Self, CoreError> {
+        let corner_count = 3 * triangles.len();
+        if u32::try_from(corner_count.max(vertices.len())).is_err() {
+            return Err(CoreError::MeshTooLarge { corner_count });
+        }
         if let Some(index) = vertices
             .par_iter()
             .position_first(|vertex| !vertex.is_finite())
@@ -339,30 +439,161 @@ impl TriangleMesh {
     /// Counts of each kind of edge.
     #[must_use]
     pub fn edge_report(&self) -> EdgeReport {
-        // Each edge as (lower vertex, higher vertex, traversed low-to-high?).
-        let mut edges: Vec<(u32, u32, bool)> = self
-            .triangles
-            .par_iter()
-            .with_min_len(PARALLEL_MIN_LEN)
-            .flat_map_iter(|&[a, b, c]| {
-                [(a, b), (b, c), (c, a)]
-                    .into_iter()
-                    .map(|(from, to)| (from.min(to), from.max(to), from < to))
-            })
-            .collect();
-        edges.par_sort_unstable();
-
         let mut report = EdgeReport::default();
-        for shared in edges.chunk_by(|left, right| (left.0, left.1) == (right.0, right.1)) {
+        for shared in self
+            .sorted_edge_uses()
+            .chunk_by(|left, right| left.key == right.key)
+        {
             report.edge_count += 1;
             match shared {
                 [_] => report.boundary_edges += 1,
-                [first, second] if first.2 == second.2 => report.misoriented_edges += 1,
+                [first, second] if first.forward == second.forward => {
+                    report.misoriented_edges += 1;
+                }
                 [_, _] => {}
                 _ => report.non_manifold_edges += 1,
             }
         }
         report
+    }
+
+    /// Find each triangle's neighbour across each of its edges. Runs in
+    /// parallel in O(n log n).
+    ///
+    /// Only edges shared by exactly two triangles link them; edges on a hole
+    /// or shared by three or more triangles have no neighbour. Neighbours
+    /// are linked even when their winding disagrees, so repair can find and
+    /// flip them.
+    ///
+    /// # Returns
+    ///
+    /// The neighbour table.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use layerforge_core::TriangleMesh;
+    /// use layerforge_core::glam::Vec3;
+    ///
+    /// let square = TriangleMesh::new(
+    ///     vec![Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0), Vec3::Y],
+    ///     vec![[0, 1, 2], [0, 2, 3]],
+    /// )?;
+    /// let adjacency = square.face_adjacency();
+    /// // Triangle 0's third edge (corner 2 -> corner 0) borders triangle 1.
+    /// assert_eq!(adjacency.neighbors(0), [None, None, Some(1)]);
+    /// # Ok::<(), layerforge_core::CoreError>(())
+    /// ```
+    #[must_use]
+    pub fn face_adjacency(&self) -> FaceAdjacency {
+        let mut neighbors = vec![[None; 3]; self.triangles.len()];
+        for shared in self
+            .sorted_edge_uses()
+            .chunk_by(|left, right| left.key == right.key)
+        {
+            if let [first, second] = shared {
+                let (first_triangle, first_side) = first.triangle_and_side();
+                let (second_triangle, second_side) = second.triangle_and_side();
+                neighbors[first_triangle as usize][first_side] = Some(second_triangle);
+                neighbors[second_triangle as usize][second_side] = Some(first_triangle);
+            }
+        }
+        FaceAdjacency { neighbors }
+    }
+
+    /// Every triangle edge, sorted so uses of the same edge are adjacent.
+    fn sorted_edge_uses(&self) -> Vec<EdgeUse> {
+        let mut edges: Vec<EdgeUse> =
+            self.triangles
+                .par_iter()
+                .enumerate()
+                .with_min_len(PARALLEL_MIN_LEN)
+                .flat_map_iter(|(triangle, &[a, b, c])| {
+                    [(a, b), (b, c), (c, a)].into_iter().enumerate().map(
+                        move |(side, (from, to))| EdgeUse {
+                            key: (u64::from(from.min(to)) << 32) | u64::from(from.max(to)),
+                            // Fits: `new` and `from_triangle_soup` cap corners at u32::MAX.
+                            #[allow(clippy::cast_possible_truncation)]
+                            corner: (triangle * 3 + side) as u32,
+                            forward: from < to,
+                        },
+                    )
+                })
+                .collect();
+        edges.par_sort_unstable_by_key(|edge| edge.key);
+        edges
+    }
+
+    /// Split the mesh into its connected parts: groups of triangles linked
+    /// through shared vertices. A file holding several separate objects
+    /// loads as one mesh; this separates them.
+    ///
+    /// # Returns
+    ///
+    /// One mesh per part, ordered by each part's first triangle. Vertices no
+    /// triangle uses are dropped.
+    #[must_use]
+    pub fn split_into_parts(&self) -> Vec<TriangleMesh> {
+        let mut sets = DisjointSets::new(self.vertices.len());
+        for &[a, b, c] in &self.triangles {
+            sets.union(a, b);
+            sets.union(a, c);
+        }
+
+        // Each vertex belongs to exactly one part, so one remap table serves
+        // all parts.
+        let mut part_of_root = vec![None; self.vertices.len()];
+        let mut new_index = vec![0_u32; self.vertices.len()];
+        let mut parts: Vec<TriangleMesh> = Vec::new();
+        for triangle in &self.triangles {
+            let root = sets.find(triangle[0]) as usize;
+            let part = *part_of_root[root].get_or_insert_with(|| {
+                parts.push(Self::default());
+                parts.len() - 1
+            });
+            let mesh = &mut parts[part];
+            let remapped = triangle.map(|vertex| {
+                let vertex = vertex as usize;
+                if new_index[vertex] == 0 {
+                    mesh.vertices.push(self.vertices[vertex]);
+                    // Stored +1 so 0 can mean "not yet copied".
+                    #[allow(clippy::cast_possible_truncation)] // part <= whole mesh
+                    let stored = mesh.vertices.len() as u32;
+                    new_index[vertex] = stored;
+                }
+                new_index[vertex] - 1
+            });
+            mesh.triangles.push(remapped);
+        }
+        parts
+    }
+
+    /// Add another mesh's triangles to this one.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The mesh to copy in. Its vertices are not welded to
+    ///   this mesh's.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::MeshTooLarge`] if the combined mesh would exceed
+    /// `u32::MAX` vertices or triangle corners; `self` is then unchanged.
+    pub fn append(&mut self, other: &Self) -> Result<(), CoreError> {
+        let vertex_count = self.vertices.len() + other.vertices.len();
+        let corner_count = 3 * (self.triangles.len() + other.triangles.len());
+        let offset = u32::try_from(self.vertices.len())
+            .ok()
+            .filter(|_| u32::try_from(vertex_count.max(corner_count)).is_ok())
+            .ok_or(CoreError::MeshTooLarge { corner_count })?;
+        self.vertices.extend_from_slice(&other.vertices);
+        self.triangles.extend(
+            other
+                .triangles
+                .iter()
+                .map(|triangle| triangle.map(|index| index + offset)),
+        );
+        Ok(())
     }
 
     /// Apply an affine transform (move, rotate, scale, mirror) to every
@@ -717,5 +948,98 @@ mod tests {
             mesh.lay_flat(0),
             Err(CoreError::DegenerateTriangle { triangle: 0 })
         );
+    }
+
+    #[test]
+    fn cube_adjacency_is_complete_and_symmetric() {
+        let mesh = cube(1.0);
+
+        let adjacency = mesh.face_adjacency();
+
+        for (triangle, sides) in adjacency.as_slice().iter().enumerate() {
+            for neighbor in sides {
+                let neighbor = neighbor.expect("closed cube has no open edges") as usize;
+                assert_ne!(neighbor, triangle);
+                assert!(
+                    adjacency
+                        .neighbors(neighbor)
+                        .contains(&u32::try_from(triangle).ok())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn adjacency_crosses_the_shared_edge() {
+        // Bottom face: triangle 0 is [0, 2, 1], triangle 1 is [1, 2, 3].
+        let mesh = cube(1.0);
+
+        let adjacency = mesh.face_adjacency();
+
+        // Side 1 of triangle 0 runs 2 -> 1; side 0 of triangle 1 runs 1 -> 2.
+        assert_eq!(adjacency.neighbors(0)[1], Some(1));
+        assert_eq!(adjacency.neighbors(1)[0], Some(0));
+    }
+
+    #[test]
+    fn adjacency_leaves_holes_and_non_manifold_edges_unlinked() {
+        let vertices = vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z, Vec3::NEG_Y];
+        let fan =
+            TriangleMesh::new(vertices, vec![[0, 1, 2], [1, 0, 3], [0, 1, 4]]).expect("valid");
+
+        let adjacency = fan.face_adjacency();
+
+        assert!(adjacency.as_slice().iter().flatten().all(Option::is_none));
+    }
+
+    #[test]
+    fn split_separates_disconnected_cubes() {
+        let mut two = cube(1.0);
+        let mut far = cube(2.0);
+        far.apply_transform(&Affine3A::from_translation(Vec3::new(10.0, 0.0, 0.0)));
+        two.append(&far).expect("small meshes fit");
+
+        let parts = two.split_into_parts();
+
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].vertex_count(), 8);
+        assert_close(parts[0].volume(), 1.0);
+        assert_eq!(parts[1].vertex_count(), 8);
+        assert_close(parts[1].volume(), 8.0);
+        assert!(parts[1].edge_report().is_watertight());
+    }
+
+    #[test]
+    fn split_keeps_vertex_connected_triangles_together() {
+        // Two triangles touching at a single vertex form one part.
+        let mesh = TriangleMesh::new(
+            vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::NEG_X, Vec3::NEG_Y],
+            vec![[0, 1, 2], [0, 3, 4]],
+        )
+        .expect("valid");
+
+        assert_eq!(mesh.split_into_parts().len(), 1);
+    }
+
+    #[test]
+    fn split_drops_unused_vertices() {
+        let mesh = TriangleMesh::new(vec![Vec3::Z, Vec3::ZERO, Vec3::X, Vec3::Y], vec![[1, 2, 3]])
+            .expect("valid");
+
+        let parts = mesh.split_into_parts();
+
+        assert_eq!(parts[0].vertices(), &[Vec3::ZERO, Vec3::X, Vec3::Y]);
+        assert_eq!(parts[0].triangles(), &[[0, 1, 2]]);
+    }
+
+    #[test]
+    fn append_offsets_indices() {
+        let mut mesh = cube(1.0);
+
+        mesh.append(&cube(1.0)).expect("small meshes fit");
+
+        assert_eq!(mesh.vertex_count(), 16);
+        assert_eq!(mesh.triangles()[12], [8, 10, 9]);
+        assert_close(mesh.volume(), 2.0);
     }
 }
