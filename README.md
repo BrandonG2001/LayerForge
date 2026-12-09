@@ -22,6 +22,7 @@ cargo build --release
 ./target/release/layerforge info model.3mf
 ./target/release/layerforge repair broken.stl fixed.3mf
 ./target/release/layerforge cut model.3mf --height 20 pieces.3mf
+./target/release/layerforge slice model.3mf --adaptive 0.05 --svg layer.svg
 ```
 
 On Windows the build embeds `assets/icon.ico` into `layerforge.exe`. That needs the Windows SDK resource compiler (`rc.exe`), which comes with the Visual Studio Build Tools.
@@ -40,7 +41,7 @@ cargo doc --workspace --no-deps --open                   # API docs
 
 | Crate | Purpose |
 | --- | --- |
-| `crates/layerforge-core` | Triangle meshes, transforms, mesh checks, repair, plane cut and fixed-point coordinates |
+| `crates/layerforge-core` | Triangle meshes, transforms, mesh checks, repair, plane cut, fixed-point coordinates, polygon clipping and slicing |
 | `crates/layerforge-io` | Model import (STL, OBJ, 3MF, STEP) and export (STL, 3MF). STEP support is the default `step` feature; build with `--no-default-features` to leave out its CAD kernel |
 | `crates/layerforge-cli` | The `layerforge` executable |
 

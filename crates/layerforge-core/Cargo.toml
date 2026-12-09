@@ -9,6 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+clipper2-rust.workspace = true
 earcut.workspace = true
 glam.workspace = true
 rayon.workspace = true
@@ -20,6 +21,10 @@ criterion.workspace = true
 # `harness = false` lets Criterion supply its own `main` instead of libtest's.
 [[bench]]
 name = "coord"
+harness = false
+
+[[bench]]
+name = "slice"
 harness = false
 
 [lints]

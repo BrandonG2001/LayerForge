@@ -8,6 +8,19 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Slicing (Phase 2): `fixed_layers` and `adaptive_layers` (cusp-height
+  method) plan layers; `slice_mesh` intersects each layer's plane with the
+  mesh and chains the crossings into closed loops in parallel; `slice_object`
+  unions normal parts and subtracts negative volumes. Overlapping and
+  self-intersecting geometry is resolved by the union. A 1M-triangle model
+  slices into 550 layers of regions in about 28 ms.
+- `Polygon` and `ExPolygon` (outline plus holes) with `union`, `union_each`
+  and `difference`, on the pure-Rust `clipper2-rust` engine in nanometre
+  integer coordinates. It was chosen after benchmarking it against
+  `i_overlay` and the C++ Clipper2 bindings.
+- `layerforge slice <file>` prints layers, regions and the sliced volume.
+  Layer heights come from flags, then the project settings. `--adaptive`
+  turns on adaptive layers and `--svg` draws one layer.
 - Creality Print project files: 3MF import reads object and part names,
   part types (modifier, negative volume, support blocker and enforcer),
   per-object and per-part setting overrides, plates, and the project's full
