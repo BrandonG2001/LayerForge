@@ -74,6 +74,17 @@ impl Settings {
         self.values.insert(key.into(), value)
     }
 
+    /// Add or replace every setting of `overrides`.
+    ///
+    /// # Arguments
+    ///
+    /// * `overrides` - Settings that win over these.
+    pub fn apply(&mut self, overrides: &Settings) {
+        for (key, value) in &overrides.values {
+            self.values.insert(key.clone(), value.clone());
+        }
+    }
+
     /// Every setting, in key order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &SettingValue)> {
         self.values.iter().map(|(key, value)| (key.as_str(), value))
@@ -156,6 +167,29 @@ impl ModelObject {
             name,
             settings: Settings::default(),
         }
+    }
+
+    /// The settings in force where some of this object's parts apply:
+    /// the project's, then the object's, then each part's in turn.
+    ///
+    /// # Arguments
+    ///
+    /// * `project` - The project's settings.
+    /// * `parts` - Indices of the parts whose settings apply, in order, such
+    ///   as a region from [`crate::SlicedObject::regions`]. Indices out of
+    ///   range are skipped.
+    ///
+    /// # Returns
+    ///
+    /// The combined settings.
+    #[must_use]
+    pub fn region_settings(&self, project: &Settings, parts: &[usize]) -> Settings {
+        let mut settings = project.clone();
+        settings.apply(&self.settings);
+        for part in parts.iter().filter_map(|&index| self.parts.get(index)) {
+            settings.apply(&part.settings);
+        }
+        settings
     }
 
     /// All normal parts merged into one mesh: the geometry that prints.
@@ -285,5 +319,33 @@ mod tests {
         let mesh = object.printable_mesh().expect("small meshes fit");
 
         assert_eq!(mesh.triangle_count(), 8);
+    }
+
+    #[test]
+    fn region_settings_layer_project_object_then_parts() {
+        let single = |value: &str| SettingValue::Single(value.into());
+        let mut project = Settings::default();
+        project.insert("wall_loops", single("2"));
+        project.insert("layer_height", single("0.2"));
+        let mut object = ModelObject::from_mesh("tet", tetrahedron());
+        object.settings.insert("wall_loops", single("3"));
+        for (name, loops) in [("a", "4"), ("b", "5")] {
+            let mut settings = Settings::default();
+            settings.insert("wall_loops", single(loops));
+            object.parts.push(ObjectPart {
+                name: name.into(),
+                kind: PartKind::Modifier,
+                mesh: tetrahedron(),
+                settings,
+            });
+        }
+
+        let object_only = object.region_settings(&project, &[]);
+        let stacked = object.region_settings(&project, &[2, 1, 99]);
+
+        assert_eq!(object_only.first("wall_loops"), Some("3"));
+        assert_eq!(object_only.first("layer_height"), Some("0.2"));
+        assert_eq!(stacked.first("wall_loops"), Some("4"));
+        assert_eq!(project.first("wall_loops"), Some("2"));
     }
 }

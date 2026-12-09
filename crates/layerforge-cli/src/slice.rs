@@ -8,7 +8,8 @@ use anyhow::{Context, Result, bail};
 use clap::Args;
 use layerforge_core::{
     AdaptiveLayerSettings, Coord, ExPolygon, Layer, LayerSurfaces, Model, ModelObject, Polygon,
-    Settings, ShellSettings, adaptive_layers, classify_layers, fixed_layers, slice_object,
+    Settings, ShellSettings, SlicedObject, adaptive_layers, classify_regions, fixed_layers,
+    slice_object_regions,
 };
 
 /// Layer heights used when neither the command line nor the project sets
@@ -49,12 +50,15 @@ pub struct SliceArgs {
     pub svg_z: Option<f64>,
 }
 
-/// One object's layers and the regions sliced from each.
+/// One object's layers, its setting regions and their surfaces.
 pub struct ObjectSlices {
     name: String,
     layers: Vec<Layer>,
-    regions: Vec<Vec<ExPolygon>>,
-    surfaces: Vec<LayerSurfaces>,
+    sliced: SlicedObject,
+    /// A label for each setting region.
+    region_labels: Vec<String>,
+    /// Surfaces of each region on each layer, `[layer][region]`.
+    surfaces: Vec<Vec<LayerSurfaces>>,
 }
 
 /// Slice every object in the model.
@@ -64,52 +68,83 @@ pub struct ObjectSlices {
 /// Returns an error for invalid layer heights or geometry outside the
 /// supported coordinate range.
 pub fn slice_model(model: &Model, args: &SliceArgs) -> Result<Vec<ObjectSlices>> {
-    let shells = shell_settings(&model.settings)?;
     model
         .objects
         .iter()
         .map(|object| {
-            let layers = plan_layers(object, &model.settings, args)?;
-            let regions = slice_object(object, &layers)
+            let object_settings = object.region_settings(&model.settings, &[]);
+            let layers = plan_layers(object, &object_settings, args)?;
+            let sliced = slice_object_regions(object, &layers)
                 .with_context(|| format!("could not slice {}", object.name))?;
-            let surfaces = classify_layers(&layers, &regions, &shells)?;
+            let shells = sliced
+                .regions()
+                .iter()
+                .map(|parts| shell_settings(&object.region_settings(&model.settings, parts)))
+                .collect::<Result<Vec<_>>>()?;
+            let surfaces = classify_regions(&layers, &sliced, &shells, MAX_OVERHANG_ANGLE_DEG)?;
+            let region_labels = sliced
+                .regions()
+                .iter()
+                .map(|parts| region_label(object, parts))
+                .collect();
             Ok(ObjectSlices {
                 name: object.name.clone(),
                 layers,
-                regions,
+                sliced,
+                region_labels,
                 surfaces,
             })
         })
         .collect()
 }
 
-/// Parse a project setting as a number, ignoring it if it is not one.
-fn number<T: std::str::FromStr>(project: &Settings, key: &str) -> Option<T> {
-    project
+/// Name a setting region by the parts whose settings apply and the keys
+/// they set, such as `Modifier 1 (sparse_infill_density)`.
+fn region_label(object: &ModelObject, parts: &[usize]) -> String {
+    if parts.is_empty() {
+        return "object settings".to_owned();
+    }
+    let parts: Vec<_> = parts
+        .iter()
+        .filter_map(|&index| object.parts.get(index))
+        .collect();
+    let names: Vec<&str> = parts.iter().map(|part| part.name.as_str()).collect();
+    let mut keys: Vec<&str> = parts
+        .iter()
+        .flat_map(|part| part.settings.iter().map(|(key, _)| key))
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    format!("{} ({})", names.join(" + "), keys.join(", "))
+}
+
+/// Parse a setting as a number, ignoring it if it is not one.
+fn number<T: std::str::FromStr>(settings: &Settings, key: &str) -> Option<T> {
+    settings
         .first(key)
         .and_then(|value| value.trim().parse::<T>().ok())
 }
 
-/// Shell sizes from the project settings, else Creality's defaults.
-fn shell_settings(project: &Settings) -> Result<ShellSettings> {
+/// Shell sizes from the settings, else Creality's defaults.
+fn shell_settings(settings: &Settings) -> Result<ShellSettings> {
     Ok(ShellSettings {
-        top_layers: number(project, "top_shell_layers").unwrap_or(DEFAULT_TOP_SHELL_LAYERS),
+        top_layers: number(settings, "top_shell_layers").unwrap_or(DEFAULT_TOP_SHELL_LAYERS),
         top_thickness: Coord::from_mm(
-            number(project, "top_shell_thickness").unwrap_or(DEFAULT_TOP_SHELL_THICKNESS),
+            number(settings, "top_shell_thickness").unwrap_or(DEFAULT_TOP_SHELL_THICKNESS),
         )?,
-        bottom_layers: number(project, "bottom_shell_layers")
+        bottom_layers: number(settings, "bottom_shell_layers")
             .unwrap_or(DEFAULT_BOTTOM_SHELL_LAYERS),
         bottom_thickness: Coord::from_mm(
-            number(project, "bottom_shell_thickness").unwrap_or(DEFAULT_BOTTOM_SHELL_THICKNESS),
+            number(settings, "bottom_shell_thickness").unwrap_or(DEFAULT_BOTTOM_SHELL_THICKNESS),
         )?,
-        max_overhang_angle_deg: MAX_OVERHANG_ANGLE_DEG,
     })
 }
 
 /// Layers for one object: adaptive when asked for, else fixed. Heights come
-/// from the command line, then the project settings, then the defaults.
-fn plan_layers(object: &ModelObject, project: &Settings, args: &SliceArgs) -> Result<Vec<Layer>> {
-    let setting = |key| number::<f64>(project, key);
+/// from the command line, then the object's settings (over the project's),
+/// then the defaults.
+fn plan_layers(object: &ModelObject, settings: &Settings, args: &SliceArgs) -> Result<Vec<Layer>> {
+    let setting = |key| number::<f64>(settings, key);
     let layer_height = args
         .layer_height
         .or_else(|| setting("layer_height"))
@@ -153,9 +188,9 @@ pub fn describe_slices(slices: &[ObjectSlices]) -> String {
         let (thinnest, thickest) = heights.fold((f64::INFINITY, 0.0_f64), |(low, high), height| {
             (low.min(height), high.max(height))
         });
-        let regions = object.regions.iter().map(Vec::len).max().unwrap_or(0);
-        let holes = object
-            .regions
+        let outline = object.sliced.outline();
+        let regions = outline.iter().map(Vec::len).max().unwrap_or(0);
+        let holes = outline
             .iter()
             .map(|layer| layer.iter().map(|region| region.holes.len()).sum::<usize>())
             .max()
@@ -172,26 +207,39 @@ pub fn describe_slices(slices: &[ObjectSlices]) -> String {
         );
         let _ = writeln!(text, "  Most regions in a layer: {regions}, holes: {holes}");
         // Area times thickness, summed: should match the mesh volume.
-        let volume: f64 = object
-            .layers
-            .iter()
-            .zip(&object.regions)
-            .map(|(layer, regions)| {
-                layer.height().to_mm() * regions.iter().map(ExPolygon::area_mm2).sum::<f64>()
-            })
-            .sum();
-        let _ = writeln!(text, "  Sliced volume: {volume:.3} mm^3");
+        let total = volume(&object.layers, |index| area(&outline[index]));
+        let _ = writeln!(text, "  Sliced volume: {total:.3} mm^3");
+        if object.region_labels.len() > 1 {
+            let _ = writeln!(text, "  Setting regions: {}", object.region_labels.len());
+            for (region, label) in object.region_labels.iter().enumerate() {
+                let share = volume(&object.layers, |index| {
+                    area(object.sliced.area(index, region))
+                });
+                let _ = writeln!(text, "    {label}: {share:.3} mm^3");
+            }
+        }
         text.push_str("  Surface area over all layers (mm^2):\n");
         for (kind, _) in SURFACE_KINDS {
             let total: f64 = object
                 .surfaces
                 .iter()
+                .flatten()
                 .map(|layer| area(surface(layer, kind)))
                 .sum();
             let _ = writeln!(text, "    {:<15}{total:.1}", kind.name());
         }
     }
     text
+}
+
+/// Sum of each layer's height times its area, given by `area_of(layer
+/// index)`, in mm^3.
+fn volume(layers: &[Layer], area_of: impl Fn(usize) -> f64) -> f64 {
+    layers
+        .iter()
+        .enumerate()
+        .map(|(index, layer)| layer.height().to_mm() * area_of(index))
+        .sum()
 }
 
 /// Draw the layer at `z_mm` (default: half the tallest object) of every
@@ -216,6 +264,7 @@ pub fn layer_svg(slices: &[ObjectSlices], z_mm: Option<f64>) -> Result<String> {
                 .position(|layer| layer.bottom.to_mm() <= z && z < layer.top.to_mm())?;
             Some(&object.surfaces[index])
         })
+        .flatten()
         .collect();
     // Every surface but the overhangs, which overlap the others.
     let regions: Vec<&ExPolygon> = surfaces
@@ -459,6 +508,64 @@ mod tests {
         for kind in ["sparse", "internal-solid", "top"] {
             assert!(svg.contains(&format!("class=\"{kind}\"")));
         }
+    }
+
+    #[test]
+    fn modifiers_with_settings_split_the_summary() {
+        let mut model = tetrahedron_model();
+        let mut dense = Settings::default();
+        dense.insert("top_shell_layers", SettingValue::Single("8".into()));
+        // The tetrahedron is 6 mm tall; the modifier covers it above 3 mm.
+        let mut upper = model.objects[0].parts[0].mesh.clone();
+        upper.apply_transform(&layerforge_core::glam::Affine3A::from_translation(
+            Vec3::Z * 3.0,
+        ));
+        model.objects[0].parts.push(layerforge_core::ObjectPart {
+            name: "dense".into(),
+            kind: layerforge_core::PartKind::Modifier,
+            mesh: upper,
+            settings: dense,
+        });
+
+        let slices = slice_model(&model, &args()).expect("valid");
+        let text = describe_slices(&slices);
+
+        assert_eq!(
+            slices[0].region_labels,
+            ["object settings", "dense (top_shell_layers)"]
+        );
+        assert!(text.contains(
+            "  Setting regions: 2
+    object settings: "
+        ));
+        assert!(text.contains("    dense (top_shell_layers): "));
+        // The regions together make up the whole object.
+        let whole = volume(&slices[0].layers, |index| {
+            area(&slices[0].sliced.outline()[index])
+        });
+        let parts: f64 = (0..2)
+            .map(|region| {
+                volume(&slices[0].layers, |index| {
+                    area(slices[0].sliced.area(index, region))
+                })
+            })
+            .sum();
+        assert!((whole - parts).abs() < 1e-6);
+    }
+
+    #[test]
+    fn object_settings_override_the_project_layer_height() {
+        let mut model = tetrahedron_model();
+        model
+            .settings
+            .insert("layer_height", SettingValue::Single("0.3".into()));
+        model.objects[0]
+            .settings
+            .insert("layer_height", SettingValue::Single("0.5".into()));
+
+        let slices = slice_model(&model, &args()).expect("valid");
+
+        assert_eq!(slices[0].layers.len(), 12);
     }
 
     #[test]

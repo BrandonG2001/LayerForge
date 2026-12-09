@@ -8,6 +8,16 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Modifier meshes and per-part settings: `slice_object_regions` splits each
+  layer into setting regions. A modifier, or a normal part with settings of
+  its own, overrides the object's settings inside its volume. Where several
+  overlap, all apply, later ones winning. `ModelObject::region_settings`
+  combines project, object and part settings for a region, and
+  `classify_regions` gives each region its own shell depth.
+- `layerforge slice` takes layer heights and shell settings from each
+  object's overrides as well as the project, and lists the setting regions
+  with their volumes.
+
 - Region detection: `classify_layers` sorts each layer into top, bottom,
   bridge, internal solid and sparse surfaces in parallel, using the top and
   bottom shell layer counts and thicknesses, and marks overhangs steeper
@@ -80,6 +90,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- The overhang angle is now a parameter of `classify_layers` instead of a
+  field of `ShellSettings`.
 - `ModelObject` holds `parts` instead of a single `mesh`; use
   `ModelObject::from_mesh` and `ModelObject::printable_mesh`.
 - 3MF export uses the Creality/Bambu project layout (one model part per

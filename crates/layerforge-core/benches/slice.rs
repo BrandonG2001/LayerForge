@@ -1,6 +1,6 @@
 //! Slicing benchmarks on a closed 1M-triangle model: layer planning, plane
-//! intersection and chaining, the union into regions, and sorting regions
-//! into surfaces.
+//! intersection and chaining, the union into regions, splitting them by a
+//! modifier's settings, and sorting regions into surfaces.
 
 use std::f32::consts::TAU;
 use std::hint::black_box;
@@ -8,8 +8,9 @@ use std::hint::black_box;
 use criterion::{Criterion, criterion_group, criterion_main};
 use layerforge_core::glam::Vec3;
 use layerforge_core::{
-    AdaptiveLayerSettings, Coord, ModelObject, ShellSettings, TriangleMesh, adaptive_layers,
-    classify_layers, fixed_layers, slice_mesh, slice_object, union_each,
+    AdaptiveLayerSettings, Coord, ModelObject, ObjectPart, PartKind, SettingValue, ShellSettings,
+    TriangleMesh, adaptive_layers, classify_layers, classify_regions, fixed_layers, slice_mesh,
+    slice_object, slice_object_regions, union_each,
 };
 
 /// Segments around the ring and around the tube: 1000 x 500 quads.
@@ -68,7 +69,27 @@ fn bench_slice(criterion: &mut Criterion) {
         top_thickness: mm(0.8),
         bottom_layers: 4,
         bottom_thickness: mm(0.0),
-        max_overhang_angle_deg: 45.0,
+    };
+    // The same torus with a modifier over its right half.
+    let mut with_modifier = object.clone();
+    let mut modifier = ObjectPart {
+        name: "modifier".into(),
+        kind: PartKind::Modifier,
+        mesh: standing_torus(),
+        ..ObjectPart::default()
+    };
+    modifier
+        .mesh
+        .apply_transform(&layerforge_core::glam::Affine3A::from_translation(
+            Vec3::X * 55.0,
+        ));
+    modifier
+        .settings
+        .insert("top_shell_layers", SettingValue::Single("6".into()));
+    with_modifier.parts.push(modifier);
+    let thick_top = ShellSettings {
+        top_layers: 6,
+        ..shells
     };
 
     let mut group = criterion.benchmark_group("slice_1m_triangles");
@@ -83,7 +104,19 @@ fn bench_slice(criterion: &mut Criterion) {
         bencher.iter(|| slice_object(black_box(&object), &layers));
     });
     group.bench_function("classify_550_layers", |bencher| {
-        bencher.iter(|| classify_layers(&layers, black_box(&regions), &shells));
+        bencher.iter(|| classify_layers(&layers, black_box(&regions), &shells, 45.0));
+    });
+    group.bench_function("regions_with_modifier_550_layers", |bencher| {
+        bencher.iter(|| {
+            let sliced =
+                slice_object_regions(black_box(&with_modifier), &layers).expect("in range");
+            let region_shells: Vec<ShellSettings> = sliced
+                .regions()
+                .iter()
+                .map(|parts| if parts.is_empty() { shells } else { thick_top })
+                .collect();
+            classify_regions(&layers, &sliced, &region_shells, 45.0)
+        });
     });
     group.bench_function("adaptive_layers", |bencher| {
         bencher.iter(|| adaptive_layers(black_box(&mesh), &adaptive));

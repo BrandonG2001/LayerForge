@@ -596,7 +596,7 @@ fn finish(mut points: Vec<Point2>) -> Option<Polygon> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use glam::Vec3;
 
     use super::*;
@@ -608,7 +608,7 @@ mod tests {
 
     /// Axis-aligned closed box from `min` to `max`, outward facing, or
     /// inward facing (a cavity) when `inside_out`.
-    fn cuboid(min: Vec3, max: Vec3, inside_out: bool) -> TriangleMesh {
+    pub(crate) fn cuboid(min: Vec3, max: Vec3, inside_out: bool) -> TriangleMesh {
         let corner = |index: usize| {
             Vec3::new(
                 if index & 1 == 0 { min.x } else { max.x },
