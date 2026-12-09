@@ -8,6 +8,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `layerforge-io` crate: ASCII and binary STL import (parallel binary decode),
+  binary STL export, and `read_model` dispatch by file extension.
+- `TriangleMesh` in `layerforge-core`: vertex welding from triangle soups,
+  bounding box, volume, edge checks (open, non-manifold, flipped edges),
+  affine transforms with winding correction for mirrors, place-on-bed and
+  lay-flat.
+- `layerforge info <file>` prints triangle and vertex counts, size, volume
+  and mesh health.
+- Benchmarks for loading and checking a 1M-triangle model.
 - Cargo workspace with `layerforge-core` and `layerforge-cli` crates.
 - `Coord` and `Point2` fixed-point (nanometre) coordinate types with
   checked millimetre conversion.

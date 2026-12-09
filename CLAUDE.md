@@ -18,4 +18,6 @@ shared doc: https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt. Tick items there 
 
 - [x] Phase 0: workspace, licences, README, CHANGELOG, icon, CI, benchmark harness
 - [x] Phase 0: CI green on Windows x86-64, Linux x86-64, Linux ARM64
-- [ ] Phase 1: core math types, indexed triangle mesh, STL import
+- [x] Phase 1: core math types (glam + Coord), indexed triangle mesh, STL import, transforms
+- [ ] Phase 1: face adjacency map (needed by repair), 3MF import/export, OBJ import
+- [ ] Phase 1: mesh repair, cut and split, STEP import (evaluate libraries first)

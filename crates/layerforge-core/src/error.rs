@@ -22,4 +22,45 @@ pub enum CoreError {
         /// The largest supported magnitude, in millimetres.
         max_abs_mm: f64,
     },
+    /// A mesh vertex had a NaN or infinite component.
+    #[error("vertex {index} has a non-finite coordinate")]
+    NonFiniteVertex {
+        /// Index of the vertex (or triangle corner, for triangle soups).
+        index: usize,
+    },
+    /// A triangle referred to a vertex that does not exist.
+    #[error(
+        "triangle {triangle} refers to vertex {index}, but the mesh has {vertex_count} vertices"
+    )]
+    VertexIndexOutOfRange {
+        /// Index of the offending triangle.
+        triangle: usize,
+        /// The out-of-range vertex index.
+        index: u32,
+        /// Number of vertices in the mesh.
+        vertex_count: usize,
+    },
+    /// A mesh had more corners than 32-bit vertex indices can address.
+    #[error(
+        "mesh has {corner_count} triangle corners; at most {} are supported",
+        u32::MAX
+    )]
+    MeshTooLarge {
+        /// Number of triangle corners in the input.
+        corner_count: usize,
+    },
+    /// A triangle index passed to a mesh operation does not exist.
+    #[error("triangle {triangle} does not exist; the mesh has {triangle_count} triangles")]
+    TriangleIndexOutOfRange {
+        /// The requested triangle index.
+        triangle: usize,
+        /// Number of triangles in the mesh.
+        triangle_count: usize,
+    },
+    /// A triangle has zero area, so it has no normal.
+    #[error("triangle {triangle} has zero area")]
+    DegenerateTriangle {
+        /// Index of the degenerate triangle.
+        triangle: usize,
+    },
 }
