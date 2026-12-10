@@ -52,8 +52,10 @@ fn bench_slice(criterion: &mut Criterion) {
     let mesh = standing_torus();
     let mm = |value| Coord::from_mm(value).expect("in range");
     let layers = fixed_layers(mm(110.0), mm(0.2), mm(0.2)).expect("valid heights");
+    // Creality's default resolution.
+    let resolution = mm(0.012);
     // Timing a slice that silently produced nothing would be meaningless.
-    let loops = slice_mesh(&mesh, &layers).expect("in range");
+    let loops = slice_mesh(&mesh, &layers, resolution).expect("in range");
     assert!(mesh.edge_report().is_watertight());
     assert!(loops.iter().skip(1).all(|layer| !layer.is_empty()));
     let object = ModelObject::from_mesh("torus", mesh.clone());
@@ -63,7 +65,7 @@ fn bench_slice(criterion: &mut Criterion) {
         max_height: mm(0.32),
         max_cusp_mm: 0.05,
     };
-    let regions = slice_object(&object, &layers).expect("in range");
+    let regions = slice_object(&object, &layers, resolution).expect("in range");
     let shells = ShellSettings {
         top_layers: 4,
         top_thickness: mm(0.8),
@@ -95,21 +97,21 @@ fn bench_slice(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("slice_1m_triangles");
     group.sample_size(10);
     group.bench_function("slice_mesh_550_layers", |bencher| {
-        bencher.iter(|| slice_mesh(black_box(&mesh), &layers));
+        bencher.iter(|| slice_mesh(black_box(&mesh), &layers, resolution));
     });
     group.bench_function("union_550_layers", |bencher| {
         bencher.iter(|| union_each(black_box(&loops)));
     });
     group.bench_function("slice_object_550_layers", |bencher| {
-        bencher.iter(|| slice_object(black_box(&object), &layers));
+        bencher.iter(|| slice_object(black_box(&object), &layers, resolution));
     });
     group.bench_function("classify_550_layers", |bencher| {
         bencher.iter(|| classify_layers(&layers, black_box(&regions), &shells, 45.0));
     });
     group.bench_function("regions_with_modifier_550_layers", |bencher| {
         bencher.iter(|| {
-            let sliced =
-                slice_object_regions(black_box(&with_modifier), &layers).expect("in range");
+            let sliced = slice_object_regions(black_box(&with_modifier), &layers, resolution)
+                .expect("in range");
             let region_shells: Vec<ShellSettings> = sliced
                 .regions()
                 .iter()

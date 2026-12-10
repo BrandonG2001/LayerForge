@@ -444,7 +444,8 @@ mod tests {
             settings: thick,
         });
         let layers = fixed_layers(mm(2.0), mm(0.2), mm(0.2)).expect("valid heights");
-        let sliced = crate::slice_object_regions(&object, &layers).expect("in range");
+        let sliced =
+            crate::slice_object_regions(&object, &layers, Coord::default()).expect("in range");
         let shells = [settings(1, 1), settings(3, 1)];
 
         let surfaces = classify_regions(&layers, &sliced, &shells, 45.0).expect("valid");
@@ -470,7 +471,8 @@ mod tests {
             "block",
             crate::slice::tests::cuboid(Vec3::ZERO, Vec3::new(10.0, 10.0, 0.6), false),
         );
-        let sliced = crate::slice_object_regions(&object, &layers).expect("in range");
+        let sliced =
+            crate::slice_object_regions(&object, &layers, Coord::default()).expect("in range");
 
         let surfaces = classify_regions(&layers, &sliced, &[settings(1, 1)], 45.0).expect("valid");
 
