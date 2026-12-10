@@ -2,7 +2,7 @@
 
 LayerForge is a 3D print slicer written in Rust, with features modelled on Creality Print. It turns STL, 3MF, OBJ and STEP models into G-code for Creality printers.
 
-**Status:** Phase 2 (slicing). Models load, repair and cut; they slice into layers whose regions are sorted into top, bottom, bridge, solid and sparse surfaces, with overhangs marked, and modifiers and per-part settings split layers into setting regions. No toolpaths or G-code yet. The [roadmap](https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt) has the full plan.
+**Status:** Phase 3 (perimeters and infill). Models load, repair and cut; they slice into layers whose regions are sorted into top, bottom, bridge, solid and sparse surfaces, with overhangs marked, and modifiers and per-part settings split layers into setting regions. Classic walls are generated; infill and G-code are not yet. The [roadmap](https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt) has the full plan.
 
 ## Platforms
 
@@ -43,9 +43,10 @@ cargo doc --workspace --no-deps --open                   # API docs
 | --- | --- |
 | `crates/layerforge-core` | Triangle meshes, transforms, mesh checks, repair, plane cut, fixed-point coordinates, polygon clipping and slicing |
 | `crates/layerforge-io` | Model import (STL, OBJ, 3MF, STEP) and export (STL, 3MF). STEP support is the default `step` feature; build with `--no-default-features` to leave out its CAD kernel |
+| `crates/layerforge-path` | Extrusion paths: line flows and walls (infill to follow) |
 | `crates/layerforge-cli` | The `layerforge` executable |
 
-New crates (`slice`, `path`, `gcode`, `profiles`, `connect`, `gui`) are added when their roadmap phase starts.
+Slicing lives in `layerforge-core`. New crates (`gcode`, `profiles`, `connect`, `gui`) are added when their roadmap phase starts.
 
 ## Clean-room policy
 

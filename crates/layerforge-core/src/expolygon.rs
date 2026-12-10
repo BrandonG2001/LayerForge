@@ -45,6 +45,36 @@ impl Polygon {
         &self.points
     }
 
+    /// Length of the closed outline in mm, closing edge included.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use layerforge_core::{Point2, Polygon};
+    ///
+    /// let square = Polygon::new(vec![
+    ///     Point2::from_mm(0.0, 0.0)?,
+    ///     Point2::from_mm(2.0, 0.0)?,
+    ///     Point2::from_mm(2.0, 2.0)?,
+    ///     Point2::from_mm(0.0, 2.0)?,
+    /// ]);
+    /// assert_eq!(square.length_mm(), 8.0);
+    /// # Ok::<(), layerforge_core::CoreError>(())
+    /// ```
+    #[must_use]
+    pub fn length_mm(&self) -> f64 {
+        let Some(last) = self.points.last() else {
+            return 0.0;
+        };
+        // Pair each point with the one before it; the first point pairs
+        // with the last, which is the closing edge.
+        std::iter::once(last)
+            .chain(&self.points)
+            .zip(&self.points)
+            .map(|(from, to)| (to.x.to_mm() - from.x.to_mm()).hypot(to.y.to_mm() - from.y.to_mm()))
+            .sum()
+    }
+
     /// Signed area in mm^2: positive when counter-clockwise.
     ///
     /// # Examples

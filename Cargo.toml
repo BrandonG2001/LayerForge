@@ -16,6 +16,7 @@ authors = ["Brandon Graeber"]
 [workspace.dependencies]
 layerforge-core = { path = "crates/layerforge-core", version = "0.1.0" }
 layerforge-io = { path = "crates/layerforge-io", version = "0.1.0" }
+layerforge-path = { path = "crates/layerforge-path", version = "0.1.0" }
 anyhow = "1.0.100"
 clap = { version = "4.5", features = ["derive"] }
 clipper2-rust = "2.0"

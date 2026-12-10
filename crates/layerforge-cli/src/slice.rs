@@ -1,6 +1,7 @@
 //! The `slice` subcommand: plan layers, slice every object, summarise the
 //! result and optionally draw one layer as SVG.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
@@ -11,6 +12,7 @@ use layerforge_core::{
     Settings, ShellSettings, SlicedObject, adaptive_layers, classify_regions, fixed_layers,
     slice_object_regions,
 };
+use layerforge_path::{Flow, WallSettings, Walls, generate_layer_walls};
 
 /// Layer heights used when neither the command line nor the project sets
 /// them, in mm.
@@ -25,6 +27,11 @@ const DEFAULT_BOTTOM_SHELL_LAYERS: usize = 4;
 const DEFAULT_BOTTOM_SHELL_THICKNESS: f64 = 0.0;
 /// Steepest overhang, in degrees from vertical, printed without support.
 const MAX_OVERHANG_ANGLE_DEG: f64 = 45.0;
+/// Walls and line widths used when the settings do not give them: wall
+/// count, nozzle diameter and line width in mm.
+const DEFAULT_WALL_LOOPS: usize = 2;
+const DEFAULT_NOZZLE_DIAMETER: f64 = 0.4;
+const DEFAULT_LINE_WIDTH: f64 = 0.42;
 
 /// Options of `layerforge slice`. Doc comments become `--help` text.
 #[derive(Debug, Args)]
@@ -59,6 +66,8 @@ pub struct ObjectSlices {
     region_labels: Vec<String>,
     /// Surfaces of each region on each layer, `[layer][region]`.
     surfaces: Vec<Vec<LayerSurfaces>>,
+    /// Walls of each layer, around the whole object.
+    walls: Vec<Walls>,
 }
 
 /// Slice every object in the model.
@@ -87,12 +96,21 @@ pub fn slice_model(model: &Model, args: &SliceArgs) -> Result<Vec<ObjectSlices>>
                 .iter()
                 .map(|parts| region_label(object, parts))
                 .collect();
+            // Walls follow the object's outline, so they use its settings;
+            // modifiers do not change them.
+            let wall_settings = layers
+                .iter()
+                .enumerate()
+                .map(|(index, layer)| wall_settings(&object_settings, layer, index == 0))
+                .collect::<Result<Vec<_>>>()?;
+            let walls = generate_layer_walls(sliced.outline(), &wall_settings);
             Ok(ObjectSlices {
                 name: object.name.clone(),
                 layers,
                 sliced,
                 region_labels,
                 surfaces,
+                walls,
             })
         })
         .collect()
@@ -137,6 +155,44 @@ fn shell_settings(settings: &Settings) -> Result<ShellSettings> {
         bottom_thickness: Coord::from_mm(
             number(settings, "bottom_shell_thickness").unwrap_or(DEFAULT_BOTTOM_SHELL_THICKNESS),
         )?,
+    })
+}
+
+/// Line width of a feature, such as `outer_wall_line_width`: on the first
+/// layer `initial_layer_line_width`, then the feature's own setting, then
+/// `line_width`, then the default. Widths are in mm, or a percentage of
+/// the nozzle diameter; zero means "not set".
+fn line_width(settings: &Settings, key: &str, first_layer: bool) -> Result<Coord> {
+    let nozzle = number(settings, "nozzle_diameter").unwrap_or(DEFAULT_NOZZLE_DIAMETER);
+    let width_of = |key: &str| {
+        let value = settings.first(key)?.trim();
+        let width = match value.strip_suffix('%') {
+            Some(percent) => percent.trim().parse::<f64>().ok()? * nozzle / 100.0,
+            None => value.parse::<f64>().ok()?,
+        };
+        (width > 0.0).then_some(width)
+    };
+    let width = first_layer
+        .then(|| width_of("initial_layer_line_width"))
+        .flatten()
+        .or_else(|| width_of(key))
+        .or_else(|| width_of("line_width"))
+        .unwrap_or(DEFAULT_LINE_WIDTH);
+    Ok(Coord::from_mm(width)?)
+}
+
+/// Wall count and flows for one layer.
+fn wall_settings(settings: &Settings, layer: &Layer, first_layer: bool) -> Result<WallSettings> {
+    let flow = |key| -> Result<Flow> {
+        Ok(Flow::new(
+            line_width(settings, key, first_layer)?,
+            layer.height(),
+        )?)
+    };
+    Ok(WallSettings {
+        loops: number(settings, "wall_loops").unwrap_or(DEFAULT_WALL_LOOPS),
+        outer: flow("outer_wall_line_width")?,
+        inner: flow("inner_wall_line_width")?,
     })
 }
 
@@ -218,6 +274,23 @@ pub fn describe_slices(slices: &[ObjectSlices]) -> String {
                 let _ = writeln!(text, "    {label}: {share:.3} mm^3");
             }
         }
+        let wall_loops = object.walls.iter().flat_map(|walls| &walls.loops);
+        let (loop_count, wall_length) = wall_loops.fold((0, 0.0), |(count, length), wall| {
+            (count + 1, length + wall.path.length_mm())
+        });
+        let infill_area: f64 = object
+            .walls
+            .iter()
+            .map(|walls| area(&walls.infill_area))
+            .sum();
+        let _ = writeln!(
+            text,
+            "  Walls: {loop_count} loops, {wall_length:.1} mm of line"
+        );
+        let _ = writeln!(
+            text,
+            "  Area inside the walls over all layers: {infill_area:.1} mm^2"
+        );
         text.push_str("  Surface area over all layers (mm^2):\n");
         for (kind, _) in SURFACE_KINDS {
             let total: f64 = object
@@ -255,16 +328,20 @@ pub fn layer_svg(slices: &[ObjectSlices], z_mm: Option<f64>) -> Result<String> {
         .map(|layer| layer.top.to_mm())
         .fold(0.0_f64, f64::max);
     let z = z_mm.unwrap_or(tallest / 2.0);
-    let surfaces: Vec<&LayerSurfaces> = slices
+    // Each object's layer at that height, if it reaches it.
+    let picked: Vec<(&ObjectSlices, usize)> = slices
         .iter()
         .filter_map(|object| {
             let index = object
                 .layers
                 .iter()
                 .position(|layer| layer.bottom.to_mm() <= z && z < layer.top.to_mm())?;
-            Some(&object.surfaces[index])
+            Some((object, index))
         })
-        .flatten()
+        .collect();
+    let surfaces: Vec<&LayerSurfaces> = picked
+        .iter()
+        .flat_map(|&(object, index)| &object.surfaces[index])
         .collect();
     // Every surface but the overhangs, which overlap the others.
     let regions: Vec<&ExPolygon> = surfaces
@@ -323,6 +400,26 @@ pub fn layer_svg(slices: &[ObjectSlices], z_mm: Option<f64>) -> Result<String> {
                 kind.name()
             );
         }
+    }
+    // Walls drawn as wide as their beads, one path per width.
+    let mut walls_by_width: BTreeMap<i64, String> = BTreeMap::new();
+    for wall in picked
+        .iter()
+        .flat_map(|&(object, index)| &object.walls[index].loops)
+    {
+        let paths = walls_by_width.entry(wall.flow.width().units()).or_default();
+        push_path(paths, &wall.path);
+    }
+    for (width, paths) in walls_by_width {
+        let _ = writeln!(
+            svg,
+            concat!(
+                r##"<path class="wall" fill="none" stroke="#2d3436" stroke-opacity="0.6" "##,
+                r#"stroke-width="{:.3}" d="{}"/>"#
+            ),
+            Coord::from_units(width).to_mm(),
+            paths
+        );
     }
     svg.push_str("</g>\n</svg>\n");
     Ok(svg)
@@ -488,7 +585,9 @@ mod tests {
         assert_eq!(
             text,
             "tet\n  Layers:  30 (0.200 to 0.200 mm)\n  Most regions in a layer: 1, holes: 0\n  \
-             Sliced volume: 35.990 mm^3\n  Surface area over all layers (mm^2):\n    \
+             Sliced volume: 35.990 mm^3\n  Walls: 46 loops, 374.4 mm of line\n  \
+             Area inside the walls over all layers: 31.6 mm^2\n  \
+             Surface area over all layers (mm^2):\n    \
              sparse         71.0\n    internal-solid 75.3\n    bottom         17.4\n    \
              bridge         0.0\n    top            16.2\n    overhang       0.0\n"
         );
@@ -503,8 +602,10 @@ mod tests {
         assert!(svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\""));
         assert!(svg.contains("<title>Layer at 3.000 mm</title>"));
         assert!(svg.contains("scale(1,-1)"));
-        // A narrowing shape: sparse inside, solid shell, exposed top ring.
-        assert_eq!(svg.matches("<path ").count(), 3);
+        // A narrowing shape: sparse inside, solid shell, exposed top ring,
+        // and its walls.
+        assert_eq!(svg.matches("<path ").count(), 4);
+        assert!(svg.contains(r#"class="wall""#));
         for kind in ["sparse", "internal-solid", "top"] {
             assert!(svg.contains(&format!("class=\"{kind}\"")));
         }
@@ -558,14 +659,49 @@ mod tests {
         let mut model = tetrahedron_model();
         model
             .settings
-            .insert("layer_height", SettingValue::Single("0.3".into()));
+            .insert("layer_height", SettingValue::Single("0.25".into()));
         model.objects[0]
             .settings
-            .insert("layer_height", SettingValue::Single("0.5".into()));
+            .insert("layer_height", SettingValue::Single("0.3".into()));
 
         let slices = slice_model(&model, &args()).expect("valid");
 
-        assert_eq!(slices[0].layers.len(), 12);
+        assert_eq!(slices[0].layers.len(), 20);
+    }
+
+    #[test]
+    fn line_widths_fall_back_and_take_percentages() {
+        let mut settings = Settings::default();
+        let width = |settings: &Settings, key, first| {
+            line_width(settings, key, first).expect("in range").to_mm()
+        };
+        assert_eq!(width(&settings, "outer_wall_line_width", false), 0.42);
+
+        settings.insert("line_width", SettingValue::List(vec!["0.45".into()]));
+        settings.insert("inner_wall_line_width", SettingValue::Single("0".into()));
+        settings.insert("outer_wall_line_width", SettingValue::Single("110%".into()));
+        settings.insert(
+            "initial_layer_line_width",
+            SettingValue::Single("0.5".into()),
+        );
+
+        // Zero means "not set", so the general width applies.
+        assert_eq!(width(&settings, "inner_wall_line_width", false), 0.45);
+        assert!((width(&settings, "outer_wall_line_width", false) - 0.44).abs() < 1e-9);
+        assert_eq!(width(&settings, "outer_wall_line_width", true), 0.5);
+    }
+
+    #[test]
+    fn walls_use_the_object_wall_count() {
+        let mut model = tetrahedron_model();
+        model.objects[0]
+            .settings
+            .insert("wall_loops", SettingValue::Single("1".into()));
+
+        let slices = slice_model(&model, &args()).expect("valid");
+
+        assert!(slices[0].walls.iter().all(|walls| walls.loops.len() <= 1));
+        assert_eq!(slices[0].walls[0].loops.len(), 1);
     }
 
     #[test]

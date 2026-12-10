@@ -8,6 +8,19 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- New `layerforge-path` crate. `Flow` models an extruded bead as a
+  rectangle with round ends and gives the spacing at which neighbouring
+  lines fill a layer without gaps. `generate_walls` makes classic walls,
+  each an inward offset of the one outside it, and returns the area left
+  inside them for infill. `generate_layer_walls` runs it over every layer
+  in parallel: 3 walls on 550 layers of 4,000-point outlines take about
+  285 ms.
+- `Polygon::length_mm`.
+- `layerforge slice` generates walls from `wall_loops` and the outer,
+  inner and first-layer line widths (in mm or as a percentage of the
+  nozzle), prints their count and length, and draws them in the SVG at
+  their real width. Walls follow the object's outline with the object's
+  settings; a modifier's own wall count is not applied yet.
 - Modifier meshes and per-part settings: `slice_object_regions` splits each
   layer into setting regions. A modifier, or a normal part with settings of
   its own, overrides the object's settings inside its volume. Where several

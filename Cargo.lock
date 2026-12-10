@@ -649,6 +649,7 @@ dependencies = [
  "clap",
  "layerforge-core",
  "layerforge-io",
+ "layerforge-path",
  "winresource",
 ]
 
@@ -678,6 +679,16 @@ dependencies = [
  "truck-meshalgo",
  "truck-stepio",
  "zip",
+]
+
+[[package]]
+name = "layerforge-path"
+version = "0.1.0"
+dependencies = [
+ "criterion",
+ "layerforge-core",
+ "rayon",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
