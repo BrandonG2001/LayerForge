@@ -14,4 +14,11 @@ pub enum PathError {
         /// The rejected height in millimetres.
         height_mm: f64,
     },
+    /// A seam position name that is not one of `nearest`, `aligned`,
+    /// `back` (or `rear`) and `random`.
+    #[error("unknown seam position {name:?}")]
+    UnknownSeamPosition {
+        /// The rejected name.
+        name: String,
+    },
 }

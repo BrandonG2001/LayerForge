@@ -8,6 +8,17 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Seam placement: `place_layer_seams` rotates every wall loop to start at
+  its seam. `SeamPosition` is aligned (over the seam below), nearest (the
+  best corner near the nozzle), rear (largest Y) or random (repeatable).
+  Seams favour concave corners, then convex ones, measured over about a
+  line width so rounded corners count. Inner walls start next to the wall
+  outside them, shifted two line widths per wall when `staggered_inner` is
+  on. On 550 layers of 6 loops of about 2,000 points, aligned seams take
+  about 64 ms and rear seams 34 ms. `WallLoop::seam` and
+  `Polygon::into_points` are new.
+- `layerforge slice` places seams from `seam_position` and
+  `staggered_inner_seams` and marks them in the SVG.
 - Outline simplification: `Polygon::simplified` (Douglas-Peucker) drops
   points while keeping the outline within a tolerance. `slice_mesh`,
   `slice_object` and `slice_object_regions` take a `resolution` and

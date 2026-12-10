@@ -1,7 +1,7 @@
 //! Classic walls: closed loops of constant width, each an inward offset of
 //! the one outside it.
 
-use layerforge_core::{Coord, ExPolygon, OffsetJoin, Polygon, offset};
+use layerforge_core::{Coord, ExPolygon, OffsetJoin, Point2, Polygon, offset};
 use rayon::prelude::*;
 
 use crate::Flow;
@@ -21,12 +21,25 @@ pub struct WallSettings {
 #[derive(Debug, Clone, PartialEq)]
 pub struct WallLoop {
     /// The line the nozzle follows: counter-clockwise around an outline,
-    /// clockwise around a hole.
+    /// clockwise around a hole. Once seams are placed it starts at the
+    /// seam.
     pub path: Polygon,
     /// How many walls lie outside this one: 0 for the outer wall.
     pub depth: usize,
     /// The bead laid along the path.
     pub flow: Flow,
+}
+
+impl WallLoop {
+    /// Where printing the loop starts and ends: its first point.
+    ///
+    /// # Returns
+    ///
+    /// The first point of the path, or `None` for an empty path.
+    #[must_use]
+    pub fn seam(&self) -> Option<Point2> {
+        self.path.points().first().copied()
+    }
 }
 
 /// The walls of a region and the area they leave inside for infill.
