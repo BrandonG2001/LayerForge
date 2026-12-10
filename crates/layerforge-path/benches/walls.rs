@@ -1,12 +1,15 @@
-//! Wall generation over 550 layers of a wavy ring of 2,000 points per
-//! outline, layers in parallel.
+//! Wall generation and seam placement over 550 layers of a wavy ring of
+//! 2,000 points per outline, layers in parallel.
 
 use std::f64::consts::TAU;
 use std::hint::black_box;
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use layerforge_core::{Coord, ExPolygon, Point2, Polygon, union};
-use layerforge_path::{Flow, WallSettings, generate_layer_walls, generate_walls};
+use layerforge_path::{
+    Flow, SeamPosition, SeamSettings, WallSettings, generate_layer_walls, generate_walls,
+    place_layer_seams,
+};
 
 const LAYERS: usize = 550;
 const POINTS: usize = 2000;
@@ -43,10 +46,27 @@ fn bench_walls(criterion: &mut Criterion) {
 
     let mut group = criterion.benchmark_group("walls");
     group.sample_size(10);
+    let per_layer = vec![settings; LAYERS];
     group.bench_function("three_walls_550_layers", |bencher| {
-        let per_layer = vec![settings; LAYERS];
         bencher.iter(|| generate_layer_walls(black_box(&layers), &per_layer));
     });
+    let walls = generate_layer_walls(&layers, &per_layer);
+    for (name, position) in [
+        ("aligned_seams_550_layers", SeamPosition::Aligned),
+        ("rear_seams_550_layers", SeamPosition::Rear),
+    ] {
+        let seams = SeamSettings {
+            position,
+            staggered_inner: true,
+        };
+        group.bench_function(name, |bencher| {
+            bencher.iter_batched_ref(
+                || walls.clone(),
+                |walls| place_layer_seams(walls, black_box(&seams)),
+                BatchSize::LargeInput,
+            );
+        });
+    }
     group.finish();
 }
 

@@ -45,6 +45,12 @@ impl Polygon {
         &self.points
     }
 
+    /// Take the vertices out of the polygon, without copying them.
+    #[must_use]
+    pub fn into_points(self) -> Vec<Point2> {
+        self.points
+    }
+
     /// Length of the closed outline in mm, closing edge included.
     ///
     /// # Examples

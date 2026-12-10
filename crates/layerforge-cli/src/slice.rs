@@ -12,7 +12,9 @@ use layerforge_core::{
     Settings, ShellSettings, SlicedObject, adaptive_layers, classify_regions, fixed_layers,
     slice_object_regions,
 };
-use layerforge_path::{Flow, WallSettings, Walls, generate_layer_walls};
+use layerforge_path::{
+    Flow, SeamSettings, WallLoop, WallSettings, Walls, generate_layer_walls, place_layer_seams,
+};
 
 /// Layer heights used when neither the command line nor the project sets
 /// them, in mm.
@@ -108,7 +110,8 @@ pub fn slice_model(model: &Model, args: &SliceArgs) -> Result<Vec<ObjectSlices>>
                 .enumerate()
                 .map(|(index, layer)| wall_settings(&object_settings, layer, index == 0))
                 .collect::<Result<Vec<_>>>()?;
-            let walls = generate_layer_walls(sliced.outline(), &wall_settings);
+            let mut walls = generate_layer_walls(sliced.outline(), &wall_settings);
+            place_layer_seams(&mut walls, &seam_settings(&object_settings)?);
             Ok(ObjectSlices {
                 name: object.name.clone(),
                 layers,
@@ -198,6 +201,23 @@ fn wall_settings(settings: &Settings, layer: &Layer, first_layer: bool) -> Resul
         loops: number(settings, "wall_loops").unwrap_or(DEFAULT_WALL_LOOPS),
         outer: flow("outer_wall_line_width")?,
         inner: flow("inner_wall_line_width")?,
+    })
+}
+
+/// Seam placement from `seam_position` (aligned when not set) and
+/// `staggered_inner_seams`.
+fn seam_settings(settings: &Settings) -> Result<SeamSettings> {
+    let position = settings
+        .first("seam_position")
+        .map(str::parse)
+        // `transpose` turns `Option<Result<T>>` into `Result<Option<T>>`,
+        // so `?` can report a bad name while a missing one stays `None`.
+        .transpose()?
+        .unwrap_or_default();
+    Ok(SeamSettings {
+        position,
+        staggered_inner: number::<u8>(settings, "staggered_inner_seams")
+            .is_some_and(|value| value != 0),
     })
 }
 
@@ -406,12 +426,21 @@ pub fn layer_svg(slices: &[ObjectSlices], z_mm: Option<f64>) -> Result<String> {
             );
         }
     }
-    // Walls drawn as wide as their beads, one path per width.
-    let mut walls_by_width: BTreeMap<i64, String> = BTreeMap::new();
-    for wall in picked
+    let walls: Vec<&WallLoop> = picked
         .iter()
         .flat_map(|&(object, index)| &object.walls[index].loops)
-    {
+        .collect();
+    push_walls(&mut svg, &walls);
+    svg.push_str("</g>\n</svg>\n");
+    Ok(svg)
+}
+
+/// Append wall loops to an SVG, drawn as wide as their beads, and a dot at
+/// each loop's seam.
+fn push_walls(svg: &mut String, walls: &[&WallLoop]) {
+    // Walls drawn as wide as their beads, one path per width.
+    let mut walls_by_width: BTreeMap<i64, String> = BTreeMap::new();
+    for wall in walls {
         let paths = walls_by_width.entry(wall.flow.width().units()).or_default();
         push_path(paths, &wall.path);
     }
@@ -426,8 +455,22 @@ pub fn layer_svg(slices: &[ObjectSlices], z_mm: Option<f64>) -> Result<String> {
             paths
         );
     }
-    svg.push_str("</g>\n</svg>\n");
-    Ok(svg)
+    // A dot where each wall loop starts and ends.
+    let mut seams = String::new();
+    for seam in walls.iter().filter_map(|wall| wall.seam()) {
+        let _ = write!(
+            seams,
+            r#"<circle cx="{:.4}" cy="{:.4}" r="0.25"/>"#,
+            seam.x.to_mm(),
+            seam.y.to_mm()
+        );
+    }
+    if !seams.is_empty() {
+        let _ = writeln!(
+            svg,
+            r##"<g class="seam" fill="#e84393" stroke="none">{seams}</g>"##
+        );
+    }
 }
 
 /// The kinds of surface in [`LayerSurfaces`].
@@ -611,6 +654,7 @@ mod tests {
         // and its walls.
         assert_eq!(svg.matches("<path ").count(), 4);
         assert!(svg.contains(r#"class="wall""#));
+        assert!(svg.contains(r#"<g class="seam""#));
         for kind in ["sparse", "internal-solid", "top"] {
             assert!(svg.contains(&format!("class=\"{kind}\"")));
         }
@@ -694,6 +738,30 @@ mod tests {
         assert_eq!(width(&settings, "inner_wall_line_width", false), 0.45);
         assert!((width(&settings, "outer_wall_line_width", false) - 0.44).abs() < 1e-9);
         assert_eq!(width(&settings, "outer_wall_line_width", true), 0.5);
+    }
+
+    #[test]
+    fn seams_follow_the_settings() {
+        let mut model = tetrahedron_model();
+        model
+            .settings
+            .insert("seam_position", SettingValue::Single("back".into()));
+        let slices = slice_model(&model, &args()).expect("valid");
+
+        // Every outer wall starts at its back (largest Y).
+        for outer in slices[0]
+            .walls
+            .iter()
+            .filter_map(|walls| walls.loops.first())
+        {
+            let outer = &outer.path;
+            let back = outer.points().iter().map(|point| point.y).max();
+            assert_eq!(outer.points().first().map(|point| point.y), back);
+        }
+        model
+            .settings
+            .insert("seam_position", SettingValue::Single("front".into()));
+        assert!(slice_model(&model, &args()).is_err());
     }
 
     #[test]
