@@ -8,6 +8,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Outline simplification: `Polygon::simplified` (Douglas-Peucker) drops
+  points while keeping the outline within a tolerance. `slice_mesh`,
+  `slice_object` and `slice_object_regions` take a `resolution` and
+  simplify every loop as it is sliced; `layerforge slice` uses the
+  project's `resolution` (default 0.012 mm). On a 1M-triangle model this
+  cuts surface classification from about 205 ms to 33 ms and modifier
+  splitting from 406 ms to 132 ms.
 - New `layerforge-path` crate. `Flow` models an extruded bead as a
   rectangle with round ends and gives the spacing at which neighbouring
   lines fill a layer without gaps. `generate_walls` makes classic walls,
@@ -103,6 +110,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- `slice_mesh`, `slice_object` and `slice_object_regions` take a
+  `resolution` argument; pass `Coord::default()` to keep every point.
 - The overhang angle is now a parameter of `classify_layers` instead of a
   field of `ShellSettings`.
 - `ModelObject` holds `parts` instead of a single `mesh`; use

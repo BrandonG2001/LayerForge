@@ -109,6 +109,85 @@ impl Polygon {
         area
     }
 
+    /// A copy with every point removed that the outline can do without:
+    /// no part of it moves by more than `tolerance`. Uses the
+    /// Douglas-Peucker method (Douglas and Peucker, 1973), started from two
+    /// far-apart points so the closed outline splits into two chains.
+    ///
+    /// # Arguments
+    ///
+    /// * `tolerance` - Largest distance the outline may move. Zero or less
+    ///   keeps every point.
+    ///
+    /// # Returns
+    ///
+    /// The simplified polygon. A sliver narrower than `tolerance` can come
+    /// back with fewer than three points.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use layerforge_core::{Coord, Point2, Polygon};
+    ///
+    /// // A square with an extra point in the middle of each side.
+    /// let corners = [(0.0, 0.0), (1.0, 0.0), (2.0, 0.0), (2.0, 1.0), (2.0, 2.0),
+    ///     (1.0, 2.0), (0.0, 2.0), (0.0, 1.0)];
+    /// let square = Polygon::new(
+    ///     corners.iter().map(|&(x, y)| Point2::from_mm(x, y)).collect::<Result<_, _>>()?,
+    /// );
+    ///
+    /// let simple = square.simplified(Coord::from_mm(0.01)?);
+    ///
+    /// assert_eq!(simple.points().len(), 4);
+    /// assert_eq!(simple.signed_area_mm2(), 4.0);
+    /// # Ok::<(), layerforge_core::CoreError>(())
+    /// ```
+    #[must_use]
+    pub fn simplified(&self, tolerance: Coord) -> Self {
+        let count = self.points.len();
+        if count < 4 || tolerance.units() <= 0 {
+            return self.clone();
+        }
+        // Indices past the end wrap round, so the second chain can run from
+        // the far point back to the first.
+        let point = |index: usize| self.points[index % count];
+        #[allow(clippy::cast_precision_loss)] // compared, not stored
+        let tolerance_squared = (tolerance.units() as f64).powi(2);
+        let far = (1..count)
+            .max_by(|&a, &b| {
+                segment_distance_squared(point(a), point(0), point(0))
+                    .total_cmp(&segment_distance_squared(point(b), point(0), point(0)))
+            })
+            .unwrap_or(0);
+        let mut keep = vec![false; count];
+        keep[0] = true;
+        keep[far] = true;
+        // An explicit stack instead of recursion, so long chains cannot
+        // overflow the call stack.
+        let mut pending = vec![(0, far), (far, count)];
+        while let Some((from, to)) = pending.pop() {
+            let (start, end) = (point(from), point(to));
+            let farthest = (from + 1..to)
+                .map(|index| (index, segment_distance_squared(point(index), start, end)))
+                .max_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((index, distance_squared)) = farthest {
+                if distance_squared > tolerance_squared {
+                    keep[index % count] = true;
+                    pending.push((from, index));
+                    pending.push((index, to));
+                }
+            }
+        }
+        Self::new(
+            self.points
+                .iter()
+                .zip(&keep)
+                .filter(|&(_, &kept)| kept)
+                .map(|(point, _)| *point)
+                .collect(),
+        )
+    }
+
     fn to_path(&self) -> Path64 {
         self.points
             .iter()
@@ -300,6 +379,34 @@ fn boolean(clip_type: ClipType, subject: &Paths64, clip: &Paths64) -> Vec<ExPoly
     faces(&tree)
 }
 
+/// Squared distance in square nanometres from `point` to the segment from
+/// `start` to `end`.
+fn segment_distance_squared(point: Point2, start: Point2, end: Point2) -> f64 {
+    // i128 keeps products of nanometre coordinates exact.
+    let delta = |from: Point2, to: Point2| {
+        (
+            i128::from(to.x.units()) - i128::from(from.x.units()),
+            i128::from(to.y.units()) - i128::from(from.y.units()),
+        )
+    };
+    let (along_x, along_y) = delta(start, end);
+    let (offset_x, offset_y) = delta(start, point);
+    let length_squared = along_x * along_x + along_y * along_y;
+    let projection = offset_x * along_x + offset_y * along_y;
+    #[allow(clippy::cast_precision_loss)] // compared, not stored
+    let squared = if length_squared == 0 || projection <= 0 {
+        (offset_x * offset_x + offset_y * offset_y) as f64
+    } else if projection >= length_squared {
+        let (past_x, past_y) = delta(end, point);
+        (past_x * past_x + past_y * past_y) as f64
+    } else {
+        // Beside the segment: the cross product over the length.
+        let cross = (along_x * offset_y - along_y * offset_x) as f64;
+        cross * cross / length_squared as f64
+    };
+    squared
+}
+
 /// Regions of a clipper result tree.
 fn faces(tree: &PolyTree64) -> Vec<ExPolygon> {
     poly_tree_to_faces64(tree)
@@ -404,6 +511,61 @@ mod tests {
         assert_eq!(result[0].holes.len(), 1);
         assert!((result[0].area_mm2() - 96.0).abs() < 1e-9);
         assert_eq!(difference(&block, &[]), block);
+    }
+
+    /// A circle of `count` points and radius `radius` mm round (50, 50).
+    fn circle(count: usize, radius: f64) -> Polygon {
+        #[allow(clippy::cast_precision_loss)]
+        let points = (0..count).map(|index| {
+            let angle = std::f64::consts::TAU * index as f64 / count as f64;
+            Point2::from_mm(50.0 + radius * angle.cos(), 50.0 + radius * angle.sin())
+                .expect("in range")
+        });
+        Polygon::new(points.collect())
+    }
+
+    #[test]
+    fn simplified_outline_stays_within_tolerance() {
+        let fine = circle(4000, 20.0);
+        let tolerance = Coord::from_mm(0.012).expect("in range");
+
+        let simple = fine.simplified(tolerance);
+
+        // A chord of a 20 mm circle bulges 0.012 mm at about 1.4 mm long.
+        assert!(simple.points().len() < 200, "{}", simple.points().len());
+        assert!(simple.points().len() > 50);
+        let worst = fine
+            .points()
+            .iter()
+            .map(|&point| {
+                let points = simple.points();
+                (0..points.len())
+                    .map(|index| {
+                        let next = points[(index + 1) % points.len()];
+                        segment_distance_squared(point, points[index], next).sqrt() / 1e6
+                    })
+                    .fold(f64::INFINITY, f64::min)
+            })
+            .fold(0.0, f64::max);
+        assert!(worst <= 0.012 + 1e-9, "{worst}");
+        // Chords cut inside a convex curve, losing at most about 2/3 of the
+        // tolerance times the perimeter: 1.0 mm^2 here.
+        let lost = fine.signed_area_mm2() - simple.signed_area_mm2();
+        assert!((0.0..1.01).contains(&lost), "{lost}");
+    }
+
+    #[test]
+    fn simplifying_keeps_small_or_untouched_polygons() {
+        let triangle = circle(3, 5.0);
+        let fine = circle(100, 5.0);
+
+        assert_eq!(
+            triangle.simplified(Coord::from_mm(1.0).expect("in range")),
+            triangle
+        );
+        assert_eq!(fine.simplified(Coord::default()), fine);
+        // Every point of a 100-gon is needed at a 1 nm tolerance.
+        assert_eq!(fine.simplified(Coord::from_units(1)), fine);
     }
 
     #[test]

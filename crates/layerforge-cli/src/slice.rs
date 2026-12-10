@@ -32,6 +32,8 @@ const MAX_OVERHANG_ANGLE_DEG: f64 = 45.0;
 const DEFAULT_WALL_LOOPS: usize = 2;
 const DEFAULT_NOZZLE_DIAMETER: f64 = 0.4;
 const DEFAULT_LINE_WIDTH: f64 = 0.42;
+/// Largest distance in mm a slice outline may move when simplified.
+const DEFAULT_RESOLUTION: f64 = 0.012;
 
 /// Options of `layerforge slice`. Doc comments become `--help` text.
 #[derive(Debug, Args)]
@@ -83,7 +85,10 @@ pub fn slice_model(model: &Model, args: &SliceArgs) -> Result<Vec<ObjectSlices>>
         .map(|object| {
             let object_settings = object.region_settings(&model.settings, &[]);
             let layers = plan_layers(object, &object_settings, args)?;
-            let sliced = slice_object_regions(object, &layers)
+            let resolution = Coord::from_mm(
+                number(&object_settings, "resolution").unwrap_or(DEFAULT_RESOLUTION),
+            )?;
+            let sliced = slice_object_regions(object, &layers, resolution)
                 .with_context(|| format!("could not slice {}", object.name))?;
             let shells = sliced
                 .regions()

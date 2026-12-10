@@ -323,6 +323,8 @@ fn bin_range(low: f32, high: f32, bin_units: i64, bin_count: usize) -> std::ops:
 /// * `mesh` - Closed, consistently oriented mesh in plate coordinates.
 /// * `layers` - Layers from the bottom up, as made by [`fixed_layers`] or
 ///   [`adaptive_layers`].
+/// * `resolution` - Each loop is simplified so it moves by at most this
+///   much (see [`Polygon::simplified`]); zero keeps every point.
 ///
 /// # Returns
 ///
@@ -332,13 +334,27 @@ fn bin_range(low: f32, high: f32, bin_units: i64, bin_count: usize) -> std::ops:
 ///
 /// Returns [`CoreError::CoordinateOutOfRange`] if the mesh lies outside the
 /// supported coordinate range.
-pub fn slice_mesh(mesh: &TriangleMesh, layers: &[Layer]) -> Result<Vec<Vec<Polygon>>, CoreError> {
+pub fn slice_mesh(
+    mesh: &TriangleMesh,
+    layers: &[Layer],
+    resolution: Coord,
+) -> Result<Vec<Vec<Polygon>>, CoreError> {
     let planes: Vec<f64> = layers.iter().map(|layer| layer.slice_z().to_mm()).collect();
     let buckets = LayerBuckets::new(mesh, &planes);
     planes
         .par_iter()
         .enumerate()
-        .map(|(index, &plane)| slice_plane(mesh, buckets.triangles(index), plane))
+        .map(|(index, &plane)| {
+            let loops = slice_plane(mesh, buckets.triangles(index), plane)?;
+            if resolution.units() <= 0 {
+                return Ok(loops);
+            }
+            Ok(loops
+                .iter()
+                .map(|polygon| polygon.simplified(resolution))
+                .filter(|polygon| polygon.points().len() >= 3)
+                .collect())
+        })
         .collect()
 }
 
@@ -350,6 +366,8 @@ pub fn slice_mesh(mesh: &TriangleMesh, layers: &[Layer]) -> Result<Vec<Vec<Polyg
 ///
 /// * `object` - The object, in plate coordinates.
 /// * `layers` - Layers from the bottom up.
+/// * `resolution` - Largest distance outlines may move when simplified, as
+///   for [`slice_mesh`].
 ///
 /// # Returns
 ///
@@ -362,9 +380,10 @@ pub fn slice_mesh(mesh: &TriangleMesh, layers: &[Layer]) -> Result<Vec<Vec<Polyg
 pub fn slice_object(
     object: &ModelObject,
     layers: &[Layer],
+    resolution: Coord,
 ) -> Result<Vec<Vec<ExPolygon>>, CoreError> {
-    let solid = slice_parts(object, layers, PartKind::Normal)?;
-    let removed = slice_parts(object, layers, PartKind::NegativeVolume)?;
+    let solid = slice_parts(object, layers, PartKind::Normal, resolution)?;
+    let removed = slice_parts(object, layers, PartKind::NegativeVolume, resolution)?;
     if removed.iter().all(Vec::is_empty) {
         return Ok(solid);
     }
@@ -380,10 +399,12 @@ fn slice_parts(
     object: &ModelObject,
     layers: &[Layer],
     kind: PartKind,
+    resolution: Coord,
 ) -> Result<Vec<Vec<ExPolygon>>, CoreError> {
     let mut loops = vec![Vec::new(); layers.len()];
     for part in object.parts.iter().filter(|part| part.kind == kind) {
-        for (layer, part_loops) in loops.iter_mut().zip(slice_mesh(&part.mesh, layers)?) {
+        let part_layers = slice_mesh(&part.mesh, layers, resolution)?;
+        for (layer, part_loops) in loops.iter_mut().zip(part_layers) {
             layer.extend(part_loops);
         }
     }
@@ -777,12 +798,55 @@ pub(crate) mod tests {
         );
     }
 
+    /// A closed prism with a regular `sides`-gon of radius 10 mm as its
+    /// base, 2 mm tall.
+    fn prism(sides: u32) -> TriangleMesh {
+        #[allow(clippy::cast_precision_loss)]
+        let ring = |z: f32| {
+            (0..sides).map(move |index| {
+                let angle = std::f32::consts::TAU * index as f32 / sides as f32;
+                Vec3::new(20.0 + 10.0 * angle.cos(), 20.0 + 10.0 * angle.sin(), z)
+            })
+        };
+        let mut vertices: Vec<Vec3> = ring(0.0).chain(ring(2.0)).collect();
+        vertices.extend([Vec3::new(20.0, 20.0, 0.0), Vec3::new(20.0, 20.0, 2.0)]);
+        let (bottom_centre, top_centre) = (2 * sides, 2 * sides + 1);
+        let triangles = (0..sides)
+            .flat_map(|index| {
+                let next = (index + 1) % sides;
+                [
+                    [index, next, sides + next],
+                    [index, sides + next, sides + index],
+                    [bottom_centre, next, index],
+                    [top_centre, sides + index, sides + next],
+                ]
+            })
+            .collect();
+        TriangleMesh::new(vertices, triangles).expect("valid prism")
+    }
+
+    #[test]
+    fn resolution_simplifies_loops_without_losing_area() {
+        let mesh = prism(2000);
+        let layers = fixed_layers(mm(2.0), mm(0.2), mm(0.2)).expect("valid heights");
+
+        let fine = slice_mesh(&mesh, &layers, Coord::default()).expect("in range");
+        let simple = slice_mesh(&mesh, &layers, mm(0.012)).expect("in range");
+
+        // Each side face's two triangles add two crossing points.
+        assert_eq!(fine[0][0].points().len(), 4000);
+        assert!(simple[0][0].points().len() < 200);
+        // At most about 2/3 * 0.012 mm * the 63 mm perimeter is lost.
+        let lost = fine[0][0].signed_area_mm2() - simple[0][0].signed_area_mm2();
+        assert!((0.0..0.51).contains(&lost), "{lost}");
+    }
+
     #[test]
     fn box_slices_into_one_counter_clockwise_square_per_layer() {
         let mesh = cuboid(Vec3::new(1.0, 2.0, 0.0), Vec3::new(11.0, 7.0, 3.0), false);
         let layers = fixed_layers(mm(3.0), mm(0.2), mm(0.2)).expect("valid heights");
 
-        let slices = slice_mesh(&mesh, &layers).expect("in range");
+        let slices = slice_mesh(&mesh, &layers, Coord::default()).expect("in range");
 
         assert_eq!(slices.len(), 15);
         for loops in &slices {
@@ -806,7 +870,7 @@ pub(crate) mod tests {
             },
         ];
 
-        let slices = slice_mesh(&mesh, &layers).expect("in range");
+        let slices = slice_mesh(&mesh, &layers, Coord::default()).expect("in range");
 
         assert!((slices[0][0].signed_area_mm2() - 16.0).abs() < 1e-9);
         assert!((slices[1][0].signed_area_mm2() - 16.0).abs() < 1e-9);
@@ -822,7 +886,7 @@ pub(crate) mod tests {
             top: mm(5.1),
         }];
 
-        let slices = slice_mesh(&mesh, &layer).expect("in range");
+        let slices = slice_mesh(&mesh, &layer, Coord::default()).expect("in range");
         let regions = union(&slices[0]);
 
         assert_eq!(regions.len(), 1);
@@ -847,7 +911,7 @@ pub(crate) mod tests {
             top: mm(0.6),
         }];
 
-        let slices = slice_mesh(&box_without_wall(10), &layer).expect("in range");
+        let slices = slice_mesh(&box_without_wall(10), &layer, Coord::default()).expect("in range");
 
         assert_eq!(slices[0].len(), 1);
         assert!((slices[0][0].signed_area_mm2() - 5.0).abs() < 1e-9);
@@ -861,7 +925,7 @@ pub(crate) mod tests {
             top: mm(0.6),
         }];
 
-        let slices = slice_mesh(&box_without_wall(4), &layer).expect("in range");
+        let slices = slice_mesh(&box_without_wall(4), &layer, Coord::default()).expect("in range");
 
         assert_eq!(slices[0], Vec::<Polygon>::new());
     }
@@ -895,7 +959,7 @@ pub(crate) mod tests {
         }
         let layers = fixed_layers(mm(10.0), mm(0.2), mm(0.2)).expect("valid heights");
 
-        let regions = slice_object(&object, &layers).expect("in range");
+        let regions = slice_object(&object, &layers, Coord::default()).expect("in range");
 
         // Low layers: 10x10 block plus the 2 mm overhang of the second part,
         // minus the 2x2 hole; high layers: block minus hole.

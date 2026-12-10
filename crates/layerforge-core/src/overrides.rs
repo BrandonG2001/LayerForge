@@ -9,7 +9,7 @@
 use rayon::prelude::*;
 
 use crate::expolygon::{difference, intersection, union_each};
-use crate::{CoreError, ExPolygon, Layer, ModelObject, PartKind, slice_mesh, slice_object};
+use crate::{Coord, CoreError, ExPolygon, Layer, ModelObject, PartKind, slice_mesh, slice_object};
 
 /// An object's layers, split into regions that share settings.
 ///
@@ -68,6 +68,8 @@ impl SlicedObject {
 ///
 /// * `object` - The object, in plate coordinates.
 /// * `layers` - Layers from the bottom up.
+/// * `resolution` - Largest distance outlines may move when simplified, as
+///   for [`slice_mesh`].
 ///
 /// # Returns
 ///
@@ -94,7 +96,7 @@ impl SlicedObject {
 /// let mm = |value| Coord::from_mm(value).expect("in range");
 /// let layers = fixed_layers(mm(6.0), mm(0.2), mm(0.2))?;
 ///
-/// let sliced = slice_object_regions(&object, &layers)?;
+/// let sliced = slice_object_regions(&object, &layers, mm(0.0))?;
 ///
 /// assert_eq!(sliced.regions(), [Vec::<usize>::new()]);
 /// assert_eq!(sliced.area(0, 0), sliced.outline()[0]);
@@ -103,13 +105,14 @@ impl SlicedObject {
 pub fn slice_object_regions(
     object: &ModelObject,
     layers: &[Layer],
+    resolution: Coord,
 ) -> Result<SlicedObject, CoreError> {
-    let outline = slice_object(object, layers)?;
+    let outline = slice_object(object, layers, resolution)?;
     let overriding = overriding_parts(object);
     let override_areas: Vec<(usize, Vec<Vec<ExPolygon>>)> = overriding
         .iter()
         .map(|&index| {
-            let loops = slice_mesh(&object.parts[index].mesh, layers)?;
+            let loops = slice_mesh(&object.parts[index].mesh, layers, resolution)?;
             Ok((index, union_each(&loops)))
         })
         .collect::<Result<_, CoreError>>()?;
@@ -250,7 +253,7 @@ mod tests {
             settings("sparse_infill_density", "50%"),
         ));
 
-        let sliced = slice_object_regions(&object, &layers).expect("in range");
+        let sliced = slice_object_regions(&object, &layers, Coord::default()).expect("in range");
 
         assert_eq!(sliced.regions(), [vec![], vec![1]]);
         assert!((area(sliced.area(0, 0)) - 100.0).abs() < 1e-9);
@@ -272,7 +275,7 @@ mod tests {
         ));
         object.parts[0].settings = settings("wall_loops", "2");
 
-        let sliced = slice_object_regions(&object, &layers).expect("in range");
+        let sliced = slice_object_regions(&object, &layers, Coord::default()).expect("in range");
 
         // The base part's settings cover it all; the modifier stacks on top.
         assert_eq!(sliced.regions(), [vec![], vec![0], vec![0, 1]]);
@@ -297,7 +300,7 @@ mod tests {
             settings("wall_loops", "4"),
         ));
 
-        let sliced = slice_object_regions(&object, &layers).expect("in range");
+        let sliced = slice_object_regions(&object, &layers, Coord::default()).expect("in range");
 
         assert_eq!(sliced.regions(), [Vec::<usize>::new()]);
         assert!((area(sliced.area(3, 0)) - 100.0).abs() < 1e-9);
@@ -321,7 +324,7 @@ mod tests {
             Settings::default(),
         ));
 
-        let sliced = slice_object_regions(&object, &layers).expect("in range");
+        let sliced = slice_object_regions(&object, &layers, Coord::default()).expect("in range");
 
         assert!((area(sliced.area(2, 0)) - 48.0).abs() < 1e-9);
         assert!((area(sliced.area(2, 1)) - 48.0).abs() < 1e-9);
