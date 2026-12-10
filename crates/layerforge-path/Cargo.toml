@@ -1,0 +1,25 @@
+[package]
+name = "layerforge-path"
+description = "Perimeter and infill path generation for the LayerForge slicer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+layerforge-core.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+# `harness = false` lets Criterion supply its own `main` instead of libtest's.
+[[bench]]
+name = "walls"
+harness = false
+
+[lints]
+workspace = true
