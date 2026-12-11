@@ -8,6 +8,17 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Fuzzy skin (`apply_fuzzy_skin`, `FuzzySkinSettings`): once seams are
+  placed, the chosen walls (outer walls round outlines, round holes too,
+  or every wall) gain a point at least every `point_distance`, and each
+  point moves in or out along the wall's normal, or its bead's width
+  changes, by up to half the thickness. The jitter is classic random
+  noise, or Perlin gradient noise (Perlin, 2002) in octaves, its billow
+  and ridged foldings, or cellular noise (Worley, 1996); the smooth ones
+  are sampled in 3D so neighbouring layers match. The `slice` command reads
+  every `fuzzy_skin*` setting. All walls on 550 layers take 50 ms with
+  classic noise and 149 ms with Perlin.
+
 - Arachne walls (`WallGenerator::Arachne`, after Kuipers et al., 2020):
   each piece is triangulated with its outline fixed, and the thickness
   across each chord picks how many beads cross it and how wide they are.
@@ -26,6 +37,9 @@ All notable changes to this project are documented here. The format follows
   changes piece by piece, and the summary reports open wall lines.
 
 ### Changed
+
+- Random seams draw from a shared hash, so their positions differ from
+  before.
 
 - `WallSettings` gains `generator`; `Walls::thin_walls` becomes
   `Walls::open_walls`, a list of `WallLine`s that carry their depth.
