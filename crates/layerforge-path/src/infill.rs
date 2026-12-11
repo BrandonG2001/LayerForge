@@ -7,7 +7,7 @@
 //! and second crossing, the third and fourth, and so on are inside. The
 //! segments are then turned back.
 
-use std::f64::consts::FRAC_PI_2;
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3};
 use std::str::FromStr;
 
 use layerforge_core::{
@@ -17,6 +17,7 @@ use layerforge_core::{
 use rayon::prelude::*;
 
 use crate::gyroid::gyroid_curves;
+use crate::honeycomb::honeycomb_lines;
 use crate::{Flow, PathError, Walls};
 
 /// Gyroid period in line pitches. A surface with area `S` per volume cuts
@@ -25,6 +26,11 @@ use crate::{Flow, PathError, Walls};
 /// for period `a`, so lines one pitch `p` apart on average need
 /// `a = pi / 4 * 3.09 * p`.
 const GYROID_PERIOD_PER_PITCH: f64 = 2.43;
+/// Honeycomb cell side in line pitches. Each cell of side `a` has area
+/// `3 sqrt(3) / 2 a^2` and `4 a` of line (its two shared upright walls are
+/// drawn twice, side by side), so lines one pitch `p` apart on average need
+/// `a = 8 / (3 sqrt(3)) p`.
+const HONEYCOMB_SIDE_PER_PITCH: f64 = 1.539_600_717_839_002;
 
 /// Longest zig-zag link along the outline, in line pitches.
 const MAX_LINK_PITCHES: i64 = 3;
@@ -48,6 +54,13 @@ pub enum InfillPattern {
     Gyroid,
     /// Loops that follow the outline inwards, like extra walls.
     Concentric,
+    /// Hexagonal cells, the same on every layer: pairs of wavy lines that
+    /// touch side by side along the cells' shared walls.
+    Honeycomb,
+    /// Three sets of lines 60 degrees apart that slide with height, so
+    /// they trace stacked cubes standing on a corner: strong in every
+    /// direction.
+    Cubic,
 }
 
 impl FromStr for InfillPattern {
@@ -59,7 +72,7 @@ impl FromStr for InfillPattern {
     ///
     /// Returns [`PathError::UnknownInfillPattern`] for any name but
     /// `rectilinear`, `grid`, `monotonic`, `zig-zag` (or `zigzag`),
-    /// `gyroid` and `concentric`.
+    /// `gyroid`, `concentric`, `honeycomb` and `cubic`.
     ///
     /// # Examples
     ///
@@ -67,7 +80,7 @@ impl FromStr for InfillPattern {
     /// use layerforge_path::InfillPattern;
     ///
     /// assert_eq!("monotonic".parse::<InfillPattern>()?, InfillPattern::Monotonic);
-    /// assert!("honeycomb".parse::<InfillPattern>().is_err());
+    /// assert!("lightning".parse::<InfillPattern>().is_err());
     /// # Ok::<(), layerforge_path::PathError>(())
     /// ```
     fn from_str(name: &str) -> Result<Self, Self::Err> {
@@ -78,6 +91,8 @@ impl FromStr for InfillPattern {
             "zig-zag" | "zigzag" => Ok(Self::ZigZag),
             "gyroid" => Ok(Self::Gyroid),
             "concentric" => Ok(Self::Concentric),
+            "honeycomb" => Ok(Self::Honeycomb),
+            "cubic" => Ok(Self::Cubic),
             other => Err(PathError::UnknownInfillPattern {
                 name: other.to_owned(),
             }),
@@ -256,10 +271,22 @@ pub fn fill_lines(
             .into_iter()
             .map(path)
             .collect(),
+        InfillPattern::Honeycomb => {
+            #[allow(clippy::cast_precision_loss)]
+            let side = pitch as f64 * HONEYCOMB_SIDE_PER_PITCH;
+            let frame = Frame::new(settings.angle_deg.to_radians());
+            #[allow(clippy::cast_precision_loss)]
+            let gap = settings.flow.spacing().units() as f64;
+            clip_polylines(&honeycomb_lines(area, &frame, side, gap), area)
+                .into_iter()
+                .map(path)
+                .collect()
+        }
         InfillPattern::Rectilinear
         | InfillPattern::Grid
         | InfillPattern::Monotonic
-        | InfillPattern::ZigZag => straight_lines(area, settings, layer.index, role, pitch),
+        | InfillPattern::ZigZag
+        | InfillPattern::Cubic => straight_lines(area, settings, layer, role, pitch),
     }
 }
 
@@ -284,32 +311,47 @@ fn concentric_loops(area: &[ExPolygon], pitch: i64) -> Vec<Vec<Point2>> {
     loops
 }
 
-/// Straight-line patterns: rectilinear, grid, monotonic and zig-zag.
+/// Straight-line patterns: rectilinear, grid, monotonic, zig-zag and
+/// cubic.
 fn straight_lines(
     area: &[ExPolygon],
     settings: &InfillSettings,
-    layer_index: usize,
+    layer: LayerPlace,
     role: InfillRole,
     pitch: i64,
 ) -> Vec<ExtrusionPath> {
     let solid = settings.density >= 1.0;
-    let turn = if settings.alternate && layer_index % 2 == 1 {
+    let cubic = settings.pattern == InfillPattern::Cubic;
+    let turn = if settings.alternate && !cubic && layer.index % 2 == 1 {
         FRAC_PI_2
     } else {
         0.0
     };
     let angle = settings.angle_deg.to_radians() + turn;
-    // Grids lay two sets of lines, each half as dense.
-    let (angles, spacing): (&[f64], i64) = if settings.pattern == InfillPattern::Grid {
-        (&[angle, angle + FRAC_PI_2], pitch.saturating_mul(2))
+    // Grids lay two sets of lines and cubic three, each set as much less
+    // dense.
+    let third = FRAC_PI_3;
+    let (angles, spacing): (&[f64], i64) = match settings.pattern {
+        InfillPattern::Grid => (&[angle, angle + FRAC_PI_2], pitch.saturating_mul(2)),
+        InfillPattern::Cubic => (
+            &[angle, angle + third, angle + 2.0 * third],
+            pitch.saturating_mul(3),
+        ),
+        _ => (&[angle], pitch),
+    };
+    // The faces of cubes standing on a corner tilt so that, in the plane
+    // of a layer, each set of lines moves z / sqrt(2) across per height z.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    let phase = if cubic {
+        ((layer.z.units() as f64 * FRAC_1_SQRT_2).round() as i64).rem_euclid(spacing)
     } else {
-        (&[angle], pitch)
+        0
     };
     let monotonic = settings.pattern == InfillPattern::Monotonic;
     let mut paths = Vec::new();
     for &angle in angles {
         let frame = Frame::new(angle);
-        for sweep in sweeps(area, &frame, spacing, solid) {
+        for sweep in sweeps(area, &frame, spacing, phase, solid) {
             let crossings = sweep.crossings();
             if settings.pattern == InfillPattern::ZigZag {
                 // Links longer than a few line pitches would trace the
@@ -463,20 +505,20 @@ pub fn generate_layer_infill(
 }
 
 /// A frame turned so that lines at `angle` run along its X axis.
-struct Frame {
+pub(crate) struct Frame {
     sin: f64,
     cos: f64,
 }
 
 impl Frame {
-    fn new(angle: f64) -> Self {
+    pub(crate) fn new(angle: f64) -> Self {
         let (sin, cos) = angle.sin_cos();
         Self { sin, cos }
     }
 
     /// A point's position in the frame, in units.
     #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-    fn turn(&self, point: Point2) -> (i64, i64) {
+    pub(crate) fn turn(&self, point: Point2) -> (i64, i64) {
         let (x, y) = (point.x.units() as f64, point.y.units() as f64);
         (
             (x * self.cos + y * self.sin).round() as i64,
@@ -486,7 +528,7 @@ impl Frame {
 
     /// The point at a position in the frame.
     #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-    fn turn_back(&self, x: i64, y: i64) -> Point2 {
+    pub(crate) fn turn_back(&self, x: i64, y: i64) -> Point2 {
         let (x, y) = (x as f64, y as f64);
         Point2::new(
             Coord::from_units((x * self.cos - y * self.sin).round() as i64),
@@ -523,10 +565,10 @@ struct Crossing {
 /// The sweeps that fill an area in a frame.
 ///
 /// Sparse fills sweep the whole area with scanlines at multiples of
-/// `spacing`, the same on every layer. Solid fills sweep each island on its
+/// `spacing` plus `phase`, the same on every layer for the same phase. Solid fills sweep each island on its
 /// own, fitting scanlines from its lowest to its highest point no more than
 /// `spacing` apart.
-fn sweeps(area: &[ExPolygon], frame: &Frame, spacing: i64, solid: bool) -> Vec<Sweep> {
+fn sweeps(area: &[ExPolygon], frame: &Frame, spacing: i64, phase: i64, solid: bool) -> Vec<Sweep> {
     // Every outline of every island, turned into the frame.
     let islands: Vec<Vec<Vec<(i64, i64)>>> = area
         .iter()
@@ -563,11 +605,14 @@ fn sweeps(area: &[ExPolygon], frame: &Frame, spacing: i64, solid: bool) -> Vec<S
     } else {
         let loops: Vec<Vec<(i64, i64)>> = islands.into_iter().flatten().collect();
         let (low, high) = y_range(&loops);
-        // Multiples of `spacing` in [low, high]: the first is low rounded
-        // up, by Euclidean division so negative positions round right.
-        let first = -(-low).div_euclid(spacing);
-        let last = high.div_euclid(spacing);
-        let scanlines = (first..=last).map(|index| index * spacing).collect();
+        // Multiples of `spacing`, plus `phase`, in [low, high]: the first
+        // is rounded up, by Euclidean division so negative positions round
+        // right.
+        let first = -(phase - low).div_euclid(spacing);
+        let last = (high - phase).div_euclid(spacing);
+        let scanlines = (first..=last)
+            .map(|index| index * spacing + phase)
+            .collect();
         vec![Sweep { loops, scanlines }]
     }
 }
@@ -1235,16 +1280,86 @@ mod tests {
     }
 
     #[test]
+    fn honeycomb_covers_the_density_inside_the_area() {
+        let square = rectangle(0.0, 0.0, 40.0, 40.0);
+        let honeycomb = settings(InfillPattern::Honeycomb, 0.2, 0.0);
+
+        let lines = fill_lines(&square, &honeycomb, at(0), InfillRole::Sparse);
+
+        let covered = total_length(&lines) * honeycomb.flow.spacing().to_mm() / 1600.0;
+        assert!((covered - 0.2).abs() < 0.02, "{covered}");
+        // The same on every layer.
+        assert_eq!(
+            lines,
+            fill_lines(&square, &honeycomb, at(7), InfillRole::Sparse)
+        );
+        for point in lines.iter().flat_map(|path| &path.points) {
+            let (x, y) = (point.x.to_mm(), point.y.to_mm());
+            assert!((-1e-6..=40.0 + 1e-6).contains(&x) && (-1e-6..=40.0 + 1e-6).contains(&y));
+        }
+    }
+
+    #[test]
+    fn cubic_lines_run_three_ways_and_slide_with_height() {
+        let square = rectangle(0.0, 0.0, 40.0, 40.0);
+        let cubic = settings(InfillPattern::Cubic, 0.15, 0.0);
+        let place = |z| LayerPlace {
+            index: 0,
+            z: Coord::from_mm(z).expect("in range"),
+        };
+
+        let low = fill_lines(&square, &cubic, place(0.0), InfillRole::Sparse);
+        let high = fill_lines(&square, &cubic, place(1.0), InfillRole::Sparse);
+
+        let covered = total_length(&low) * cubic.flow.spacing().to_mm() / 1600.0;
+        assert!((covered - 0.15).abs() < 0.015, "{covered}");
+        // Directions 0, 60 and 120 degrees, folded into [0, 180).
+        let mut directions: Vec<i64> = low
+            .iter()
+            .filter(|path| path.length_mm() > 1.0)
+            .map(|path| {
+                let (from, to) = (path.points[0], path.points[1]);
+                let angle = (to.y.to_mm() - from.y.to_mm())
+                    .atan2(to.x.to_mm() - from.x.to_mm())
+                    .to_degrees()
+                    .rem_euclid(180.0);
+                #[allow(clippy::cast_possible_truncation)]
+                let rounded = angle.round() as i64 % 180;
+                rounded
+            })
+            .collect();
+        directions.sort_unstable();
+        directions.dedup();
+        assert_eq!(directions, [0, 60, 120]);
+        // Horizontal lines rise by z / sqrt(2) between the two heights.
+        let first_height = |paths: &[ExtrusionPath]| {
+            paths
+                .iter()
+                .filter(|path| path.points[0].y == path.points[1].y)
+                .map(|path| path.points[0].y.to_mm())
+                .fold(f64::INFINITY, f64::min)
+        };
+        let pitch = cubic.flow.spacing().to_mm() / 0.15 * 3.0;
+        let rise = (first_height(&high) - first_height(&low)).rem_euclid(pitch);
+        assert!(
+            (rise - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-5,
+            "{rise}"
+        );
+    }
+
+    #[test]
     fn patterns_parse_by_name() {
         assert_eq!("rectilinear".parse(), Ok(InfillPattern::Rectilinear));
         assert_eq!(" grid".parse(), Ok(InfillPattern::Grid));
         assert_eq!("zig-zag".parse(), Ok(InfillPattern::ZigZag));
         assert_eq!("gyroid".parse(), Ok(InfillPattern::Gyroid));
         assert_eq!("concentric".parse(), Ok(InfillPattern::Concentric));
+        assert_eq!("honeycomb".parse(), Ok(InfillPattern::Honeycomb));
+        assert_eq!("cubic".parse(), Ok(InfillPattern::Cubic));
         assert_eq!(
-            "honeycomb".parse::<InfillPattern>(),
+            "lightning".parse::<InfillPattern>(),
             Err(PathError::UnknownInfillPattern {
-                name: "honeycomb".to_owned()
+                name: "lightning".to_owned()
             })
         );
     }

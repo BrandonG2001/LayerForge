@@ -6,6 +6,7 @@
 mod error;
 mod flow;
 mod gyroid;
+mod honeycomb;
 mod infill;
 mod seams;
 mod walls;
