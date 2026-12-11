@@ -69,5 +69,5 @@ pub use support::{
 pub use tree::TreeSettings;
 pub use walls::{
     ThinSettings, WallGenerator, WallLine, WallLoop, WallSettings, Walls, generate_layer_walls,
-    generate_walls,
+    generate_walls, keep_exposed_gap_fill,
 };

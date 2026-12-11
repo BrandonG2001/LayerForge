@@ -2,7 +2,9 @@
 //! the one outside it, or Arachne's lines of varying width (see the
 //! `arachne` module).
 
-use layerforge_core::{Coord, ExPolygon, OffsetJoin, Point2, Polygon, difference, offset};
+use layerforge_core::{
+    Coord, ExPolygon, LayerSurfaces, OffsetJoin, Point2, Polygon, difference, offset,
+};
 use rayon::prelude::*;
 
 use crate::Flow;
@@ -250,6 +252,45 @@ pub fn generate_layer_walls(areas: &[Vec<ExPolygon>], settings: &[WallSettings])
         .zip(settings)
         .map(|(area, settings)| generate_walls(area, settings))
         .collect()
+}
+
+/// Keep only the gap fill in exposed surfaces: top surfaces, bottom ones
+/// on the bed and bridges. Gaps inside the part, hidden by the layers
+/// around them, are left empty, which saves the many short moves gap fill
+/// takes.
+///
+/// A line is kept when its middle point lies in such a surface of any
+/// region.
+///
+/// # Arguments
+///
+/// * `walls` - The walls of each layer, bottom up; their gap fill is
+///   filtered in place.
+/// * `surfaces` - Each layer's surfaces, one per region, as
+///   [`layerforge_core::classify_regions`] makes them. Layers past its end
+///   lose all their gap fill.
+pub fn keep_exposed_gap_fill(walls: &mut [Walls], surfaces: &[Vec<LayerSurfaces>]) {
+    // `par_iter_mut` hands each layer to a rayon worker thread; every
+    // layer is filtered on its own.
+    walls.par_iter_mut().enumerate().for_each(|(index, walls)| {
+        let regions = surfaces.get(index).map_or(&[][..], Vec::as_slice);
+        walls.gap_fill.retain(|line| {
+            line.points
+                .get(line.points.len() / 2)
+                .is_some_and(|&middle| {
+                    regions
+                        .iter()
+                        .flat_map(|region| {
+                            region
+                                .top
+                                .iter()
+                                .chain(&region.bottom)
+                                .chain(&region.bridge)
+                        })
+                        .any(|area| area.contains(middle))
+                })
+        });
+    });
 }
 
 /// Shrink regions by `distance`, keeping sharp corners.
@@ -587,5 +628,33 @@ mod tests {
 
         assert_eq!(walls.loops, Vec::<WallLoop>::new());
         assert_eq!(walls.infill_area, square);
+    }
+
+    #[test]
+    fn only_exposed_gap_fill_is_kept() {
+        let line = |x: f64| VariableWidthLine {
+            points: vec![
+                Point2::from_mm(x, 0.0).expect("in range"),
+                Point2::from_mm(x, 1.0).expect("in range"),
+                Point2::from_mm(x, 2.0).expect("in range"),
+            ],
+            widths: vec![mm(0.2); 3],
+        };
+        let layer = || Walls {
+            gap_fill: vec![line(1.0), line(5.0)],
+            ..Walls::default()
+        };
+        let mut walls = vec![layer(), layer(), layer()];
+        let top = LayerSurfaces {
+            top: rectangle(3.0, 3.0),
+            ..LayerSurfaces::default()
+        };
+
+        keep_exposed_gap_fill(&mut walls, &[vec![LayerSurfaces::default()], vec![top]]);
+
+        assert_eq!(walls[0].gap_fill, []);
+        assert_eq!(walls[1].gap_fill, [line(1.0)]);
+        // No surfaces given for the last layer.
+        assert_eq!(walls[2].gap_fill, []);
     }
 }

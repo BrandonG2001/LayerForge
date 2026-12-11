@@ -8,6 +8,18 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Slicing settings the slicer used to note as unsupported:
+  - **`brim_type` "auto_brim"**: an object standing taller than three
+    times its footprint's typical width (four times its area over its
+    outline's length) gets an outer brim.
+  - **`wall_sequence` "inner-outer-inner wall"**
+    (`WallOrder::InnerOuterInner`): the walls from the third inwards,
+    then the outer wall, then the wall next to it.
+  - **`gap_fill_target` "topbottom"** (`keep_exposed_gap_fill`): gaps are
+    filled only in top, bottom and bridge surfaces.
+  - **`thick_bridges`** (`Flow::round`): bridge lines are round strands as
+    wide as the nozzle, laid side by side.
+- `ExPolygon::contains`.
 - Settings the slicer used to note as unsupported:
   - **`slow_down_layers`** (`GcodeSettings::slow_down_layers`): speeds
     rise evenly from the first layer's to full over that many layers.
@@ -323,6 +335,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- `Flow::cross_section_mm2` is worked out from the width and height, so
+  it also holds for round strands.
 - `SurfaceFill` gains `bridge`; bridges no longer use the internal solid
   settings.
 

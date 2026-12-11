@@ -70,6 +70,42 @@ impl Flow {
         })
     }
 
+    /// A round strand `diameter` across, laid side by side with its
+    /// neighbours rather than pressed into them: a bridge drawn through
+    /// the air at the nozzle's own size.
+    ///
+    /// # Arguments
+    ///
+    /// * `diameter` - The strand's diameter, usually the nozzle's.
+    ///
+    /// # Returns
+    ///
+    /// A flow as wide as it is tall, spaced by its diameter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PathError::InvalidFlow`] if the diameter is not positive.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use layerforge_core::Coord;
+    /// use layerforge_path::Flow;
+    ///
+    /// let strand = Flow::round(Coord::from_mm(0.4).expect("in range"))?;
+    ///
+    /// assert_eq!(strand.spacing(), strand.width());
+    /// // A circle's area: pi/4 * 0.4^2.
+    /// assert!((strand.cross_section_mm2() - 0.12566).abs() < 1e-5);
+    /// # Ok::<(), layerforge_path::PathError>(())
+    /// ```
+    pub fn round(diameter: Coord) -> Result<Self, PathError> {
+        Ok(Self {
+            spacing: diameter,
+            ..Self::new(diameter, diameter)?
+        })
+    }
+
     /// Bead width.
     #[must_use]
     pub fn width(&self) -> Coord {
@@ -91,7 +127,8 @@ impl Flow {
     /// Area of the bead's cross-section in mm^2: the plastic per mm of line.
     #[must_use]
     pub fn cross_section_mm2(&self) -> f64 {
-        self.spacing.to_mm() * self.height.to_mm()
+        let (width, height) = (self.width.to_mm(), self.height.to_mm());
+        (width - height) * height + FRAC_PI_4 * height * height
     }
 }
 

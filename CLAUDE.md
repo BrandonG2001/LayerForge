@@ -52,5 +52,8 @@ shared doc: https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt. Tick items there 
 - [x] Simplify slice outlines (Douglas-Peucker at the project's `resolution`)
 - [x] Noted G-code settings: slow-down layers, firmware retraction, spiral lift,
       accel-to-decel, auxiliary fan, scarf flow ratio, Marlin machine limits
-- [ ] Noted slicing settings: auto brim, inner-outer-inner walls, gap fill on
-      top/bottom only, thick bridges, overhanging-wall fan, remaining infill patterns
+- [x] Noted slicing settings: auto brim, inner-outer-inner walls, gap fill on
+      top/bottom only, thick bridges
+- [ ] Overhanging walls: find them and give them the overhang fan
+- [ ] Remaining infill patterns (Hilbert curve, Archimedean chords, octagram
+      spiral and the rest Creality offers)
