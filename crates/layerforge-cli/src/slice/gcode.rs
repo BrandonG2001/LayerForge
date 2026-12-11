@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
-use super::{SlicedPlate, number};
+use super::{DEFAULT_RESOLUTION, SlicedPlate, number};
 use anyhow::Result;
 use layerforge_core::{Coord, Layer, Point2, SettingValue, Settings};
 use layerforge_gcode::{
@@ -239,6 +239,10 @@ fn gcode_settings(settings: &Settings, layer_count: usize) -> GcodeSettings {
         retraction: retraction_settings(settings, read("travel_speed", speed.travel)),
         cooling: cooling_settings(settings),
         motion: motion_settings(settings),
+        // Arcs stray no further from the lines than simplifying them did.
+        arc_tolerance: number::<u8>(settings, "enable_arc_fitting")
+            .filter(|&on| on != 0)
+            .map(|_| read("resolution", DEFAULT_RESOLUTION)),
         flavor: match settings.first("gcode_flavor").map(str::trim) {
             Some("klipper") => Flavor::Klipper,
             _ => Flavor::Marlin,
@@ -581,6 +585,8 @@ mod tests {
             ("enable_overhang_bridge_fan", "0"),
             ("support_material_interface_fan_speed", "-1"),
             ("dont_slow_down_outer_wall", "1"),
+            ("enable_arc_fitting", "1"),
+            ("resolution", "0.02"),
         ] {
             settings.insert(key, SettingValue::Single(value.into()));
         }
@@ -605,6 +611,8 @@ mod tests {
         assert_eq!(cooling.bridge_fan_speed, None);
         assert_eq!(cooling.support_interface_fan_speed, None);
         assert!(cooling.keep_outer_wall_speed);
+        assert_eq!(gcode.arc_tolerance, Some(0.02));
+        assert_eq!(gcode_settings(&Settings::default(), 1).arc_tolerance, None);
         assert_eq!(gcode_notes(&settings), Vec::<String>::new());
     }
     #[test]

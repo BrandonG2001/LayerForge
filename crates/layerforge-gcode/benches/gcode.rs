@@ -106,6 +106,13 @@ fn bench_gcode(criterion: &mut Criterion) {
     group.bench_function("write_300_layers", |bencher| {
         bencher.iter(|| write_gcode(sink(), black_box(&layers), &GcodeSettings::default()));
     });
+    let arcs = GcodeSettings {
+        arc_tolerance: Some(0.012),
+        ..GcodeSettings::default()
+    };
+    group.bench_function("write_300_layers_with_arcs", |bencher| {
+        bencher.iter(|| write_gcode(sink(), black_box(&layers), &arcs));
+    });
     group.finish();
 }
 
