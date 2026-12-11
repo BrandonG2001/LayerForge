@@ -33,7 +33,7 @@ pub use plan::{Extrusion, Feature, LayerContent, ObjectLayer, WallOrder, plan_la
 pub use scarf::ScarfSettings;
 pub use template::{GcodeTemplates, fill_template, placeholders};
 pub use thumbnail::{Thumbnail, ThumbnailFormat, render_thumbnail};
-pub use travel::{RetractionSettings, ZHop};
+pub use travel::{RetractionMethod, RetractionSettings, ZHop};
 pub use writer::{
     Flavor, GcodeSettings, GcodeSummary, PerFeature, PlannedLayer, Temperatures, write_gcode,
 };

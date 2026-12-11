@@ -8,6 +8,23 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Settings the slicer used to note as unsupported:
+  - **`slow_down_layers`** (`GcodeSettings::slow_down_layers`): speeds
+    rise evenly from the first layer's to full over that many layers.
+  - **`use_firmware_retraction`** (`RetractionMethod::Firmware`): the
+    firmware retracts with `G10` and `G11`, and wipes move without E.
+  - **`z_hop_types` "Spiral Lift"** (`ZHop::Spiral`): the nozzle rises
+    along a small helix of two `G2` half-turns, its slope `travel_slope`.
+  - **`accel_to_decel_enable` and `accel_to_decel_factor`**
+    (`MotionSettings::accel_to_decel`): Klipper's `ACCEL_TO_DECEL`, written
+    as a share of each acceleration and used by the time estimate.
+  - **`auxiliary_fan` and `additional_cooling_fan_speed`**
+    (`CoolingSettings::auxiliary_fan_speed`): `M106 P2` once the fan's
+    off layers are past.
+  - **`scarf_joint_flow_ratio`** (`ScarfSettings::flow_ratio`): scales the
+    scarf's ramp and the pass over it.
+  - **`emit_machine_limits_to_gcode`**: for Marlin, `M201`, `M203`, `M204`
+    and `M205` from the `machine_max_*` settings start the G-code.
 - Scarf seams (`ScarfSettings`):
   - **Shape:** a scarfed wall loop starts with the nozzle low and a thin
     bead, rising in even steps along a ramp to the layer's top. After going
@@ -22,8 +39,7 @@ All notable changes to this project are documented here. The format follows
     `seam_slope_entire_loop`, `seam_slope_steps`,
     `seam_slope_start_height` (mm or percent), `seam_slope_inner_walls`,
     `seam_slope_conditional` and `scarf_angle_threshold`.
-  - **Noted:** `scarf_joint_speed`, `scarf_joint_flow_ratio` and
-    `scarf_overhang_threshold`.
+  - **Noted:** `scarf_joint_speed` and `scarf_overhang_threshold`.
 - `Extrusion` gains per-point bead `heights` and nozzle `lowered`, written
   as Z moves.
 - `ObjectLayer` gains `scarf`.

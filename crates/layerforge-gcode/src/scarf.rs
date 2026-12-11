@@ -31,6 +31,8 @@ pub struct ScarfSettings {
     /// for straight on) get scarfs; sharper corners hide their seams.
     /// `None` scarfs every loop.
     pub min_corner_deg: Option<f64>,
+    /// Scales the plastic laid on the ramp and on the pass over it.
+    pub flow_ratio: f64,
 }
 
 impl Default for ScarfSettings {
@@ -44,6 +46,7 @@ impl Default for ScarfSettings {
             holes: false,
             inner_walls: false,
             min_corner_deg: None,
+            flow_ratio: 1.0,
         }
     }
 }
@@ -114,10 +117,12 @@ pub(crate) fn scarf(wall: &Extrusion, settings: &ScarfSettings) -> Option<Extrus
         sloped.heights.push(mm(bead));
         sloped.lowered.push(mm(lowered));
     };
-    // Up the ramp, the nozzle as far below the top as the bead is thin.
+    // Up the ramp, the nozzle as far below the top as the bead is thin;
+    // the bead heights, which set the plastic laid, take the flow ratio.
+    let ratio = settings.flow_ratio;
     for &distance in &ramp_marks {
         let bead = rising(distance / ramp);
-        push(distance, bead, height - bead);
+        push(distance, bead * ratio, height - bead);
     }
     // Round the rest of the loop at full height.
     for &distance in along.iter().filter(|&&distance| distance > ramp) {
@@ -125,7 +130,11 @@ pub(crate) fn scarf(wall: &Extrusion, settings: &ScarfSettings) -> Option<Extrus
     }
     // Over the ramp again at the top, filling what it left.
     for &distance in &ramp_marks {
-        push(total + distance, height - rising(distance / ramp), 0.0);
+        push(
+            total + distance,
+            (height - rising(distance / ramp)) * ratio,
+            0.0,
+        );
     }
     Some(sloped)
 }
@@ -298,6 +307,26 @@ mod tests {
             mm_of(&sloped.heights),
             [0.1, 0.125, 0.15, 0.175, 0.2, 0.1, 0.075, 0.05, 0.025, 0.0]
         );
+    }
+
+    #[test]
+    fn the_flow_ratio_scales_the_scarf_but_not_its_slope() {
+        let settings = ScarfSettings {
+            length: Some(15.0),
+            steps: 3,
+            flow_ratio: 0.5,
+            ..ScarfSettings::default()
+        };
+
+        let sloped = scarf(&square(), &settings).expect("scarfed");
+
+        assert_eq!(
+            mm_of(&sloped.heights),
+            [
+                0.0, 0.033, 0.067, 0.1, 0.2, 0.2, 0.2, 0.1, 0.067, 0.033, 0.0
+            ]
+        );
+        assert_eq!(mm_of(&sloped.lowered)[..4], [0.2, 0.133, 0.067, 0.0]);
     }
 
     #[test]

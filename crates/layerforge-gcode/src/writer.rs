@@ -18,7 +18,7 @@ use crate::cooling::{CoolingSettings, LayerCooling};
 use crate::motion::{Commanded, Dynamics, MotionSettings, Planner};
 use crate::template::{GcodeTemplates, fill_template};
 use crate::thumbnail::{Thumbnail, thumbnail_block};
-use crate::travel::{RetractionSettings, ZHop, between, length, wipe_path};
+use crate::travel::{RetractionMethod, RetractionSettings, ZHop, between, length, wipe_path};
 use crate::{Extrusion, Feature, GcodeError};
 
 /// Layers formatted at once before being written.
@@ -193,6 +193,9 @@ pub struct GcodeSettings {
     /// out of the way at most as far as the limit allows; `None` travels
     /// straight.
     pub avoid_crossing_walls: Option<DetourLimit>,
+    /// Layers over which print speeds rise evenly from the first layer's
+    /// to their own; 0 or 1 for full speed from the second layer.
+    pub slow_down_layers: usize,
     /// Retraction, wipe and lift between lines.
     pub retraction: RetractionSettings,
     /// The part-cooling fan and slowing down quick layers.
@@ -219,12 +222,30 @@ impl Default for GcodeSettings {
             arc_tolerance: None,
             thumbnails: Vec::new(),
             avoid_crossing_walls: None,
+            slow_down_layers: 0,
             retraction: RetractionSettings::default(),
             cooling: CoolingSettings::default(),
             flavor: Flavor::default(),
             temperatures: Temperatures::default(),
             templates: GcodeTemplates::default(),
         }
+    }
+}
+
+impl GcodeSettings {
+    /// The speed `feature` prints at on layer `number` (from 0) in mm/s:
+    /// the first layer's speed on the first layer, rising evenly to the
+    /// feature's own over [`Self::slow_down_layers`].
+    pub(crate) fn print_speed(&self, feature: Feature, number: usize) -> f64 {
+        let first = self.speeds.of(feature, true);
+        let full = self.speeds.of(feature, false);
+        if number >= self.slow_down_layers.max(1) {
+            return full;
+        }
+        // Layer counts are small, so they are exact as `f64`.
+        #[expect(clippy::cast_precision_loss)]
+        let share = number as f64 / self.slow_down_layers.max(1) as f64;
+        first + (full - first) * share
     }
 }
 
@@ -373,9 +394,12 @@ pub fn write_gcode<W: Write>(
         .par_iter()
         .enumerate()
         .map(|(number, layer)| {
-            settings
-                .cooling
-                .layer(number, &layer.extrusions, &settings.speeds)
+            settings.cooling.layer(
+                number,
+                &layer.extrusions,
+                |feature| settings.print_speed(feature, number),
+                settings.speeds.travel,
+            )
         })
         .collect();
     // Where each layer starts: the line printed last before it, whose end
@@ -566,6 +590,7 @@ fn format_layer(
         feedrate: None,
         z: layer.z.to_mm(),
         first_layer: number == 0,
+        number,
         cooling: entry.cooling,
         fan: entry.fan,
         commanded: entry.commanded,
@@ -582,7 +607,7 @@ fn format_layer(
         planner: Planner::new(
             [start.x.to_mm(), start.y.to_mm(), entry.z],
             points + 8 * layer.extrusions.len(),
-            settings.flavor,
+            settings.motion.peak_share(settings.flavor),
         ),
     };
     let templates = &settings.templates;
@@ -623,6 +648,15 @@ fn format_layer(
     }
     let layer_fan = head.cooling.fan;
     head.set_fan(layer_fan);
+    if let Some(auxiliary) = settings.cooling.auxiliary_fan_speed {
+        if number == settings.cooling.fan_off_layers {
+            let _ = writeln!(
+                head.text,
+                "M106 P2 S{:.0} ; auxiliary fan",
+                auxiliary.clamp(0.0, 100.0) * 2.55
+            );
+        }
+    }
     let mut previous = entry.line;
     let mut feature = None;
     for line in &layer.extrusions {
@@ -654,6 +688,8 @@ struct Head<'a> {
     /// The layer's height in mm, where it prints.
     z: f64,
     first_layer: bool,
+    /// The layer's number, from 0.
+    number: usize,
     /// How the layer is cooled.
     cooling: LayerCooling,
     /// The fan speed last set, in percent.
@@ -772,6 +808,9 @@ impl Head<'_> {
                 self.text.push_str("SET_VELOCITY_LIMIT");
                 if let Some(acceleration) = acceleration {
                     let _ = write!(self.text, " ACCEL={acceleration:.0}");
+                    if let Some(share) = motion.accel_to_decel {
+                        let _ = write!(self.text, " ACCEL_TO_DECEL={:.0}", acceleration * share);
+                    }
                 }
                 if let Some(jerk) = jerk {
                     let _ = write!(self.text, " SQUARE_CORNER_VELOCITY={jerk}");
@@ -829,6 +868,7 @@ impl Head<'_> {
         };
         let travel_speed = self.settings.speeds.travel;
         let sloped = lift > 0.0 && retraction.lift_type == ZHop::Slope && !layer_change;
+        let spiral = lift > 0.0 && retraction.lift_type == ZHop::Spiral && !layer_change;
         // The first point the travel heads for.
         let aim = waypoints.first().copied().unwrap_or(to);
         if let (true, Some(start)) = (sloped, at) {
@@ -846,6 +886,8 @@ impl Head<'_> {
             self.emit("G1", Some(top), Some(top_z), None, travel_speed);
             self.totals.travel_mm += length(start, top);
             at = Some(top);
+        } else if let (true, Some(start)) = (spiral, at) {
+            self.helix(start, aim, lift);
         } else if layer_change || lift > 0.0 {
             self.emit("G1", None, Some(self.z + lift), None, retraction.lift_speed);
         }
@@ -862,11 +904,53 @@ impl Head<'_> {
         if lift > 0.0 {
             self.emit("G1", None, Some(self.z), None, retraction.lift_speed);
         }
-        if retract {
+        if retract && retraction.method == RetractionMethod::Firmware {
+            self.text.push_str("G11 ; unretract\n");
+            self.planner
+                .extrude_only(retraction.length, retraction.deretraction_speed);
+        } else if retract {
             let feed = retraction.length + retraction.restart_extra;
             self.totals.filament_mm += retraction.restart_extra;
             self.emit("G1", None, None, Some(feed), retraction.deretraction_speed);
         }
+    }
+
+    /// Rise `lift` mm up a helix of two half turns from `start`, the first
+    /// heading towards `aim`, as steep as the slope's ramp would be.
+    fn helix(&mut self, start: Point2, aim: Point2, lift: f64) {
+        let retraction = self.settings.retraction;
+        let ramp = lift / retraction.lift_slope_deg.to_radians().tan().max(1e-6);
+        let radius = (ramp / (2.0 * PI)).clamp(0.1, 2.0);
+        let (x, y) = (start.x.to_mm(), start.y.to_mm());
+        let (across, up) = (aim.x.to_mm() - x, aim.y.to_mm() - y);
+        let span = across.hypot(up);
+        let unit = if span > 0.0 {
+            [across / span, up / span]
+        } else {
+            [1.0, 0.0]
+        };
+        let far = Point2::from_mm(x + 2.0 * radius * unit[0], y + 2.0 * radius * unit[1])
+            .unwrap_or(start);
+        let speed = self.settings.speeds.travel;
+        // Out to the far side round the centre a radius ahead, then back.
+        for (to, offset, z) in [
+            (far, radius, self.z + lift / 2.0),
+            (start, -radius, self.z + lift),
+        ] {
+            let _ = write!(
+                self.text,
+                "G2 X{:.3} Y{:.3} I{:.3} J{:.3} Z{z:.3}",
+                to.x.to_mm(),
+                to.y.to_mm(),
+                // Adding 0.0 turns -0.0 into 0.0, which prints without a
+                // sign.
+                unit[0] * offset + 0.0,
+                unit[1] * offset + 0.0,
+            );
+            self.end_move(speed);
+            self.track(Some(to), Some(z), speed);
+        }
+        self.totals.travel_mm += 2.0 * PI * radius;
     }
 
     /// Pull the filament back, wiping back along `previous` while the
@@ -882,6 +966,17 @@ impl Head<'_> {
             }
             _ => Vec::new(),
         };
+        if retraction.method == RetractionMethod::Firmware {
+            // The firmware retracts by its own length and speed; the wipe
+            // then moves without feeding.
+            self.text.push_str("G10 ; retract\n");
+            self.planner
+                .extrude_only(retraction.length, retraction.speed);
+            for pair in path.windows(2) {
+                self.emit("G1", Some(pair[1]), None, None, retraction.wipe_speed);
+            }
+            return path.last().copied().unwrap_or(end);
+        }
         let wiped: f64 = path.windows(2).map(|pair| length(pair[0], pair[1])).sum();
         let before = if wiped > 0.0 {
             retraction.length * retraction.retract_before_wipe.clamp(0.0, 1.0)
@@ -924,7 +1019,7 @@ impl Head<'_> {
         self.set_motion(Some(line.feature));
         let feed_per_volume = settings.extrusion_multiplier / filament_area(settings);
         let cooling = settings.cooling;
-        let full_speed = settings.speeds.of(line.feature, self.first_layer);
+        let full_speed = settings.print_speed(line.feature, self.number);
         let speed = if cooling.keep_outer_wall_speed && line.feature == Feature::OuterWall {
             full_speed
         } else {
@@ -1302,10 +1397,10 @@ mod tests {
 
     /// Settings without retraction or slowing down, with these motion
     /// settings for `flavor`.
-    fn moving(flavor: Flavor, motion: MotionSettings) -> GcodeSettings {
+    fn moving(flavor: Flavor, motion: &MotionSettings) -> GcodeSettings {
         GcodeSettings {
             flavor,
-            motion,
+            motion: *motion,
             retraction: RetractionSettings {
                 length: 0.0,
                 ..RetractionSettings::default()
@@ -1329,7 +1424,7 @@ mod tests {
             ..MotionSettings::default()
         };
         let commands = |flavor, prefixes: &[&str]| {
-            let (text, _) = with(&two_layers(), &moving(flavor, motion));
+            let (text, _) = with(&two_layers(), &moving(flavor, &motion));
             text.lines()
                 .filter(|line| prefixes.iter().any(|prefix| line.starts_with(prefix)))
                 .map(str::to_owned)
@@ -1365,8 +1460,8 @@ mod tests {
         };
         let layers = two_layers();
 
-        let (marlin, _) = with(&layers, &moving(Flavor::Marlin, motion));
-        let (klipper, _) = with(&layers, &moving(Flavor::Klipper, motion));
+        let (marlin, _) = with(&layers, &moving(Flavor::Marlin, &motion));
+        let (klipper, _) = with(&layers, &moving(Flavor::Klipper, &motion));
 
         assert!(marlin.contains("M900 K0.04 ; pressure advance\nG90"));
         assert!(klipper.contains("SET_PRESSURE_ADVANCE ADVANCE=0.04\nG90"));
@@ -1386,7 +1481,7 @@ mod tests {
             ..MotionSettings::default()
         };
 
-        let (text, summary) = with(&layers, &moving(Flavor::Marlin, motion));
+        let (text, summary) = with(&layers, &moving(Flavor::Marlin, &motion));
 
         // 50 mm/s reached after 0.05 s and 1.25 mm, then 97.5 mm cruising
         // and 0.05 s slowing down.
@@ -1424,7 +1519,7 @@ mod tests {
         let layers = [layer(0.2, vec![line(points, Feature::OuterWall)])];
         let arcs = GcodeSettings {
             arc_tolerance: Some(0.01),
-            ..moving(Flavor::Marlin, MotionSettings::default())
+            ..moving(Flavor::Marlin, &MotionSettings::default())
         };
 
         let (straight, straight_totals) = gcode(&layers);
@@ -1473,7 +1568,7 @@ mod tests {
         }];
         let settings = GcodeSettings {
             avoid_crossing_walls: Some(DetourLimit::Unlimited),
-            ..moving(Flavor::Marlin, MotionSettings::default())
+            ..moving(Flavor::Marlin, &MotionSettings::default())
         };
 
         let (straight, _) = gcode(&layers);
@@ -1556,6 +1651,70 @@ mod tests {
         assert!(text.contains("G1 X10.000 Y5.000 Z0.400 E"));
         assert_eq!(text.matches("Z0.400 E").count(), 1);
         assert!((totals.filament_mm - plain_totals.filament_mm).abs() < 1e-9);
+    }
+
+    #[test]
+    fn speeds_rise_over_the_slow_down_layers() {
+        let settings = GcodeSettings {
+            slow_down_layers: 4,
+            ..GcodeSettings::default()
+        };
+
+        let speeds: Vec<f64> = (0..6)
+            .map(|number| settings.print_speed(Feature::OuterWall, number))
+            .collect();
+
+        // From the first layer's 50 mm/s to the outer wall's 200.
+        assert_eq!(speeds, [50.0, 87.5, 125.0, 162.5, 200.0, 200.0]);
+        assert!((GcodeSettings::default().print_speed(Feature::OuterWall, 1) - 200.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn firmware_retraction_and_spiral_lifts() {
+        let lines = vec![
+            line(vec![at(0.0, 0.0), at(10.0, 0.0)], Feature::OuterWall),
+            line(vec![at(10.0, 20.0), at(0.0, 20.0)], Feature::OuterWall),
+        ];
+        let layers = [layer(0.2, Vec::new()), layer(0.4, lines)];
+        let settings = GcodeSettings {
+            retraction: RetractionSettings {
+                method: RetractionMethod::Firmware,
+                lift_type: ZHop::Spiral,
+                wipe: false,
+                ..RetractionSettings::default()
+            },
+            ..GcodeSettings::default()
+        };
+
+        let (text, _) = with(&layers, &settings);
+
+        assert!(!text.contains("G1 E-"));
+        assert!(
+            text.contains("G10 ; retract\nG2 X10.000 Y1.215 I0.000 J0.607 Z0.500"),
+            "{text}"
+        );
+        assert!(text.contains("G2 X10.000 Y0.000 I0.000 J-0.607 Z0.600"));
+        assert!(text.contains("G1 Z0.400 F600\nG11 ; unretract\n"));
+    }
+
+    #[test]
+    fn klipper_gets_accel_to_decel_and_the_auxiliary_fan() {
+        let motion = MotionSettings {
+            accelerations: Some(PerFeature::uniform(4000.0)),
+            accel_to_decel: Some(0.25),
+            ..MotionSettings::default()
+        };
+        let mut settings = moving(Flavor::Klipper, &motion);
+        settings.cooling.auxiliary_fan_speed = Some(40.0);
+
+        let (text, _) = with(&two_layers(), &settings);
+
+        assert!(text.contains("SET_VELOCITY_LIMIT ACCEL=4000 ACCEL_TO_DECEL=1000\n"));
+        // The fan is off for the first layer, so the auxiliary fan starts
+        // on the second.
+        let second = &text[text.rfind(";LAYER_CHANGE").expect("two layers")..];
+        assert_eq!(text.matches("M106 P2").count(), 1);
+        assert!(second.contains("M106 P2 S102 ; auxiliary fan"));
     }
 
     #[test]

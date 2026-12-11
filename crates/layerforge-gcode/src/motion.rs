@@ -46,6 +46,10 @@ pub struct MotionSettings {
     pub jerks: Option<PerFeature>,
     /// Pressure advance set at the start, if any.
     pub pressure_advance: Option<f64>,
+    /// Klipper's `ACCEL_TO_DECEL` as a share of each acceleration set, if
+    /// it is written: the acceleration a move may use to reach its top
+    /// speed.
+    pub accel_to_decel: Option<f64>,
     /// The printer's limits; also the acceleration and jerk assumed when
     /// the G-code does not set them.
     pub limits: MachineLimits,
@@ -61,6 +65,15 @@ impl MotionSettings {
         Commanded {
             acceleration: self.accelerations.as_ref().map(pick),
             jerk: self.jerks.as_ref().map(pick),
+        }
+    }
+
+    /// The share of the acceleration moves use to reach their top speed:
+    /// Klipper's `ACCEL_TO_DECEL` share, by default half; Marlin all of it.
+    pub(crate) fn peak_share(&self, flavor: Flavor) -> f64 {
+        match flavor {
+            Flavor::Marlin => 1.0,
+            Flavor::Klipper => self.accel_to_decel.unwrap_or(0.5).clamp(0.01, 1.0),
         }
     }
 
@@ -130,19 +143,15 @@ pub(crate) struct Planner {
 }
 
 impl Planner {
-    /// Start at `position` with room for `capacity` moves.
-    pub(crate) fn new(position: [f64; 3], capacity: usize, flavor: Flavor) -> Self {
+    /// Start at `position` with room for `capacity` moves, reaching top
+    /// speeds with `peak_share` of the acceleration.
+    pub(crate) fn new(position: [f64; 3], capacity: usize, peak_share: f64) -> Self {
         Self {
             position,
             direction: None,
             moves: Vec::with_capacity(capacity),
             paused: 0.0,
-            // Klipper reaches top speed with half the acceleration by
-            // default (`minimum_cruise_ratio`); Marlin uses all of it.
-            peak_share: match flavor {
-                Flavor::Marlin => 1.0,
-                Flavor::Klipper => 0.5,
-            },
+            peak_share,
         }
     }
 
@@ -258,7 +267,7 @@ mod tests {
     };
 
     fn planner(flavor: Flavor) -> Planner {
-        Planner::new([0.0; 3], 8, flavor)
+        Planner::new([0.0; 3], 8, MotionSettings::default().peak_share(flavor))
     }
 
     #[test]
