@@ -47,6 +47,7 @@ mod medial;
 mod noise;
 mod seams;
 mod support;
+mod tree;
 mod walls;
 
 pub use adhesion::{
@@ -62,7 +63,10 @@ pub use infill::{
 pub use ironing::{IroningSettings, IroningType};
 pub use medial::VariableWidthLine;
 pub use seams::{SeamPosition, SeamSettings, place_layer_seams};
-pub use support::{SupportFill, SupportLayer, SupportSettings, SupportVolumes, generate_supports};
+pub use support::{
+    SupportFill, SupportLayer, SupportSettings, SupportStyle, SupportVolumes, generate_supports,
+};
+pub use tree::TreeSettings;
 pub use walls::{
     ThinSettings, WallGenerator, WallLine, WallLoop, WallSettings, Walls, generate_layer_walls,
     generate_walls,

@@ -10,6 +10,9 @@
 //!
 //! Support blockers take away the overhangs inside them; support enforcers
 //! add every unsupported area inside them, however gentle its slope.
+//!
+//! Tree supports start from the same contact areas and interface layers,
+//! then carry them on branches instead of columns: see [`TreeSettings`].
 
 use layerforge_core::{
     Coord, ExPolygon, Layer, OffsetJoin, difference, intersection, offset, overhang_areas,
@@ -17,10 +20,21 @@ use layerforge_core::{
 };
 use rayon::prelude::*;
 
+use crate::tree::tree_support;
 use crate::{
     ExtrusionPath, Flow, InfillPattern, InfillRole, InfillSettings, LayerPlace, PathError,
-    fill_lines,
+    TreeSettings, fill_lines,
 };
+
+/// What carries the support up to its contact areas.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum SupportStyle {
+    /// Columns straight down under every contact area.
+    #[default]
+    Normal,
+    /// Branches that lean together on their way down.
+    Tree(TreeSettings),
+}
 
 /// How the lines of one part of the support are laid.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -57,6 +71,8 @@ impl SupportFill {
 /// Where supports go and how they are filled.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SupportSettings {
+    /// Columns or branches.
+    pub style: SupportStyle,
     /// Find overhangs by their angle. Off, only enforcers place support.
     pub automatic: bool,
     /// Steepest overhang, in degrees from vertical, that prints without
@@ -92,6 +108,7 @@ impl Default for SupportSettings {
     fn default() -> Self {
         let mm = |units| Coord::from_units(units);
         Self {
+            style: SupportStyle::Normal,
             automatic: true,
             max_overhang_angle_deg: 60.0,
             top_z_distance: mm(200_000),
@@ -142,16 +159,19 @@ pub struct SupportLayer {
     pub paths: Vec<ExtrusionPath>,
 }
 
-/// Generate normal supports for one object, layers in parallel where they
-/// do not depend on each other.
+/// Generate supports for one object, layers in parallel where they do not
+/// depend on each other.
 ///
-/// A column runs down until it would land on the part, and on each layer
+/// A normal support column runs down until it would land on the part, and on each layer
 /// keeps the side gap from the part beside it; where a sloping part falls
 /// away underneath, the column carries on below it.
 ///
 /// Where a layer overhangs, its whole part not over the layer below is
 /// supported, not just the part past the allowed overhang, so the strips
 /// of neighbouring layers on a shallow slope join into one column.
+///
+/// Tree supports hang the same interface layers under each contact area,
+/// then hold them up on branches that keep the same gaps from the part.
 ///
 /// # Arguments
 ///
@@ -226,15 +246,27 @@ pub fn generate_supports(
         .for_each(|(index, contact)| {
             *contact = difference(contact, &gather(&outline[landing[index]..=index]));
         });
-    let columns = columns(&contacts, outline, &landing);
-    Ok((0..count)
+    let footing = Footing {
+        outline,
+        contacts,
+        landing,
+    };
+    let areas = match &settings.style {
+        SupportStyle::Normal => columns(&footing)
+            .into_par_iter()
+            .enumerate()
+            .map(|(index, column)| match column.as_slice() {
+                [] => column,
+                _ => difference(&column, &widen(&outline[index], settings.xy_distance)),
+            })
+            .collect(),
+        SupportStyle::Tree(tree) => tree_support(layers, &footing, settings, tree),
+    };
+    Ok(areas
         .into_par_iter()
-        .map(|index| {
-            let support = match columns[index].as_slice() {
-                [] => Vec::new(),
-                column => difference(column, &widen(&outline[index], settings.xy_distance)),
-            };
-            let interface = interface(&support, &contacts, outline, &landing, index, settings);
+        .enumerate()
+        .map(|(index, support)| {
+            let interface = interface(&support, &footing, index, settings);
             let base = if interface.is_empty() {
                 support
             } else {
@@ -334,6 +366,18 @@ fn contacts(
     Ok(by_top)
 }
 
+/// Where an object's support starts and lands.
+pub(crate) struct Footing<'a> {
+    /// The object's area on each layer.
+    pub(crate) outline: &'a [Vec<ExPolygon>],
+    /// The contact areas, indexed by the layer of the support's top, clear
+    /// of the part they would land on there.
+    pub(crate) contacts: Vec<Vec<ExPolygon>>,
+    /// The first layer of the part support coming down to each layer
+    /// would land on: the part there, or within the bottom gap under it.
+    pub(crate) landing: Vec<usize>,
+}
+
 /// A volume's regions on one layer; none past its last layer.
 fn on_layer(regions: &[Vec<ExPolygon>], index: usize) -> &[ExPolygon] {
     regions.get(index).map_or(&[], Vec::as_slice)
@@ -352,12 +396,12 @@ fn column_top(layers: &[Layer], index: usize, gap: Coord) -> Option<usize> {
 
 /// The regions of several layers in one list. They may overlap, which is
 /// fine as a clip: clipping merges them.
-fn gather(layers: &[Vec<ExPolygon>]) -> Vec<ExPolygon> {
+pub(crate) fn gather(layers: &[Vec<ExPolygon>]) -> Vec<ExPolygon> {
     layers.iter().flatten().cloned().collect()
 }
 
 /// `regions` grown by `distance`, or as they are if it is not positive.
-fn widen(regions: &[ExPolygon], distance: Coord) -> Vec<ExPolygon> {
+pub(crate) fn widen(regions: &[ExPolygon], distance: Coord) -> Vec<ExPolygon> {
     if distance.units() > 0 {
         offset(regions, distance, OffsetJoin::Miter)
     } else {
@@ -369,16 +413,15 @@ fn widen(regions: &[ExPolygon], distance: Coord) -> Vec<ExPolygon> {
 /// stopping for good where it would land on the part. Each layer depends
 /// on the one above, so this runs in order.
 ///
-/// `landing[index]` is the first layer of the part a column coming down to
-/// layer `index` would land on; the contacts are already clear of the
-/// part. What comes down from the layer above is already clear of the
+/// The contacts are already clear of the part. What comes down from the layer above is already clear of the
 /// layers it would land on there, so only the layers that newly come
 /// within the bottom gap are cut away.
-fn columns(
-    contacts: &[Vec<ExPolygon>],
-    outline: &[Vec<ExPolygon>],
-    landing: &[usize],
-) -> Vec<Vec<ExPolygon>> {
+fn columns(footing: &Footing) -> Vec<Vec<ExPolygon>> {
+    let Footing {
+        outline,
+        contacts,
+        landing,
+    } = footing;
     let mut columns = vec![Vec::new(); contacts.len()];
     let mut carried: Vec<ExPolygon> = Vec::new();
     for index in (0..contacts.len()).rev() {
@@ -400,16 +443,19 @@ fn columns(
 
 /// The interface part of layer `index`'s support `area`: what lies under a
 /// contact within the top interface layers, and what stands on the part
-/// within the bottom interface layers, `landing` being as for
-/// [`columns`]. Support on the bed has no bottom interface.
+/// within the bottom interface layers. Support on the bed has no bottom
+/// interface.
 fn interface(
     area: &[ExPolygon],
-    contacts: &[Vec<ExPolygon>],
-    outline: &[Vec<ExPolygon>],
-    landing: &[usize],
+    footing: &Footing,
     index: usize,
     settings: &SupportSettings,
 ) -> Vec<ExPolygon> {
+    let Footing {
+        outline,
+        contacts,
+        landing,
+    } = footing;
     if area.is_empty() {
         return Vec::new();
     }
@@ -751,6 +797,76 @@ mod tests {
             generate_supports(&layers, &slope(0.3), &settings, &flows, &volumes).expect("valid");
 
         assert_ne!(support[0].paths, []);
+    }
+
+    fn tree() -> SupportSettings {
+        SupportSettings {
+            style: SupportStyle::Tree(TreeSettings::default()),
+            ..SupportSettings::default()
+        }
+    }
+
+    #[test]
+    fn trees_hang_the_interface_and_stand_on_thin_branches() {
+        let normal = support_for(&shelf_on_a_wall(), &SupportSettings::default()).expect("valid");
+        let support = support_for(&shelf_on_a_wall(), &tree()).expect("valid");
+
+        // The two interface layers under the shelf are the same as for
+        // columns; under them, branches take much less room.
+        for index in 2..4 {
+            assert!(
+                (area(&support[index].interface) - area(&normal[index].interface)).abs() < 0.02
+            );
+        }
+        assert!(support[..2].iter().all(|layer| layer.interface.is_empty()));
+        assert!(whole(&support[0]) > 0.0);
+        assert!(
+            whole(&support[0]) < whole(&normal[0]) / 4.0,
+            "{}",
+            whole(&support[0])
+        );
+        assert!(support[4..].iter().all(|layer| whole(layer) == 0.0));
+    }
+
+    #[test]
+    fn tree_branches_merge_on_the_way_down() {
+        // A 20 mm table top on a 2 mm leg, 8 mm up.
+        let leg = |side: f64| {
+            let corner = |x, y| Point2::from_mm(x, y).expect("in range");
+            let low = 10.0 - side / 2.0;
+            union(&[Polygon::new(vec![
+                corner(low, low),
+                corner(low + side, low),
+                corner(low + side, low + side),
+                corner(low, low + side),
+            ])])
+        };
+        let mut outline = vec![leg(2.0); 40];
+        outline.extend(vec![leg(20.0); 2]);
+
+        let support = support_for(&outline, &tree()).expect("valid");
+
+        // Tips just under the interface, few trunks on the bed.
+        let tips = support[36].base.len();
+        assert!(tips > 8, "{tips}");
+        assert!(
+            support[0].base.len() * 2 < tips,
+            "{}",
+            support[0].base.len()
+        );
+    }
+
+    #[test]
+    fn tree_branches_end_on_the_part() {
+        let support = support_for(&roof_over_a_block(), &tree()).expect("valid");
+
+        let present: Vec<usize> = support
+            .iter()
+            .enumerate()
+            .filter(|(_, layer)| whole(layer) > 0.0)
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(present, [6, 7, 8]);
     }
 
     #[test]

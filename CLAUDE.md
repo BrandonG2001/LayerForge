@@ -37,5 +37,6 @@ shared doc: https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt. Tick items there 
 - [x] Phase 4: overhang detection by angle threshold, normal supports with interface layers
 - [x] Phase 4: skirt, brim (outer, inner, mouse ears) and raft
 - [x] Phase 4: support blockers and enforcers (manual support types)
-- [ ] Phase 4: tree supports; support painting (needs per-triangle paint data from 3MF)
+- [x] Phase 4: tree supports
+- [ ] Phase 4: support painting (needs per-triangle paint data from 3MF)
 - [x] Simplify slice outlines (Douglas-Peucker at the project's `resolution`)

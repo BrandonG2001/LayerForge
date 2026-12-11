@@ -10,9 +10,10 @@ use layerforge_core::{Coord, ExPolygon, LayerSurfaces, Point2, Polygon, fixed_la
 use layerforge_path::{
     BridgeFill, BrimSettings, BrimType, Flow, FuzzyNoise, FuzzySkinSettings, FuzzyWalls,
     InfillPattern, InfillSettings, IroningSettings, RaftSettings, SeamPosition, SeamSettings,
-    SupportFill, SupportSettings, SupportVolumes, SurfaceFill, ThinSettings, WallGenerator,
-    WallSettings, Walls, apply_fuzzy_skin, generate_layer_infill, generate_layer_walls,
-    generate_raft, generate_supports, generate_walls, place_layer_seams, plate_brims, skirt_loops,
+    SupportFill, SupportSettings, SupportStyle, SupportVolumes, SurfaceFill, ThinSettings,
+    TreeSettings, WallGenerator, WallSettings, Walls, apply_fuzzy_skin, generate_layer_infill,
+    generate_layer_walls, generate_raft, generate_supports, generate_walls, place_layer_seams,
+    plate_brims, skirt_loops,
 };
 
 const LAYERS: usize = 550;
@@ -240,6 +241,17 @@ fn bench_supports(group: &mut BenchmarkGroup<'_, WallTime>, flow: Flow) {
     group.bench_function("normal_supports_550_layers", |bencher| {
         bencher
             .iter(|| generate_supports(&layers, black_box(&outline), &settings, &flows, &volumes));
+    });
+    let tree = SupportSettings {
+        style: SupportStyle::Tree(TreeSettings::default()),
+        ..settings
+    };
+    assert_ne!(
+        generate_supports(&layers, &outline, &tree, &flows, &volumes).expect("valid")[0].paths,
+        []
+    );
+    group.bench_function("tree_supports_550_layers", |bencher| {
+        bencher.iter(|| generate_supports(&layers, black_box(&outline), &tree, &flows, &volumes));
     });
 }
 

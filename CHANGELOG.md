@@ -8,6 +8,20 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Tree supports (`SupportStyle::Tree`, `TreeSettings`): the same contact
+  areas and top interface layers as normal supports, held up by branches
+  instead of columns. Tips sit along the edge of each contact area and on
+  a grid inside it; going down, each branch leans towards its neighbours
+  by at most the branch angle, steps aside to keep the side gap from the
+  part, thickens by the diameter angle, merges with branches it meets and
+  ends where it lands on the part. `SupportSettings` gained a `style`
+  field. The `slice` command grows trees for `support_type` `tree(auto)`
+  and `tree(manual)`, reading `tree_support_branch_angle`,
+  `tree_support_branch_distance`, `tree_support_tip_diameter` and
+  `tree_support_branch_diameter_angle`; `tree_support_branch_diameter`
+  is not read yet. Trees under a 550-layer ring take about 0.42 s, against
+  0.60 s for columns.
+
 - Support blockers and enforcers (`SupportVolumes`, `slice_parts`):
   overhangs inside a blocker get no support, and everything unsupported
   inside an enforcer does, however gentle its slope.
