@@ -18,7 +18,7 @@ criterion.workspace = true
 
 # `harness = false` lets Criterion supply its own `main` instead of libtest's.
 [[bench]]
-name = "walls"
+name = "paths"
 harness = false
 
 [lints]

@@ -8,6 +8,21 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Line infill: `fill_lines` fills an area with rectilinear (back and
+  forth), grid (two crossing sets) or monotonic (all one way) lines at a
+  density, direction and flow, optionally turning 90 degrees on alternate
+  layers. Sparse lines stay on one grid so layers stack; solid lines are
+  fitted to each island with lines on its edges, so no gap is left beside
+  the walls. `fill_surfaces` fills a layer's sparse, internal solid,
+  bridge, bottom and top surfaces with each region's settings, reaching
+  into the innermost wall by the wall overlap; `generate_layer_infill`
+  does every layer in parallel (about 80 ms for 550 layers of a 4,000-point
+  ring). New types: `ExtrusionPath`, `InfillPattern`, `InfillRole`,
+  `InfillSettings`, `SurfaceFill`.
+- `layerforge slice` fills every layer from the project's infill
+  patterns, densities, directions, line widths and wall overlaps, reports
+  the infill length, draws the lines in the SVG, and notes patterns that
+  are not supported yet (drawn as rectilinear).
 - Seam placement: `place_layer_seams` rotates every wall loop to start at
   its seam. `SeamPosition` is aligned (over the seam below), nearest (the
   best corner near the nozzle), rear (largest Y) or random (repeatable).
@@ -121,6 +136,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- The `walls` benchmark is now `paths` and also times seams and infill.
 - `slice_mesh`, `slice_object` and `slice_object_regions` take a
   `resolution` argument; pass `Coord::default()` to keep every point.
 - The overhang angle is now a parameter of `classify_layers` instead of a

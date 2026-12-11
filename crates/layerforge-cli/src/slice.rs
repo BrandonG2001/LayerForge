@@ -13,7 +13,8 @@ use layerforge_core::{
     slice_object_regions,
 };
 use layerforge_path::{
-    Flow, SeamSettings, WallLoop, WallSettings, Walls, generate_layer_walls, place_layer_seams,
+    ExtrusionPath, Flow, InfillPattern, InfillSettings, SeamSettings, SurfaceFill, WallLoop,
+    WallSettings, Walls, generate_layer_infill, generate_layer_walls, place_layer_seams,
 };
 
 /// Layer heights used when neither the command line nor the project sets
@@ -36,6 +37,20 @@ const DEFAULT_NOZZLE_DIAMETER: f64 = 0.4;
 const DEFAULT_LINE_WIDTH: f64 = 0.42;
 /// Largest distance in mm a slice outline may move when simplified.
 const DEFAULT_RESOLUTION: f64 = 0.012;
+/// Infill used when the settings do not give it: sparse density, line
+/// direction in degrees, and how far sparse and solid lines reach into the
+/// walls, as fractions of their width.
+const DEFAULT_SPARSE_DENSITY: f64 = 0.15;
+const DEFAULT_INFILL_ANGLE: f64 = 45.0;
+const DEFAULT_SPARSE_WALL_OVERLAP: f64 = 0.3;
+const DEFAULT_SOLID_WALL_OVERLAP: f64 = 0.25;
+/// Settings that name an infill pattern.
+const PATTERN_KEYS: [&str; 4] = [
+    "sparse_infill_pattern",
+    "internal_solid_infill_pattern",
+    "bottom_surface_pattern",
+    "top_surface_pattern",
+];
 
 /// Options of `layerforge slice`. Doc comments become `--help` text.
 #[derive(Debug, Args)]
@@ -72,6 +87,10 @@ pub struct ObjectSlices {
     surfaces: Vec<Vec<LayerSurfaces>>,
     /// Walls of each layer, around the whole object.
     walls: Vec<Walls>,
+    /// Infill lines of each layer.
+    infill: Vec<Vec<ExtrusionPath>>,
+    /// Settings that could not be followed exactly.
+    notes: Vec<String>,
 }
 
 /// Slice every object in the model.
@@ -92,10 +111,14 @@ pub fn slice_model(model: &Model, args: &SliceArgs) -> Result<Vec<ObjectSlices>>
             )?;
             let sliced = slice_object_regions(object, &layers, resolution)
                 .with_context(|| format!("could not slice {}", object.name))?;
-            let shells = sliced
+            let region_settings: Vec<Settings> = sliced
                 .regions()
                 .iter()
-                .map(|parts| shell_settings(&object.region_settings(&model.settings, parts)))
+                .map(|parts| object.region_settings(&model.settings, parts))
+                .collect();
+            let shells = region_settings
+                .iter()
+                .map(shell_settings)
                 .collect::<Result<Vec<_>>>()?;
             let surfaces = classify_regions(&layers, &sliced, &shells, MAX_OVERHANG_ANGLE_DEG)?;
             let region_labels = sliced
@@ -112,6 +135,23 @@ pub fn slice_model(model: &Model, args: &SliceArgs) -> Result<Vec<ObjectSlices>>
                 .collect::<Result<Vec<_>>>()?;
             let mut walls = generate_layer_walls(sliced.outline(), &wall_settings);
             place_layer_seams(&mut walls, &seam_settings(&object_settings)?);
+            let fills = layers
+                .iter()
+                .enumerate()
+                .map(|(index, layer)| {
+                    region_settings
+                        .iter()
+                        .map(|settings| surface_fill(settings, layer, index == 0))
+                        .collect::<Result<Vec<_>>>()
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let infill = generate_layer_infill(&walls, &surfaces, &fills);
+            let mut notes: Vec<String> = region_settings
+                .iter()
+                .flat_map(unsupported_patterns)
+                .collect();
+            notes.sort_unstable();
+            notes.dedup();
             Ok(ObjectSlices {
                 name: object.name.clone(),
                 layers,
@@ -119,6 +159,8 @@ pub fn slice_model(model: &Model, args: &SliceArgs) -> Result<Vec<ObjectSlices>>
                 region_labels,
                 surfaces,
                 walls,
+                infill,
+                notes,
             })
         })
         .collect()
@@ -201,6 +243,92 @@ fn wall_settings(settings: &Settings, layer: &Layer, first_layer: bool) -> Resul
         loops: number(settings, "wall_loops").unwrap_or(DEFAULT_WALL_LOOPS),
         outer: flow("outer_wall_line_width")?,
         inner: flow("inner_wall_line_width")?,
+    })
+}
+
+/// Parse a percentage setting such as `15%` as a fraction (0.15). A bare
+/// number counts as a percentage too.
+fn fraction(settings: &Settings, key: &str) -> Option<f64> {
+    let value = settings.first(key)?.trim();
+    let percent = value.strip_suffix('%').unwrap_or(value).trim();
+    percent.parse::<f64>().ok().map(|percent| percent / 100.0)
+}
+
+/// A pattern this slicer can draw, by name, and whether its lines turn on
+/// alternate layers. `alignedrectilinear` is rectilinear without turning.
+fn known_pattern(name: &str) -> Option<(InfillPattern, bool)> {
+    match name.trim() {
+        "alignedrectilinear" => Some((InfillPattern::Rectilinear, false)),
+        other => other.parse().ok().map(|pattern| (pattern, true)),
+    }
+}
+
+/// The pattern a setting names, else `default`. Patterns not supported
+/// yet fall back to rectilinear; [`unsupported_patterns`] reports them.
+fn fill_pattern(settings: &Settings, key: &str, default: InfillPattern) -> (InfillPattern, bool) {
+    settings.first(key).map_or((default, true), |name| {
+        known_pattern(name).unwrap_or((InfillPattern::Rectilinear, true))
+    })
+}
+
+/// A note for each pattern setting that names a pattern not supported yet.
+fn unsupported_patterns(settings: &Settings) -> Vec<String> {
+    PATTERN_KEYS
+        .iter()
+        .filter_map(|&key| {
+            let name = settings.first(key)?;
+            known_pattern(name)
+                .is_none()
+                .then(|| format!("{key} {name:?} is not supported yet; using rectilinear"))
+        })
+        .collect()
+}
+
+/// Infill settings of every surface kind for one layer of one region.
+fn surface_fill(settings: &Settings, layer: &Layer, first_layer: bool) -> Result<SurfaceFill> {
+    let flow = |key| -> Result<Flow> {
+        Ok(Flow::new(
+            line_width(settings, key, first_layer)?,
+            layer.height(),
+        )?)
+    };
+    let angle = |key| number(settings, key).unwrap_or(DEFAULT_INFILL_ANGLE);
+    // Solid lines turn on alternate layers unless this says not to.
+    let rotate_solid =
+        number::<u8>(settings, "rotate_solid_infill_direction").is_none_or(|value| value != 0);
+    let solid = |pattern_key, width_key| -> Result<InfillSettings> {
+        let (pattern, alternate) = fill_pattern(settings, pattern_key, InfillPattern::Monotonic);
+        Ok(InfillSettings {
+            pattern,
+            density: 1.0,
+            angle_deg: angle("solid_infill_direction"),
+            alternate: alternate && rotate_solid,
+            flow: flow(width_key)?,
+            wall_overlap: fraction(settings, "top_bottom_infill_wall_overlap")
+                .unwrap_or(DEFAULT_SOLID_WALL_OVERLAP),
+        })
+    };
+    let (pattern, alternate) = fill_pattern(
+        settings,
+        "sparse_infill_pattern",
+        InfillPattern::Rectilinear,
+    );
+    Ok(SurfaceFill {
+        sparse: InfillSettings {
+            pattern,
+            density: fraction(settings, "sparse_infill_density").unwrap_or(DEFAULT_SPARSE_DENSITY),
+            angle_deg: angle("infill_direction"),
+            alternate,
+            flow: flow("sparse_infill_line_width")?,
+            wall_overlap: fraction(settings, "infill_wall_overlap")
+                .unwrap_or(DEFAULT_SPARSE_WALL_OVERLAP),
+        },
+        internal_solid: solid(
+            "internal_solid_infill_pattern",
+            "internal_solid_infill_line_width",
+        )?,
+        bottom: solid("bottom_surface_pattern", "internal_solid_infill_line_width")?,
+        top: solid("top_surface_pattern", "top_surface_line_width")?,
     })
 }
 
@@ -316,6 +444,20 @@ pub fn describe_slices(slices: &[ObjectSlices]) -> String {
             text,
             "  Area inside the walls over all layers: {infill_area:.1} mm^2"
         );
+        let (line_count, line_length) = object
+            .infill
+            .iter()
+            .flatten()
+            .fold((0, 0.0), |(count, length), line| {
+                (count + 1, length + line.length_mm())
+            });
+        let _ = writeln!(
+            text,
+            "  Infill: {line_count} lines, {line_length:.1} mm of line"
+        );
+        for note in &object.notes {
+            let _ = writeln!(text, "  Note: {note}");
+        }
         text.push_str("  Surface area over all layers (mm^2):\n");
         for (kind, _) in SURFACE_KINDS {
             let total: f64 = object
@@ -430,9 +572,42 @@ pub fn layer_svg(slices: &[ObjectSlices], z_mm: Option<f64>) -> Result<String> {
         .iter()
         .flat_map(|&(object, index)| &object.walls[index].loops)
         .collect();
+    let infill: Vec<&ExtrusionPath> = picked
+        .iter()
+        .flat_map(|&(object, index)| &object.infill[index])
+        .collect();
+    push_infill(&mut svg, &infill);
     push_walls(&mut svg, &walls);
     svg.push_str("</g>\n</svg>\n");
     Ok(svg)
+}
+
+/// Append infill lines to an SVG, drawn as wide as their beads.
+fn push_infill(svg: &mut String, lines: &[&ExtrusionPath]) {
+    let mut lines_by_width: BTreeMap<i64, String> = BTreeMap::new();
+    for line in lines {
+        let paths = lines_by_width.entry(line.flow.width().units()).or_default();
+        for (index, point) in line.points.iter().enumerate() {
+            let command = if index == 0 { 'M' } else { 'L' };
+            let _ = write!(
+                paths,
+                "{command}{:.4} {:.4} ",
+                point.x.to_mm(),
+                point.y.to_mm()
+            );
+        }
+    }
+    for (width, paths) in lines_by_width {
+        let _ = writeln!(
+            svg,
+            concat!(
+                r##"<path class="infill" fill="none" stroke="#636e72" stroke-opacity="0.5" "##,
+                r#"stroke-linecap="round" stroke-width="{:.3}" d="{}"/>"#
+            ),
+            Coord::from_units(width).to_mm(),
+            paths
+        );
+    }
 }
 
 /// Append wall loops to an SVG, drawn as wide as their beads, and a dot at
@@ -554,6 +729,7 @@ fn push_path(svg: &mut String, polygon: &Polygon) {
 mod tests {
     use layerforge_core::SettingValue;
     use layerforge_core::glam::Vec3;
+    use layerforge_path::InfillRole;
 
     use super::*;
     use crate::tests::tetrahedron_model;
@@ -635,6 +811,7 @@ mod tests {
             "tet\n  Layers:  30 (0.200 to 0.200 mm)\n  Most regions in a layer: 1, holes: 0\n  \
              Sliced volume: 35.990 mm^3\n  Walls: 46 loops, 374.4 mm of line\n  \
              Area inside the walls over all layers: 31.6 mm^2\n  \
+             Infill: 46 lines, 50.7 mm of line\n  \
              Surface area over all layers (mm^2):\n    \
              sparse         71.0\n    internal-solid 75.3\n    bottom         17.4\n    \
              bridge         0.0\n    top            16.2\n    overhang       0.0\n"
@@ -762,6 +939,74 @@ mod tests {
             .settings
             .insert("seam_position", SettingValue::Single("front".into()));
         assert!(slice_model(&model, &args()).is_err());
+    }
+
+    #[test]
+    fn infill_follows_the_settings() {
+        let mut model = tetrahedron_model();
+        let base = slice_model(&model, &args()).expect("valid");
+        let length = |slices: &[ObjectSlices]| -> f64 {
+            slices[0]
+                .infill
+                .iter()
+                .flatten()
+                .map(ExtrusionPath::length_mm)
+                .sum()
+        };
+        for (key, value) in [
+            ("sparse_infill_density", "0%"),
+            ("sparse_infill_pattern", "zig-zag"),
+        ] {
+            model
+                .settings
+                .insert(key, SettingValue::Single(value.into()));
+        }
+
+        let slices = slice_model(&model, &args()).expect("valid");
+
+        // No sparse infill: only the solid shells are filled.
+        assert!(length(&slices) < length(&base));
+        assert!(
+            slices[0]
+                .infill
+                .iter()
+                .flatten()
+                .all(|line| line.role != InfillRole::Sparse)
+        );
+        assert!(describe_slices(&slices).contains(
+            "Note: sparse_infill_pattern \"zig-zag\" is not supported yet; using rectilinear"
+        ));
+    }
+
+    #[test]
+    fn fill_settings_come_from_the_project() {
+        let mut settings = Settings::default();
+        for (key, value) in [
+            ("sparse_infill_density", "25%"),
+            ("sparse_infill_pattern", "grid"),
+            ("top_surface_pattern", "alignedrectilinear"),
+            ("infill_direction", "30"),
+            ("top_bottom_infill_wall_overlap", "10%"),
+        ] {
+            settings.insert(key, SettingValue::Single(value.into()));
+        }
+        let layer = Layer {
+            bottom: Coord::from_units(0),
+            top: Coord::from_mm(0.2).expect("in range"),
+        };
+
+        let fill = surface_fill(&settings, &layer, false).expect("valid");
+
+        assert_eq!(fill.sparse.pattern, InfillPattern::Grid);
+        assert!((fill.sparse.density - 0.25).abs() < 1e-12);
+        assert!((fill.sparse.angle_deg - 30.0).abs() < 1e-12);
+        assert!((fill.sparse.wall_overlap - DEFAULT_SPARSE_WALL_OVERLAP).abs() < 1e-12);
+        assert_eq!(fill.top.pattern, InfillPattern::Rectilinear);
+        assert!(!fill.top.alternate);
+        assert_eq!(fill.internal_solid.pattern, InfillPattern::Monotonic);
+        assert!(fill.internal_solid.alternate);
+        assert!((fill.bottom.wall_overlap - 0.1).abs() < 1e-12);
+        assert_eq!(unsupported_patterns(&settings), Vec::<String>::new());
     }
 
     #[test]
