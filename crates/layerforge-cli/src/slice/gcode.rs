@@ -263,11 +263,11 @@ fn level<'a, 'b>(
         .content
 }
 
-/// Which walls print first, from `wall_sequence`. Creality's
-/// `inner-outer-inner wall` prints inner walls first here.
+/// Which walls print first, from `wall_sequence`.
 fn wall_order(settings: &Settings) -> WallOrder {
     match settings.first("wall_sequence").map(str::trim) {
         Some("outer wall/inner wall") => WallOrder::OuterFirst,
+        Some("inner-outer-inner wall") => WallOrder::InnerOuterInner,
         _ => WallOrder::InnerFirst,
     }
 }
@@ -286,7 +286,7 @@ pub fn gcode_notes(settings: &Settings) -> Vec<String> {
     cooling_notes(settings, &mut notes);
     template_notes(settings, &mut notes);
     motion_notes(settings, &mut notes);
-    wall_notes(settings, &mut notes);
+    scarf_notes(settings, &mut notes);
     notes
 }
 
@@ -354,8 +354,8 @@ fn motion_notes(settings: &Settings, notes: &mut Vec<String>) {
     }
 }
 
-/// Notes on wall order and scarf seams.
-fn wall_notes(settings: &Settings, notes: &mut Vec<String>) {
+/// Notes on scarf seams.
+fn scarf_notes(settings: &Settings, notes: &mut Vec<String>) {
     if scarf_settings(settings).is_some() {
         if settings
             .first("scarf_joint_speed")
@@ -367,15 +367,6 @@ fn wall_notes(settings: &Settings, notes: &mut Vec<String>) {
         }
         notes.push(
             "scarf_overhang_threshold is not supported yet; overhanging walls get scarfs too"
-                .to_owned(),
-        );
-    }
-    if settings
-        .first("wall_sequence")
-        .is_some_and(|order| order.trim() == "inner-outer-inner wall")
-    {
-        notes.push(
-            "wall_sequence \"inner-outer-inner wall\" is not supported yet; printing inner walls first"
                 .to_owned(),
         );
     }

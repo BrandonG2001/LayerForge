@@ -20,7 +20,8 @@ use layerforge_path::{
     SeamSettings, SupportFill, SupportLayer, SupportSettings, SupportStyle, SupportVolumes,
     SurfaceFill, ThinSettings, TreeSettings, VariableWidthLine, WallGenerator, WallLoop,
     WallSettings, Walls, apply_fuzzy_skin, generate_layer_infill, generate_layer_walls,
-    generate_raft, generate_supports, place_layer_seams, plate_brims, skirt_loops,
+    generate_raft, generate_supports, keep_exposed_gap_fill, place_layer_seams, plate_brims,
+    skirt_loops,
 };
 
 /// Layer heights used when neither the command line nor the project sets
@@ -60,6 +61,9 @@ const DEFAULT_IRONING_SPACING: f64 = 0.1;
 /// Skirt and brim sizes used when the project does not set them, in mm.
 const DEFAULT_SKIRT_DISTANCE: f64 = 2.0;
 const DEFAULT_BRIM_WIDTH: f64 = 5.0;
+/// With `auto_brim`, an object gets a brim when it stands taller than this
+/// many times the typical width of its footprint.
+const AUTO_BRIM_SLENDERNESS: f64 = 3.0;
 /// Raft sizes used when the project does not set them (Creality's own
 /// defaults): gap under the object, growth past it and, for the first
 /// layer, further growth in mm and line density.
@@ -199,6 +203,9 @@ fn slice_object(model: &Model, object: &ModelObject, args: &SliceArgs) -> Result
         .map(|(index, layer)| wall_settings(&object_settings, layer, on_bed(index)))
         .collect::<Result<Vec<_>>>()?;
     let mut walls = generate_layer_walls(sliced.outline(), &wall_settings);
+    if gap_fill_exposed_only(&object_settings) {
+        keep_exposed_gap_fill(&mut walls, &surfaces);
+    }
     place_layer_seams(&mut walls, &seam_settings(&object_settings)?);
     let heights: Vec<Coord> = layers.iter().map(|layer| layer.top).collect();
     apply_fuzzy_skin(&mut walls, &heights, &fuzzy_settings(&object_settings)?);
@@ -222,15 +229,9 @@ fn slice_object(model: &Model, object: &ModelObject, args: &SliceArgs) -> Result
     )?;
     let mut notes: Vec<String> = region_settings
         .iter()
-        .flat_map(|settings| {
-            let mut notes = unsupported_patterns(settings);
-            notes.extend(wall_notes(settings));
-            notes.extend(bridge_notes(settings));
-            notes
-        })
+        .flat_map(unsupported_patterns)
         .collect();
     notes.extend(support_notes(&object_settings));
-    notes.extend(brim_notes(&object_settings));
     if raft.is_some() && brim_settings(&object_settings)?.kind != BrimType::None {
         notes.push("objects on a raft get no brim".to_owned());
     }
@@ -347,7 +348,8 @@ fn plain_flow(settings: &Settings, layer: &Layer, first_layer: bool) -> Result<F
 
 /// A brim from `brim_type`, `brim_width`, `brim_object_gap`,
 /// `brim_ears_max_angle` and `brim_ears_detection_length`. Creality's
-/// `auto_brim` is not followed yet and gives none.
+/// `auto_brim` gives none here; [`add_brims`] adds one where an object
+/// needs it.
 fn brim_settings(settings: &Settings) -> Result<BrimSettings> {
     let defaults = BrimSettings::default();
     let length = |key, default: Coord| -> Result<Coord> {
@@ -376,16 +378,29 @@ fn brim_settings(settings: &Settings) -> Result<BrimSettings> {
     })
 }
 
-/// A note when the brim type is not followed exactly.
-fn brim_notes(settings: &Settings) -> Vec<String> {
-    if settings.first("brim_type").map(str::trim) == Some("auto_brim") {
-        vec!["brim_type \"auto_brim\" is not supported yet; no brim".to_owned()]
-    } else {
-        Vec::new()
-    }
+/// Whether `brim_type` is `auto_brim`.
+fn auto_brim(settings: &Settings) -> bool {
+    settings.first("brim_type").map(str::trim) == Some("auto_brim")
 }
 
-/// Give every object its brim, each kept clear of the other objects.
+/// Whether an object standing on `footprint` could tip or lift: it stands
+/// taller than [`AUTO_BRIM_SLENDERNESS`] times its footprint's typical
+/// width. That width is four times the area over the outline's length
+/// (the hydraulic diameter): a circle's diameter, a square's side, and
+/// about twice the thickness of a long thin wall.
+fn needs_brim(footprint: &[ExPolygon], height: Coord) -> bool {
+    let area: f64 = footprint.iter().map(ExPolygon::area_mm2).sum();
+    let outline: f64 = footprint
+        .iter()
+        .flat_map(|region| std::iter::once(&region.contour).chain(&region.holes))
+        .map(Polygon::length_mm)
+        .sum();
+    // No footprint (an object on a raft) needs no brim.
+    outline > 0.0 && height.to_mm() > AUTO_BRIM_SLENDERNESS * 4.0 * area / outline
+}
+
+/// Give every object its brim, each kept clear of the other objects. An
+/// `auto_brim` object gets an outer brim where [`needs_brim`] says so.
 fn add_brims(objects: &mut [ObjectSlices]) -> Result<()> {
     // Objects on a raft have no first layer on the bed to hold down.
     let footprints: Vec<Vec<ExPolygon>> = objects
@@ -397,7 +412,20 @@ fn add_brims(objects: &mut [ObjectSlices]) -> Result<()> {
         .collect();
     let settings = objects
         .iter()
-        .map(|object| brim_settings(&object.settings))
+        .zip(&footprints)
+        .map(|(object, footprint)| {
+            let mut brim = brim_settings(&object.settings)?;
+            let height = match (object.layers.first(), object.layers.last()) {
+                (Some(first), Some(last)) => {
+                    Coord::from_units(last.top.units() - first.bottom.units())
+                }
+                _ => Coord::default(),
+            };
+            if auto_brim(&object.settings) && needs_brim(footprint, height) {
+                brim.kind = BrimType::Outer;
+            }
+            Ok(brim)
+        })
         .collect::<Result<Vec<_>>>()?;
     let first_layer = Layer {
         bottom: Coord::default(),
@@ -578,16 +606,10 @@ fn thin_settings(settings: &Settings) -> Result<ThinSettings> {
     })
 }
 
-/// A note for each wall setting only approximated so far.
-fn wall_notes(settings: &Settings) -> Vec<String> {
-    let mut notes = Vec::new();
-    if settings.first("gap_fill_target").map(str::trim) == Some("topbottom") {
-        notes.push(
-            "gap_fill_target \"topbottom\" is not supported yet; filling gaps everywhere"
-                .to_owned(),
-        );
-    }
-    notes
+/// Whether `gap_fill_target` is `topbottom`: gaps are filled only in
+/// exposed surfaces.
+fn gap_fill_exposed_only(settings: &Settings) -> bool {
+    settings.first("gap_fill_target").map(str::trim) == Some("topbottom")
 }
 
 /// How walls are laid out: Arachne, the project default, unless the
@@ -698,7 +720,7 @@ fn surface_fill(settings: &Settings, layer: &Layer, first_layer: bool) -> Result
                 .unwrap_or(DEFAULT_SPARSE_WALL_OVERLAP),
         },
         internal_solid,
-        bridge: bridge_fill(settings, internal_solid),
+        bridge: bridge_fill(settings, internal_solid)?,
         bottom: solid("bottom_surface_pattern", "internal_solid_infill_line_width")?,
         top: solid("top_surface_pattern", "top_surface_line_width")?,
         ironing: ironing_settings(settings)?,
@@ -707,29 +729,28 @@ fn surface_fill(settings: &Settings, layer: &Layer, first_layer: bool) -> Result
 
 /// Bridges like internal solid infill but in one direction: `bridge_angle`
 /// if set, else aimed across each gap; `bridge_density` and `bridge_flow`
-/// apply.
-fn bridge_fill(settings: &Settings, internal_solid: InfillSettings) -> BridgeFill {
+/// apply. With `thick_bridges` on, each line is a round strand as wide as
+/// the nozzle, laid beside the next.
+fn bridge_fill(settings: &Settings, internal_solid: InfillSettings) -> Result<BridgeFill> {
     let like = BridgeFill::like(internal_solid);
     let angle: f64 = number(settings, "bridge_angle").unwrap_or(0.0);
     let aim = angle == 0.0;
-    BridgeFill {
+    let flow = if number::<u8>(settings, "thick_bridges").is_some_and(|value| value != 0) {
+        let nozzle = number(settings, "nozzle_diameter").unwrap_or(DEFAULT_NOZZLE_DIAMETER);
+        Flow::round(Coord::from_mm(nozzle)?)?
+    } else {
+        like.settings.flow
+    };
+    Ok(BridgeFill {
         settings: InfillSettings {
             density: fraction(settings, "bridge_density").unwrap_or(1.0),
             angle_deg: if aim { internal_solid.angle_deg } else { angle },
+            flow,
             ..like.settings
         },
         aim,
         flow_ratio: number(settings, "bridge_flow").unwrap_or(1.0),
-    }
-}
-
-/// A note for each bridge setting not supported yet.
-fn bridge_notes(settings: &Settings) -> Vec<String> {
-    if number::<u8>(settings, "thick_bridges").is_some_and(|value| value != 0) {
-        vec!["thick_bridges is not supported yet; bridges are as thick as the layer".to_owned()]
-    } else {
-        Vec::new()
-    }
+    })
 }
 
 /// Ironing from `ironing_type`, `ironing_pattern`, `ironing_flow`,
@@ -1909,12 +1930,12 @@ mod tests {
         assert!(!thin.thin_walls && !thin.gap_fill);
         assert!((thin.min_width.to_mm() - 0.2).abs() < 1e-9);
         assert!((thin.min_gap_length.to_mm() - 2.0).abs() < 1e-9);
-        assert_eq!(wall_notes(&settings), Vec::<String>::new());
+        assert!(!gap_fill_exposed_only(&settings));
         settings.insert("detect_thin_wall", SettingValue::Single("1".into()));
         settings.insert("gap_fill_target", SettingValue::Single("topbottom".into()));
         let thin = thin_settings(&settings).expect("valid");
         assert!(thin.thin_walls && thin.gap_fill);
-        assert_eq!(wall_notes(&settings).len(), 1);
+        assert!(gap_fill_exposed_only(&settings));
     }
 
     #[test]
@@ -1973,8 +1994,10 @@ mod tests {
             .expect("valid"),
             wall_overlap: 0.15,
         };
-        assert_eq!(bridge_fill(&settings, solid), BridgeFill::like(solid));
-        assert_eq!(bridge_notes(&settings), Vec::<String>::new());
+        assert_eq!(
+            bridge_fill(&settings, solid).expect("valid"),
+            BridgeFill::like(solid)
+        );
         for (key, value) in [
             ("bridge_angle", "30"),
             ("bridge_density", "90%"),
@@ -1984,7 +2007,7 @@ mod tests {
             settings.insert(key, SettingValue::Single(value.into()));
         }
 
-        let bridge = bridge_fill(&settings, solid);
+        let bridge = bridge_fill(&settings, solid).expect("valid");
 
         assert!(!bridge.aim);
         assert_eq!(bridge.settings.pattern, InfillPattern::Monotonic);
@@ -1992,7 +2015,11 @@ mod tests {
         assert!((bridge.settings.angle_deg - 30.0).abs() < 1e-12);
         assert!((bridge.settings.density - 0.9).abs() < 1e-12);
         assert!((bridge.flow_ratio - 0.95).abs() < 1e-12);
-        assert_eq!(bridge_notes(&settings).len(), 1);
+        // A round strand of the default nozzle's size.
+        assert_eq!(
+            bridge.settings.flow,
+            Flow::round(Coord::from_mm(DEFAULT_NOZZLE_DIAMETER).expect("in range")).expect("valid")
+        );
     }
 
     #[test]
@@ -2203,6 +2230,40 @@ mod tests {
     }
 
     #[test]
+    fn auto_brim_goes_round_slender_objects() {
+        let mm = |value| Coord::from_mm(value).expect("in range");
+        let square = |side: f64| {
+            let corner = |x, y| Point2::from_mm(x, y).expect("in range");
+            layerforge_core::union(&[Polygon::new(vec![
+                corner(0.0, 0.0),
+                corner(side, 0.0),
+                corner(side, side),
+                corner(0.0, side),
+            ])])
+        };
+        let wall = {
+            let corner = |x, y| Point2::from_mm(x, y).expect("in range");
+            layerforge_core::union(&[Polygon::new(vec![
+                corner(0.0, 0.0),
+                corner(100.0, 0.0),
+                corner(100.0, 2.0),
+                corner(0.0, 2.0),
+            ])])
+        };
+
+        // A 20 mm cube stands no taller than its base is wide.
+        assert!(!needs_brim(&square(20.0), mm(20.0)));
+        assert!(needs_brim(&square(5.0), mm(20.0)));
+        // A wall 2 mm thick is narrow, however long.
+        assert!(needs_brim(&wall, mm(20.0)));
+        assert!(!needs_brim(&[], mm(20.0)));
+        let mut settings = Settings::default();
+        assert!(!auto_brim(&settings));
+        settings.insert("brim_type", SettingValue::Single("auto_brim".into()));
+        assert!(auto_brim(&settings));
+    }
+
+    #[test]
     fn brim_settings_come_from_the_project() {
         let mm = |value| Coord::from_mm(value).expect("in range");
         let mut settings = Settings::default();
@@ -2215,7 +2276,6 @@ mod tests {
             brim_settings(&settings).expect("valid").kind,
             BrimType::None
         );
-        assert_eq!(brim_notes(&settings).len(), 1);
         for (key, value) in [
             ("brim_type", "brim_ears"),
             ("brim_width", "3"),
@@ -2238,7 +2298,6 @@ mod tests {
                 ear_detection_length: mm(0.5),
             }
         );
-        assert_eq!(brim_notes(&settings), Vec::<String>::new());
         settings.insert("brim_width", SettingValue::Single("0".into()));
         assert_eq!(brim_settings(&settings).expect("valid").width, mm(5.0));
         settings.insert("brim_type", SettingValue::Single("sideways".into()));

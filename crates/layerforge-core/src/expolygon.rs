@@ -268,6 +268,50 @@ impl ExPolygon {
         self.contour.signed_area_mm2()
             + self.holes.iter().map(Polygon::signed_area_mm2).sum::<f64>()
     }
+
+    /// Whether `point` lies inside the region: inside the contour and
+    /// outside every hole.
+    ///
+    /// # Arguments
+    ///
+    /// * `point` - The point to test.
+    ///
+    /// # Returns
+    ///
+    /// `true` if the point is in the region's material.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use layerforge_core::{ExPolygon, Point2, Polygon};
+    ///
+    /// // Corners anticlockwise, or clockwise for a hole.
+    /// let square = |low: f64, high: f64, clockwise: bool| {
+    ///     let mut corners = vec![
+    ///         Point2::from_mm(low, low).expect("in range"),
+    ///         Point2::from_mm(high, low).expect("in range"),
+    ///         Point2::from_mm(high, high).expect("in range"),
+    ///         Point2::from_mm(low, high).expect("in range"),
+    ///     ];
+    ///     if clockwise {
+    ///         corners.reverse();
+    ///     }
+    ///     Polygon::new(corners)
+    /// };
+    /// // A frame: a 10 mm square with a 6 mm hole.
+    /// let frame = ExPolygon {
+    ///     contour: square(0.0, 10.0, false),
+    ///     holes: vec![square(2.0, 8.0, true)],
+    /// };
+    ///
+    /// assert!(frame.contains(Point2::from_mm(1.0, 5.0)?));
+    /// assert!(!frame.contains(Point2::from_mm(5.0, 5.0)?));
+    /// # Ok::<(), layerforge_core::CoreError>(())
+    /// ```
+    #[must_use]
+    pub fn contains(&self, point: Point2) -> bool {
+        self.contour.contains(point) && !self.holes.iter().any(|hole| hole.contains(point))
+    }
 }
 
 /// Merge closed loops into regions using the non-zero winding rule: a point

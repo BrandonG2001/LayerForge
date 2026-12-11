@@ -213,6 +213,10 @@ pub enum WallOrder {
     /// The outer wall, then the inner walls: the outer wall's size is the
     /// most accurate.
     OuterFirst,
+    /// The walls from the third inwards, then the outer wall, then the
+    /// wall next to it: the outer wall is as accurate as printed first,
+    /// yet the inner walls still have something to lean on.
+    InnerOuterInner,
 }
 
 /// One object's part of a layer.
@@ -481,10 +485,17 @@ fn print_island(
 ) -> Point2 {
     // Stable sort: walls of one depth keep their order until ordered
     // below.
-    island.walls.sort_by_key(|&(depth, _, _)| match wall_order {
-        WallOrder::InnerFirst => usize::MAX - depth,
-        WallOrder::OuterFirst => depth,
-    });
+    island
+        .walls
+        .sort_by_key(|&(depth, _, _)| match (wall_order, depth) {
+            (WallOrder::InnerFirst, _) => usize::MAX - depth,
+            (WallOrder::OuterFirst, _) => depth,
+            // Deepest first down to the third wall, then the outer, then the
+            // second.
+            (WallOrder::InnerOuterInner, 0) => usize::MAX - 1,
+            (WallOrder::InnerOuterInner, 1) => usize::MAX,
+            (WallOrder::InnerOuterInner, _) => usize::MAX - 1 - depth,
+        });
     let mut walls = island.walls.into_iter().peekable();
     while let Some((depth, reversible, first)) = walls.next() {
         let mut level = vec![(reversible, first)];
@@ -698,6 +709,31 @@ mod tests {
 
         assert_eq!(plan[0].feature, Feature::OuterWall);
         assert_eq!(plan[1].feature, Feature::InnerWall);
+    }
+
+    #[test]
+    fn inner_outer_inner_prints_the_outer_wall_between() {
+        let walls = Walls {
+            loops: (0..4_u8)
+                .map(|depth| wall(0.0, 0.2 + 0.4 * f64::from(depth), usize::from(depth)))
+                .collect(),
+            ..Walls::default()
+        };
+
+        let plan = plan_layer(
+            &content(&walls, &[], WallOrder::InnerOuterInner),
+            at(0.0, 0.0),
+        );
+
+        // Each loop's inset tells its depth.
+        let insets: Vec<f64> = plan
+            .iter()
+            .map(|line| {
+                let left = line.points.iter().map(|point| point.x).min();
+                (left.expect("has points").to_mm() * 10.0).round() / 10.0
+            })
+            .collect();
+        assert_eq!(insets, [1.4, 1.0, 0.2, 0.6]);
     }
 
     #[test]
