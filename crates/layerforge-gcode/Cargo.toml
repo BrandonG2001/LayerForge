@@ -9,6 +9,9 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+base64.workspace = true
+crc32fast.workspace = true
+flate2.workspace = true
 layerforge-core.workspace = true
 layerforge-path.workspace = true
 rayon.workspace = true

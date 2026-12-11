@@ -2060,16 +2060,21 @@ mod tests {
 
     #[test]
     fn the_plate_is_written_as_gcode() {
-        let slices = slice_model(&tetrahedron_model(), &args()).expect("valid");
+        let mut model = tetrahedron_model();
+        model
+            .settings
+            .insert("thumbnails", SettingValue::Single("32x32/CR_PNG".into()));
+        let slices = slice_model(&model, &args()).expect("valid");
         let mut out = Vec::new();
 
-        let summary = write_plate_gcode(&slices, &Settings::default(), &mut out).expect("writes");
+        let summary = write_plate_gcode(&slices, &model, &mut out).expect("writes");
 
         let text = String::from_utf8(out).expect("ASCII");
         assert_eq!(summary.layers, slices.objects[0].layers.len());
         assert_eq!(text.matches(";LAYER_CHANGE").count(), summary.layers);
         assert!(text.contains(";TYPE:Outer wall"));
         assert!(summary.filament_mm > 0.0);
+        assert!(text.contains("; png begin 32*32 "));
     }
 
     /// The 6 mm tetrahedron flipped point down: its sloping face leans

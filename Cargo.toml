@@ -19,10 +19,15 @@ layerforge-gcode = { path = "crates/layerforge-gcode", version = "0.1.0" }
 layerforge-io = { path = "crates/layerforge-io", version = "0.1.0" }
 layerforge-path = { path = "crates/layerforge-path", version = "0.1.0" }
 anyhow = "1.0.100"
+# Thumbnails in G-code are written as base64 text.
+base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }
 clipper2-rust = "2.0"
+crc32fast = "1.5"
 criterion = "0.8"
 earcut = "0.4"
+# Deflate for thumbnail PNGs, with the same Rust zlib backend as `zip`.
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 glam = { version = "0.34", default-features = false, features = ["std", "f64"] }
 memchr = "2.7"
 quick-xml = "0.42"
