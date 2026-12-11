@@ -18,6 +18,7 @@ use rayon::prelude::*;
 
 use crate::gyroid::gyroid_curves;
 use crate::honeycomb::honeycomb_lines;
+use crate::ironing::{IroningSettings, iron};
 use crate::{Flow, PathError, Walls};
 
 /// Gyroid period in line pitches. A surface with area `S` per volume cuts
@@ -113,6 +114,8 @@ pub enum InfillRole {
     Bridge,
     /// The exposed top of the part.
     Top,
+    /// A pass over a finished surface with very little flow, smoothing it.
+    Ironing,
 }
 
 /// One open extrusion line.
@@ -124,6 +127,9 @@ pub struct ExtrusionPath {
     pub flow: Flow,
     /// What the path fills.
     pub role: InfillRole,
+    /// Fraction of the flow's normal amount laid along the path: 1 when
+    /// printing, much less when ironing.
+    pub flow_ratio: f64,
 }
 
 impl ExtrusionPath {
@@ -173,6 +179,8 @@ pub struct SurfaceFill {
     pub bottom: InfillSettings,
     /// For exposed top surfaces.
     pub top: InfillSettings,
+    /// Whether and how to iron the finished surfaces.
+    pub ironing: IroningSettings,
 }
 
 /// Which layer is being filled.
@@ -182,6 +190,9 @@ pub struct LayerPlace {
     pub index: usize,
     /// The layer's height, for patterns that change with it.
     pub z: Coord,
+    /// Whether this is the object's last layer, for ironing only the
+    /// topmost surface.
+    pub last: bool,
 }
 
 /// Fill an area with lines.
@@ -253,10 +264,23 @@ pub fn fill_lines(
     let pitch = ((settings.flow.spacing().units() as f64 / settings.density.min(1.0)).round()
         as i64)
         .max(1);
+    fill_at_pitch(area, settings, layer, role, pitch)
+}
+
+/// Fill an area with lines `pitch` units apart, whatever the flow and
+/// density say; see [`fill_lines`].
+pub(crate) fn fill_at_pitch(
+    area: &[ExPolygon],
+    settings: &InfillSettings,
+    layer: LayerPlace,
+    role: InfillRole,
+    pitch: i64,
+) -> Vec<ExtrusionPath> {
     let path = |points| ExtrusionPath {
         points,
         flow: settings.flow,
         role,
+        flow_ratio: 1.0,
     };
     match settings.pattern {
         InfillPattern::Gyroid => {
@@ -388,7 +412,7 @@ fn straight_lines(
 /// # Returns
 ///
 /// The infill lines of the layer: sparse, then internal solid, bridge,
-/// bottom and top.
+/// bottom and top, then any ironing.
 #[must_use]
 pub fn fill_surfaces(
     infill_area: &[ExPolygon],
@@ -402,16 +426,18 @@ pub fn fill_surfaces(
     let mut jobs: Vec<_> = surfaces
         .iter()
         .zip(fills)
-        .flat_map(|(layer, fill)| surface_jobs(layer, fill))
-        .filter(|(_, surface, _)| !surface.is_empty())
+        .flat_map(|(layer, fill)| surface_jobs(layer, fill).map(|job| (job, fill.ironing)))
+        .filter(|((_, surface, _), _)| !surface.is_empty())
         .collect();
     // `sort_by_key` is stable, so regions keep their order within a role.
-    jobs.sort_by_key(|(role, _, _)| *role);
+    jobs.sort_by_key(|((role, _, _), _)| *role);
     // Regions usually share widths and overlaps, so each distinct reach
     // into the walls is offset once per layer. `(grow, opening)` keys it.
     let mut reaches: Vec<((i64, i64), Vec<ExPolygon>)> = Vec::new();
     let mut paths = Vec::new();
-    for (role, surface, settings) in jobs {
+    // Ironing goes over the finished layer, so it comes last.
+    let mut ironing = Vec::new();
+    for ((role, surface, settings), irons) in jobs {
         // Line centres stay half a width inside the walls' inner edge,
         // less the overlap.
         let width = settings.flow.width().units();
@@ -443,7 +469,11 @@ pub fn fill_surfaces(
         };
         let area = intersection(surface, &reaches[index].1);
         paths.extend(fill_lines(&area, &settings, layer, role));
+        if irons.irons(role, layer.last) {
+            ironing.extend(iron(&area, &irons, &settings, layer));
+        }
     }
+    paths.extend(ironing);
     paths
 }
 
@@ -498,6 +528,7 @@ pub fn generate_layer_infill(
             let place = LayerPlace {
                 index,
                 z: layer.top,
+                last: index + 1 == layers.len(),
             };
             fill_surfaces(&walls.infill_area, surfaces, fills, place)
         })
@@ -789,6 +820,7 @@ impl ZigZag<'_> {
                 points: points.iter().map(|&(x, y)| frame.turn_back(x, y)).collect(),
                 flow,
                 role,
+                flow_ratio: 1.0,
             });
         }
         paths
@@ -872,6 +904,7 @@ fn order_rows(
                 points: vec![frame.turn_back(from, *y), frame.turn_back(to, *y)],
                 flow,
                 role,
+                flow_ratio: 1.0,
             }
         };
         if backwards {
@@ -919,6 +952,7 @@ mod tests {
         LayerPlace {
             index,
             z: Coord::default(),
+            last: false,
         }
     }
 
@@ -1103,6 +1137,7 @@ mod tests {
             internal_solid: top,
             bottom: top,
             top,
+            ironing: IroningSettings::default(),
         };
 
         let lines = fill_surfaces(&infill_area, &[surfaces], &[fill], at(0));
@@ -1210,6 +1245,7 @@ mod tests {
             internal_solid: sparse,
             bottom: sparse,
             top: sparse,
+            ironing: IroningSettings::default(),
         };
 
         let lines = fill_surfaces(&infill_area, &[surfaces], &[fill], at(0));
@@ -1238,7 +1274,11 @@ mod tests {
                 let lines = fill_lines(
                     &square,
                     &gyroid,
-                    LayerPlace { index: 0, z },
+                    LayerPlace {
+                        index: 0,
+                        z,
+                        last: false,
+                    },
                     InfillRole::Sparse,
                 );
                 total_length(&lines) * spacing / 1600.0
@@ -1306,6 +1346,7 @@ mod tests {
         let place = |z| LayerPlace {
             index: 0,
             z: Coord::from_mm(z).expect("in range"),
+            last: false,
         };
 
         let low = fill_lines(&square, &cubic, place(0.0), InfillRole::Sparse);

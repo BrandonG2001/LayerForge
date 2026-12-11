@@ -7,8 +7,8 @@ use std::hint::black_box;
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use layerforge_core::{Coord, ExPolygon, LayerSurfaces, Point2, Polygon, fixed_layers, union};
 use layerforge_path::{
-    Flow, InfillPattern, InfillSettings, SeamPosition, SeamSettings, SurfaceFill, WallSettings,
-    generate_layer_infill, generate_layer_walls, generate_walls, place_layer_seams,
+    Flow, InfillPattern, InfillSettings, IroningSettings, SeamPosition, SeamSettings, SurfaceFill,
+    WallSettings, generate_layer_infill, generate_layer_walls, generate_walls, place_layer_seams,
 };
 
 const LAYERS: usize = 550;
@@ -108,6 +108,7 @@ fn bench_paths(criterion: &mut Criterion) {
             internal_solid: lines(InfillPattern::Monotonic, 1.0),
             bottom: lines(InfillPattern::Monotonic, 1.0),
             top: lines(InfillPattern::Monotonic, 1.0),
+            ironing: IroningSettings::default(),
         };
         let fills = vec![vec![fill]; LAYERS];
         let surfaces: Vec<Vec<LayerSurfaces>> = layers
