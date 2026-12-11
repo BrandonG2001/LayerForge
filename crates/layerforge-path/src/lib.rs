@@ -49,7 +49,9 @@ mod seams;
 mod support;
 mod walls;
 
-pub use adhesion::{Brim, BrimSettings, BrimType, plate_brims, skirt_loops};
+pub use adhesion::{
+    Brim, BrimSettings, BrimType, RaftSettings, generate_raft, plate_brims, skirt_loops,
+};
 pub use error::PathError;
 pub use flow::Flow;
 pub use fuzzy::{FuzzyMode, FuzzyNoise, FuzzySkinSettings, FuzzyWalls, apply_fuzzy_skin};

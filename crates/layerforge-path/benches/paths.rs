@@ -9,10 +9,10 @@ use criterion::{BatchSize, BenchmarkGroup, Criterion, criterion_group, criterion
 use layerforge_core::{Coord, ExPolygon, LayerSurfaces, Point2, Polygon, fixed_layers, union};
 use layerforge_path::{
     BridgeFill, BrimSettings, BrimType, Flow, FuzzyNoise, FuzzySkinSettings, FuzzyWalls,
-    InfillPattern, InfillSettings, IroningSettings, SeamPosition, SeamSettings, SupportSettings,
-    SurfaceFill, ThinSettings, WallGenerator, WallSettings, Walls, apply_fuzzy_skin,
-    generate_layer_infill, generate_layer_walls, generate_supports, generate_walls,
-    place_layer_seams, plate_brims, skirt_loops,
+    InfillPattern, InfillSettings, IroningSettings, RaftSettings, SeamPosition, SeamSettings,
+    SupportFill, SupportSettings, SurfaceFill, ThinSettings, WallGenerator, WallSettings, Walls,
+    apply_fuzzy_skin, generate_layer_infill, generate_layer_walls, generate_raft,
+    generate_supports, generate_walls, place_layer_seams, plate_brims, skirt_loops,
 };
 
 const LAYERS: usize = 550;
@@ -260,7 +260,8 @@ fn star() -> Vec<ExPolygon> {
     union(&[Polygon::new(points.collect())])
 }
 
-/// Brims round the first layer and ears on a star, and a three-loop skirt.
+/// Brims round the first layer and ears on a star, a three-loop skirt and
+/// a four-layer raft.
 fn bench_adhesion(group: &mut BenchmarkGroup<'_, WallTime>, first: &[ExPolygon], flow: Flow) {
     for (name, kind, footprint) in [
         (
@@ -283,6 +284,23 @@ fn bench_adhesion(group: &mut BenchmarkGroup<'_, WallTime>, first: &[ExPolygon],
     let distance = Coord::from_units(2_000_000);
     group.bench_function("three_loop_skirt", |bencher| {
         bencher.iter(|| skirt_loops(black_box(first), 3, distance, flow));
+    });
+    let support = SupportSettings::default();
+    let raft = RaftSettings {
+        expansion: Coord::from_units(1_500_000),
+        first_layer_expansion: Coord::from_units(2_000_000),
+        first_layer_density: 0.9,
+        interface_layers: 2,
+        base: SupportFill {
+            alternate: true,
+            ..support.base
+        },
+        interface: support.interface,
+    };
+    let flows = [flow; 4];
+    assert_ne!(generate_raft(first, &raft, &flows)[0].paths, []);
+    group.bench_function("four_layer_raft", |bencher| {
+        bencher.iter(|| generate_raft(black_box(first), &raft, &flows));
     });
 }
 

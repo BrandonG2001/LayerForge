@@ -224,7 +224,8 @@ pub fn generate_supports(
                 z: layers[index].top,
                 last: false,
             };
-            let paths = fill(&base, &interface, place, settings, flows[index]);
+            let fills = [&settings.base, &settings.interface];
+            let paths = fill(&base, &interface, place, fills, flows[index]);
             SupportLayer {
                 base,
                 interface,
@@ -392,11 +393,11 @@ fn interface(
 /// The lines of one layer's support: an outline round each body island so
 /// narrow columns still carry something, sparse lines inside it, then the
 /// interface lines.
-fn fill(
+pub(crate) fn fill(
     base: &[ExPolygon],
     interface: &[ExPolygon],
     place: LayerPlace,
-    settings: &SupportSettings,
+    [base_fill, interface_fill]: [&SupportFill; 2],
     flow: Flow,
 ) -> Vec<ExtrusionPath> {
     let inset = Coord::from_units(-flow.width().units() / 2);
@@ -424,13 +425,13 @@ fn fill(
     let mut paths: Vec<ExtrusionPath> = outlines.collect();
     paths.extend(fill_lines(
         &inside,
-        &settings.base.infill(flow),
+        &base_fill.infill(flow),
         place,
         InfillRole::Support,
     ));
     paths.extend(fill_lines(
         &offset(interface, inset, OffsetJoin::Miter),
-        &settings.interface.infill(flow),
+        &interface_fill.infill(flow),
         place,
         InfillRole::SupportInterface,
     ));
