@@ -9,10 +9,11 @@ use std::f64::consts::PI;
 use std::fmt::Write as _;
 use std::io::{BufWriter, Write};
 
-use layerforge_core::{Coord, Point2};
+use layerforge_core::{Coord, Point2, Polygon};
 use rayon::prelude::*;
 
 use crate::arc::{Arc, fit_arc};
+use crate::avoid::{Boundaries, DetourLimit};
 use crate::cooling::{CoolingSettings, LayerCooling};
 use crate::motion::{Commanded, Dynamics, MotionSettings, Planner};
 use crate::template::{GcodeTemplates, fill_template};
@@ -188,6 +189,10 @@ pub struct GcodeSettings {
     pub arc_tolerance: Option<f64>,
     /// Pictures of the plate written at the top of the file.
     pub thumbnails: Vec<Thumbnail>,
+    /// Route travel along the outer walls rather than across them, going
+    /// out of the way at most as far as the limit allows; `None` travels
+    /// straight.
+    pub avoid_crossing_walls: Option<DetourLimit>,
     /// Retraction, wipe and lift between lines.
     pub retraction: RetractionSettings,
     /// The part-cooling fan and slowing down quick layers.
@@ -213,6 +218,7 @@ impl Default for GcodeSettings {
             motion: MotionSettings::default(),
             arc_tolerance: None,
             thumbnails: Vec::new(),
+            avoid_crossing_walls: None,
             retraction: RetractionSettings::default(),
             cooling: CoolingSettings::default(),
             flavor: Flavor::default(),
@@ -223,7 +229,7 @@ impl Default for GcodeSettings {
 }
 
 /// One layer ready to write.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PlannedLayer {
     /// Height of the layer's top, where the nozzle prints it.
     pub z: Coord,
@@ -231,6 +237,13 @@ pub struct PlannedLayer {
     pub height: Coord,
     /// What it prints, in order.
     pub extrusions: Vec<Extrusion>,
+    /// The outer walls' lines, counter-clockwise round the part and
+    /// clockwise round holes, which travel keeps from crossing when
+    /// [`GcodeSettings::avoid_crossing_walls`] is set.
+    pub outer_walls: Vec<Polygon>,
+    /// The outlines of the areas inside the innermost walls, oriented the
+    /// same way, for [`RetractionSettings::reduce_infill_retraction`].
+    pub infill_areas: Vec<Polygon>,
 }
 
 /// Totals over a written G-code file.
@@ -332,7 +345,12 @@ impl GcodeSummary {
 ///     feature: Feature::Skirt,
 ///     flow_ratio: 1.0,
 /// };
-/// let layers = [PlannedLayer { z: mm(0.2), height: mm(0.2), extrusions: vec![line] }];
+/// let layers = [PlannedLayer {
+///     z: mm(0.2),
+///     height: mm(0.2),
+///     extrusions: vec![line],
+///     ..PlannedLayer::default()
+/// }];
 ///
 /// let mut out = Vec::new();
 /// let summary = write_gcode(&mut out, &layers, &GcodeSettings::default())?;
@@ -550,6 +568,13 @@ fn format_layer(
         fan: entry.fan,
         commanded: entry.commanded,
         dynamics: settings.motion.dynamics(entry.commanded),
+        walls: settings
+            .avoid_crossing_walls
+            .map(|_| Boundaries::new(&layer.outer_walls)),
+        infill: settings
+            .retraction
+            .reduce_infill_retraction
+            .then(|| Boundaries::new(&layer.infill_areas)),
         // Each line and travel is about one move a point, plus a few for
         // retracting and lifting.
         planner: Planner::new(
@@ -600,7 +625,7 @@ fn format_layer(
     let mut feature = None;
     for line in &layer.extrusions {
         // The layer's first line moves the nozzle to the layer's height.
-        head.travel(previous, line.start(), feature.is_none());
+        head.travel(previous, line, feature.is_none());
         if feature != Some(line.feature) {
             feature = Some(line.feature);
             let _ = writeln!(head.text, ";TYPE:{}", line.feature.label());
@@ -637,6 +662,10 @@ struct Head<'a> {
     dynamics: Dynamics,
     /// The layer's moves, timed at the end.
     planner: Planner,
+    /// The outer walls travel keeps from crossing, if it does.
+    walls: Option<Boundaries>,
+    /// The infill areas' outlines, if retraction inside them is left out.
+    infill: Option<Boundaries>,
 }
 
 impl Head<'_> {
@@ -754,11 +783,35 @@ impl Head<'_> {
     /// `layer_change` the nozzle also moves to the layer's height. Long
     /// travels, and layer changes if set, retract (wiping back along the
     /// previous line), lift, move, come down and push the filament back.
-    fn travel(&mut self, previous: Option<&Extrusion>, to: Point2, layer_change: bool) {
+    /// Travel goes round the outer walls if set, and travel within the
+    /// infill may skip retracting.
+    fn travel(&mut self, previous: Option<&Extrusion>, next: &Extrusion, layer_change: bool) {
+        let to = next.start();
         let retraction = self.settings.retraction;
         let from = previous.map(Extrusion::end);
-        let distance = from.map_or(0.0, |from| length(from, to));
-        let retract = previous.is_some() && retraction.retracts(distance, layer_change);
+        let waypoints = match (from, &self.walls, self.settings.avoid_crossing_walls) {
+            (Some(from), Some(walls), Some(limit)) if !layer_change => walls.route(from, to, limit),
+            _ => Vec::new(),
+        };
+        let distance = from.map_or(0.0, |from| {
+            std::iter::once(from)
+                .chain(waypoints.iter().copied())
+                .chain(std::iter::once(to))
+                .collect::<Vec<_>>()
+                .windows(2)
+                .map(|pair| length(pair[0], pair[1]))
+                .sum()
+        });
+        let is_infill =
+            |line: &Extrusion| matches!(line.feature, Feature::Sparse | Feature::InternalSolid);
+        let within_infill = match (previous, from, &self.infill) {
+            (Some(last), Some(from), Some(infill)) => {
+                !layer_change && is_infill(last) && is_infill(next) && infill.holds(from, to)
+            }
+            _ => false,
+        };
+        let retract =
+            previous.is_some() && !within_infill && retraction.retracts(distance, layer_change);
         if !(retract || layer_change || from != Some(to)) {
             return;
         }
@@ -774,17 +827,19 @@ impl Head<'_> {
         };
         let travel_speed = self.settings.speeds.travel;
         let sloped = lift > 0.0 && retraction.lift_type == ZHop::Slope && !layer_change;
+        // The first point the travel heads for.
+        let aim = waypoints.first().copied().unwrap_or(to);
         if let (true, Some(start)) = (sloped, at) {
             // Up a ramp at the start of the move; a move shorter than the
             // ramp rises only part of the way.
-            let span = length(start, to);
+            let span = length(start, aim);
             let ramp = lift / retraction.lift_slope_deg.to_radians().tan().max(1e-6);
             let share = if span > 0.0 {
                 (ramp / span).min(1.0)
             } else {
                 1.0
             };
-            let top = between(start, to, share);
+            let top = between(start, aim, share);
             let top_z = self.z + lift * (span / ramp).min(1.0);
             self.emit("G1", Some(top), Some(top_z), None, travel_speed);
             self.totals.travel_mm += length(start, top);
@@ -792,11 +847,15 @@ impl Head<'_> {
         } else if layer_change || lift > 0.0 {
             self.emit("G1", None, Some(self.z + lift), None, retraction.lift_speed);
         }
-        if at != Some(to) {
-            if let Some(start) = at {
-                self.totals.travel_mm += length(start, to);
+        for point in waypoints.into_iter().chain(std::iter::once(to)) {
+            if at == Some(point) {
+                continue;
             }
-            self.emit("G0", Some(to), None, None, travel_speed);
+            if let Some(start) = at {
+                self.totals.travel_mm += length(start, point);
+            }
+            self.emit("G0", Some(point), None, None, travel_speed);
+            at = Some(point);
         }
         if lift > 0.0 {
             self.emit("G1", None, Some(self.z), None, retraction.lift_speed);
@@ -913,7 +972,7 @@ impl Head<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MachineLimits;
+    use crate::{DetourLimit, MachineLimits};
 
     fn mm(value: f64) -> Coord {
         Coord::from_mm(value).expect("in range")
@@ -939,6 +998,7 @@ mod tests {
             z: mm(z),
             height: mm(0.2),
             extrusions,
+            ..PlannedLayer::default()
         }
     }
 
@@ -1350,6 +1410,88 @@ mod tests {
         assert!(!straight.contains("G3"));
         assert!((curved_totals.filament_mm - straight_totals.filament_mm).abs() < 1e-12);
         assert!((curved_totals.time_s - straight_totals.time_s).abs() < 1e-12);
+    }
+
+    /// A U shape, counter-clockwise: 30 wide, 20 tall, with a 10 wide
+    /// notch from the top down to y = 5.
+    fn u_shape() -> Polygon {
+        Polygon::new(
+            [
+                (0.0, 0.0),
+                (30.0, 0.0),
+                (30.0, 20.0),
+                (20.0, 20.0),
+                (20.0, 5.0),
+                (10.0, 5.0),
+                (10.0, 20.0),
+                (0.0, 20.0),
+            ]
+            .iter()
+            .map(|&(x, y)| at(x, y))
+            .collect(),
+        )
+    }
+
+    #[test]
+    fn travel_goes_round_walls_it_would_cross() {
+        let lines = vec![
+            line(vec![at(2.0, 15.0), at(5.0, 15.0)], Feature::Sparse),
+            line(vec![at(25.0, 15.0), at(28.0, 15.0)], Feature::Sparse),
+        ];
+        let layers = [PlannedLayer {
+            outer_walls: vec![u_shape()],
+            ..layer(0.2, lines)
+        }];
+        let settings = GcodeSettings {
+            avoid_crossing_walls: Some(DetourLimit::Unlimited),
+            ..moving(Flavor::Marlin, MotionSettings::default())
+        };
+
+        let (straight, _) = gcode(&layers);
+        let (routed, totals) = with(&layers, &settings);
+
+        assert!(straight.contains("E0.08907 F3000\nG0 X25.000 Y15.000"));
+        assert!(
+            routed.contains(
+                "G0 X10.000 Y15.000 F30000\nG0 X10.000 Y5.000\nG0 X20.000 Y5.000\n\
+                 G0 X20.000 Y15.000\nG0 X25.000 Y15.000\n"
+            ),
+            "{routed}"
+        );
+        // 5 along the arm, 10 down, 10 across, 10 up and 5 on.
+        assert!((totals.travel_mm - 40.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn travel_inside_the_infill_need_not_retract() {
+        let lines = vec![
+            line(vec![at(2.0, 2.0), at(8.0, 2.0)], Feature::Sparse),
+            line(vec![at(18.0, 2.0), at(24.0, 2.0)], Feature::Sparse),
+            line(vec![at(25.0, 15.0), at(28.0, 15.0)], Feature::Sparse),
+            line(vec![at(5.0, 15.0), at(2.0, 15.0)], Feature::Sparse),
+        ];
+        let layers = [PlannedLayer {
+            infill_areas: vec![u_shape()],
+            ..layer(0.2, lines)
+        }];
+        let reduced = |reduce_infill_retraction| GcodeSettings {
+            retraction: RetractionSettings {
+                reduce_infill_retraction,
+                lift: 0.0,
+                wipe: false,
+                ..RetractionSettings::default()
+            },
+            ..GcodeSettings::default()
+        };
+
+        let (always, _) = with(&layers, &reduced(false));
+        let (reduced, _) = with(&layers, &reduced(true));
+
+        // Three long travels: along the bottom, up the right arm, and back
+        // across the notch, which alone leaves the infill.
+        assert_eq!(always.matches("G1 E-0.80000").count(), 3);
+        assert_eq!(reduced.matches("G1 E-0.80000").count(), 1);
+        assert!(reduced.contains("G1 E-0.80000 F1800\nG0 X5.000 Y15.000"));
     }
 
     #[test]

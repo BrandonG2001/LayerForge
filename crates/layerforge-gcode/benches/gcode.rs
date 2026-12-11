@@ -7,10 +7,10 @@ use std::io::sink;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use layerforge_core::glam::Vec3;
-use layerforge_core::{Coord, Point2, Polygon, TriangleMesh};
+use layerforge_core::{Coord, ExPolygon, Point2, Polygon, TriangleMesh};
 use layerforge_gcode::{
-    GcodeSettings, LayerContent, ObjectLayer, Piece, PlannedLayer, ThumbnailFormat, WallOrder,
-    order_pieces, plan_layer, render_thumbnail, write_gcode,
+    DetourLimit, GcodeSettings, LayerContent, ObjectLayer, Piece, PlannedLayer, RetractionSettings,
+    ThumbnailFormat, WallOrder, order_pieces, plan_layer, render_thumbnail, write_gcode,
 };
 use layerforge_path::{ExtrusionPath, Flow, InfillRole, WallLoop, Walls};
 use rayon::prelude::*;
@@ -72,6 +72,15 @@ fn islands(flow: Flow) -> (Walls, Vec<ExtrusionPath>) {
                 widths: Vec::new(),
             });
         }
+        walls.infill_area.push(ExPolygon {
+            contour: Polygon::new(vec![
+                at(x0 + 1.2, y0 + 1.2),
+                at(x0 + 6.8, y0 + 1.2),
+                at(x0 + 6.8, y0 + 6.8),
+                at(x0 + 1.2, y0 + 6.8),
+            ]),
+            holes: Vec::new(),
+        });
         for line in 0..40 {
             let y = y0 + 1.3 + 0.135 * f64::from(line);
             infill.push(ExtrusionPath {
@@ -109,6 +118,8 @@ fn bench_gcode(criterion: &mut Criterion) {
                     z,
                     height: mm(0.2),
                     extrusions: plan_layer(black_box(&content), Point2::default()),
+                    outer_walls: content.outer_walls(),
+                    infill_areas: content.infill_areas(),
                 }
             })
             .collect()
@@ -137,6 +148,17 @@ fn bench_gcode(criterion: &mut Criterion) {
     };
     group.bench_function("write_300_layers_with_arcs", |bencher| {
         bencher.iter(|| write_gcode(sink(), black_box(&layers), &arcs));
+    });
+    let avoiding = GcodeSettings {
+        avoid_crossing_walls: Some(DetourLimit::Unlimited),
+        retraction: RetractionSettings {
+            reduce_infill_retraction: true,
+            ..RetractionSettings::default()
+        },
+        ..GcodeSettings::default()
+    };
+    group.bench_function("write_300_layers_avoiding_walls", |bencher| {
+        bencher.iter(|| write_gcode(sink(), black_box(&layers), &avoiding));
     });
     let mesh = surface();
     group.bench_function("thumbnail_300px_80k_triangles", |bencher| {

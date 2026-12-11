@@ -216,6 +216,40 @@ pub struct LayerContent<'a> {
     pub objects: Vec<ObjectLayer<'a>>,
 }
 
+impl LayerContent<'_> {
+    /// Every object's outer wall lines: counter-clockwise round the part,
+    /// clockwise round holes.
+    ///
+    /// # Returns
+    ///
+    /// The lines, for [`crate::PlannedLayer::outer_walls`].
+    #[must_use]
+    pub fn outer_walls(&self) -> Vec<Polygon> {
+        self.objects
+            .iter()
+            .flat_map(|object| &object.walls.loops)
+            .filter(|wall| wall.depth == 0)
+            .map(|wall| wall.path.clone())
+            .collect()
+    }
+
+    /// The outlines of every object's area inside its innermost walls:
+    /// contours counter-clockwise, holes clockwise.
+    ///
+    /// # Returns
+    ///
+    /// The outlines, for [`crate::PlannedLayer::infill_areas`].
+    #[must_use]
+    pub fn infill_areas(&self) -> Vec<Polygon> {
+        self.objects
+            .iter()
+            .flat_map(|object| &object.walls.infill_area)
+            .flat_map(|area| std::iter::once(&area.contour).chain(&area.holes))
+            .cloned()
+            .collect()
+    }
+}
+
 /// The area inside one outer wall and what prints there.
 #[derive(Debug, Default)]
 struct Island {
