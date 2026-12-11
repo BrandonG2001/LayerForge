@@ -1,5 +1,6 @@
 //! Extrusion paths for the LayerForge slicer: the walls around each layer's
-//! regions, where their seams go and, inside them, the infill.
+//! regions, where their seams go, inside them the infill, and the supports
+//! under their overhangs.
 //!
 //! Everything works in the fixed-point coordinates of `layerforge-core`.
 
@@ -17,6 +18,7 @@ mod lightning;
 mod medial;
 mod noise;
 mod seams;
+mod support;
 mod walls;
 
 pub use error::PathError;
@@ -29,6 +31,7 @@ pub use infill::{
 pub use ironing::{IroningSettings, IroningType};
 pub use medial::VariableWidthLine;
 pub use seams::{SeamPosition, SeamSettings, place_layer_seams};
+pub use support::{SupportFill, SupportLayer, SupportSettings, generate_supports};
 pub use walls::{
     ThinSettings, WallGenerator, WallLine, WallLoop, WallSettings, Walls, generate_layer_walls,
     generate_walls,

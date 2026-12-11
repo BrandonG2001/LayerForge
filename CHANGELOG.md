@@ -8,6 +8,25 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Normal supports (`generate_supports`, `SupportSettings`): where a layer
+  overhangs, its part not over the layer below becomes a contact area on
+  the highest layer that leaves the top gap under it, and a column is
+  carried straight down from there to the bed, or until it would land on
+  the part within the bottom gap. On each layer the column keeps the side
+  gap from the part, so under a shallow slope it carries on once the part
+  falls away. Columns can be kept to those that reach the bed. The layers
+  under each contact and over the part are interface, filled densely
+  across the body's lines; the body gets an outline round each island and
+  sparse lines. The `slice` command reads `enable_support`, `support_type`
+  (tree and manual supports are noted as not supported yet), the gaps,
+  expansion, interface layer counts, patterns, spacings and
+  `support_angle`, and draws the support in the SVG. Supports under a
+  flange 275 layers tall take about 0.6 s. `InfillRole` gains `Support`
+  and `SupportInterface`, and `PathError` gains `Geometry`.
+
+- Overhang detection follows `support_threshold_angle`
+  (`overhang_areas`, shared by surface sorting and supports).
+
 - Bridges run across their gap (`BridgeFill`): `generate_layer_infill`
   takes what the layer below prints solid (its solid surfaces and walls)
   and, for each bridge island, tries every 5 degrees, choosing the

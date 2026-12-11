@@ -34,4 +34,6 @@ shared doc: https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt. Tick items there 
       concentric, honeycomb, cubic, adaptive and support cubic, lightning)
 - [x] Phase 3: top and bottom solid infill, ironing
 - [x] Phase 3: gap fill and thin-wall detection, fuzzy skin
+- [x] Phase 4: overhang detection by angle threshold, normal supports with interface layers
+- [ ] Phase 4: tree supports; blockers, enforcers and painting; skirt, brim and raft
 - [x] Simplify slice outlines (Douglas-Peucker at the project's `resolution`)
