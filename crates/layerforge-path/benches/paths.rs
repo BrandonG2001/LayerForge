@@ -77,17 +77,22 @@ fn bench_paths(criterion: &mut Criterion) {
         flow: settings.inner,
         wall_overlap: 0.25,
     };
-    let fill = SurfaceFill {
-        sparse: lines(InfillPattern::Grid, 0.15),
-        internal_solid: lines(InfillPattern::Monotonic, 1.0),
-        bottom: lines(InfillPattern::Monotonic, 1.0),
-        top: lines(InfillPattern::Monotonic, 1.0),
-    };
-    let fills = vec![vec![fill]; LAYERS];
-    for (name, solid) in [
-        ("sparse_grid_infill_550_layers", false),
-        ("solid_infill_550_layers", true),
+    for (name, sparse_pattern, solid) in [
+        ("sparse_grid_infill_550_layers", InfillPattern::Grid, false),
+        (
+            "sparse_zig_zag_infill_550_layers",
+            InfillPattern::ZigZag,
+            false,
+        ),
+        ("solid_infill_550_layers", InfillPattern::Grid, true),
     ] {
+        let fill = SurfaceFill {
+            sparse: lines(sparse_pattern, 0.15),
+            internal_solid: lines(InfillPattern::Monotonic, 1.0),
+            bottom: lines(InfillPattern::Monotonic, 1.0),
+            top: lines(InfillPattern::Monotonic, 1.0),
+        };
+        let fills = vec![vec![fill]; LAYERS];
         let surfaces: Vec<Vec<LayerSurfaces>> = layers
             .iter()
             .map(|area| {

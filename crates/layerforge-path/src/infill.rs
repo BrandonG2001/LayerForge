@@ -15,6 +15,9 @@ use rayon::prelude::*;
 
 use crate::{Flow, PathError, Walls};
 
+/// Longest zig-zag link along the outline, in line pitches.
+const MAX_LINK_PITCHES: i64 = 3;
+
 /// How lines are laid across an area.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum InfillPattern {
@@ -26,6 +29,9 @@ pub enum InfillPattern {
     /// Parallel lines all printed in the same direction, each beside the
     /// last, so neighbouring lines shrink alike and top surfaces look even.
     Monotonic,
+    /// Parallel lines joined end to end along the outline, so the nozzle
+    /// draws long continuous zig-zags instead of separate lines.
+    ZigZag,
 }
 
 impl FromStr for InfillPattern {
@@ -36,7 +42,7 @@ impl FromStr for InfillPattern {
     /// # Errors
     ///
     /// Returns [`PathError::UnknownInfillPattern`] for any name but
-    /// `rectilinear`, `grid` and `monotonic`.
+    /// `rectilinear`, `grid`, `monotonic` and `zig-zag` (or `zigzag`).
     ///
     /// # Examples
     ///
@@ -52,6 +58,7 @@ impl FromStr for InfillPattern {
             "rectilinear" => Ok(Self::Rectilinear),
             "grid" => Ok(Self::Grid),
             "monotonic" => Ok(Self::Monotonic),
+            "zig-zag" | "zigzag" => Ok(Self::ZigZag),
             other => Err(PathError::UnknownInfillPattern {
                 name: other.to_owned(),
             }),
@@ -136,6 +143,9 @@ pub struct SurfaceFill {
 
 /// Fill an area with lines.
 ///
+/// Zig-zag lines are joined end to end along the outline where the link is
+/// at most three line pitches long.
+///
 /// Sparse fills (density below 1) keep their lines on one grid on every
 /// layer, so the lines of neighbouring layers stack. Solid fills fit their
 /// lines to each island instead, with the first and last line on its edges,
@@ -199,7 +209,9 @@ pub fn fill_lines(
     let angle = settings.angle_deg.to_radians() + turn;
     // Grids lay two sets of lines, each half as dense.
     let (angles, sets): (&[f64], f64) = match settings.pattern {
-        InfillPattern::Rectilinear | InfillPattern::Monotonic => (&[angle], 1.0),
+        InfillPattern::Rectilinear | InfillPattern::Monotonic | InfillPattern::ZigZag => {
+            (&[angle], 1.0)
+        }
         InfillPattern::Grid => (&[angle, angle + FRAC_PI_2], 2.0),
     };
     #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
@@ -207,21 +219,34 @@ pub fn fill_lines(
         .round() as i64)
         .max(1);
     let monotonic = settings.pattern == InfillPattern::Monotonic;
-    angles
-        .iter()
-        .flat_map(|&angle| {
-            let frame = Frame::new(angle);
-            let rows = scan_rows(area, &frame, spacing, solid);
-            order_rows(&rows, &frame, monotonic, settings.flow, role)
-        })
-        .collect()
+    let mut paths = Vec::new();
+    for &angle in angles {
+        let frame = Frame::new(angle);
+        for sweep in sweeps(area, &frame, spacing, solid) {
+            let crossings = sweep.crossings();
+            if settings.pattern == InfillPattern::ZigZag {
+                // Links longer than a few line pitches would trace the
+                // outline like an extra wall, so those lines stay apart.
+                let links = ZigZag {
+                    sweep: &sweep,
+                    crossings: &crossings,
+                    max_link: spacing.saturating_mul(MAX_LINK_PITCHES),
+                };
+                paths.extend(links.paths(&frame, settings.flow, role));
+            } else {
+                let rows = sweep.rows(&crossings);
+                paths.extend(order_rows(&rows, &frame, monotonic, settings.flow, role));
+            }
+        }
+    }
+    paths
 }
 
 /// Fill the surfaces of one layer.
 ///
 /// Each surface is clipped to the area inside the walls, grown into the
 /// innermost wall by its settings' overlap, and filled with its own
-/// settings. Overhangs are not filled separately: they are part of the
+/// settings. Sparse parts narrower than a line are left empty. Overhangs are not filled separately: they are part of the
 /// other surfaces.
 ///
 /// # Arguments
@@ -253,18 +278,44 @@ pub fn fill_surfaces(
         .collect();
     // `sort_by_key` is stable, so regions keep their order within a role.
     jobs.sort_by_key(|(role, _, _)| *role);
-    jobs.into_iter()
-        .flat_map(|(role, surface, settings)| {
-            // Line centres stay half a width inside the walls' inner edge,
-            // less the overlap.
-            let width = settings.flow.width().units();
-            #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-            let grow = (width as f64 * settings.wall_overlap).round() as i64 - width / 2;
-            let reach = offset(infill_area, Coord::from_units(grow), OffsetJoin::Miter);
-            let area = intersection(surface, &reach);
-            fill_lines(&area, &settings, layer_index, role)
-        })
-        .collect()
+    // Regions usually share widths and overlaps, so each distinct reach
+    // into the walls is offset once per layer. `(grow, opening)` keys it.
+    let mut reaches: Vec<((i64, i64), Vec<ExPolygon>)> = Vec::new();
+    let mut paths = Vec::new();
+    for (role, surface, settings) in jobs {
+        // Line centres stay half a width inside the walls' inner edge,
+        // less the overlap.
+        let width = settings.flow.width().units();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+        let grow = (width as f64 * settings.wall_overlap).round() as i64 - width / 2;
+        // Slivers narrower than a line hold no useful sparse infill, only
+        // stubs (or, joined, a line tracing the walls). Going half a width
+        // further in and coming back out removes them and leaves wider
+        // parts as they were.
+        let opening = if role == InfillRole::Sparse {
+            width / 2
+        } else {
+            0
+        };
+        let key = (grow, opening);
+        let index = if let Some(index) = reaches.iter().position(|(cached, _)| *cached == key) {
+            index
+        } else {
+            let mut reach = offset(
+                infill_area,
+                Coord::from_units(grow - opening),
+                OffsetJoin::Miter,
+            );
+            if opening > 0 {
+                reach = offset(&reach, Coord::from_units(opening), OffsetJoin::Miter);
+            }
+            reaches.push((key, reach));
+            reaches.len() - 1
+        };
+        let area = intersection(surface, &reaches[index].1);
+        paths.extend(fill_lines(&area, &settings, layer_index, role));
+    }
+    paths
 }
 
 /// Each surface of a region with its role and settings. Bridges use the
@@ -354,12 +405,34 @@ impl Frame {
 /// area, as `(start x, end x)` from left to right.
 type Row = (i64, Vec<(i64, i64)>);
 
-/// Sweep an area with scanlines in a frame.
+/// Closed loops, turned into a frame, and the scanlines that sweep them.
+struct Sweep {
+    loops: Vec<Vec<(i64, i64)>>,
+    scanlines: Vec<i64>,
+}
+
+/// Where a scanline crosses an outline.
+#[derive(Debug, Clone, Copy)]
+struct Crossing {
+    /// Index of the scanline.
+    row: usize,
+    /// Position along the scanline.
+    x: i64,
+    /// The loop crossed, and the edge of it: edge `i` runs from point `i`
+    /// to the next.
+    loop_index: usize,
+    edge: usize,
+    /// How far along the edge from its start the crossing is, in Y.
+    along: i64,
+}
+
+/// The sweeps that fill an area in a frame.
 ///
-/// Sparse fills use scanlines at multiples of `spacing`, the same on every
-/// layer. Solid fills sweep each island on its own, fitting scanlines from
-/// its lowest to its highest point no more than `spacing` apart.
-fn scan_rows(area: &[ExPolygon], frame: &Frame, spacing: i64, solid: bool) -> Vec<Row> {
+/// Sparse fills sweep the whole area with scanlines at multiples of
+/// `spacing`, the same on every layer. Solid fills sweep each island on its
+/// own, fitting scanlines from its lowest to its highest point no more than
+/// `spacing` apart.
+fn sweeps(area: &[ExPolygon], frame: &Frame, spacing: i64, solid: bool) -> Vec<Sweep> {
     // Every outline of every island, turned into the frame.
     let islands: Vec<Vec<Vec<(i64, i64)>>> = area
         .iter()
@@ -386,21 +459,22 @@ fn scan_rows(area: &[ExPolygon], frame: &Frame, spacing: i64, solid: bool) -> Ve
     };
     if solid {
         islands
-            .iter()
-            .flat_map(|loops| {
-                let (low, high) = y_range(loops);
-                scan(loops, &fitted_scanlines(low, high, spacing))
+            .into_iter()
+            .map(|loops| {
+                let (low, high) = y_range(&loops);
+                let scanlines = fitted_scanlines(low, high, spacing);
+                Sweep { loops, scanlines }
             })
             .collect()
     } else {
-        let all: Vec<Vec<(i64, i64)>> = islands.into_iter().flatten().collect();
-        let (low, high) = y_range(&all);
+        let loops: Vec<Vec<(i64, i64)>> = islands.into_iter().flatten().collect();
+        let (low, high) = y_range(&loops);
         // Multiples of `spacing` in [low, high]: the first is low rounded
         // up, by Euclidean division so negative positions round right.
         let first = -(-low).div_euclid(spacing);
         let last = high.div_euclid(spacing);
-        let scanlines: Vec<i64> = (first..=last).map(|index| index * spacing).collect();
-        scan(&all, &scanlines)
+        let scanlines = (first..=last).map(|index| index * spacing).collect();
+        vec![Sweep { loops, scanlines }]
     }
 }
 
@@ -424,50 +498,217 @@ fn fitted_scanlines(low: i64, high: i64, spacing: i64) -> Vec<i64> {
         .collect()
 }
 
-/// The stretches of each scanline inside some closed loops.
-///
-/// Each edge counts as crossing the scanlines in `[lower y, upper y)`, so a
-/// scanline through a vertex counts it once, and every scanline crosses
-/// the loops an even number of times.
-fn scan(loops: &[Vec<(i64, i64)>], scanlines: &[i64]) -> Vec<Row> {
-    let mut crossings: Vec<(usize, i64)> = Vec::new();
-    for points in loops {
-        // Each point paired with the next, the last with the first.
-        for (&start, &end) in points.iter().zip(points.iter().cycle().skip(1)) {
-            if start.1 == end.1 {
-                continue;
-            }
-            let (low, high) = if start.1 < end.1 {
-                (start, end)
-            } else {
-                (end, start)
-            };
-            // `partition_point` is a binary search for the first scanline
-            // at or above each end.
-            let first = scanlines.partition_point(|&y| y < low.1);
-            let stop = scanlines.partition_point(|&y| y < high.1);
-            for (index, &y) in scanlines.iter().enumerate().take(stop).skip(first) {
-                // Where the edge meets the scanline, exactly in i128.
-                let along =
-                    i128::from(y - low.1) * i128::from(high.0 - low.0) / i128::from(high.1 - low.1);
-                #[allow(clippy::cast_possible_truncation)] // Between the ends.
-                let x = low.0 + along as i64;
-                crossings.push((index, x));
+impl Sweep {
+    /// Every crossing of a scanline with a loop, by scanline and then from
+    /// left to right.
+    ///
+    /// Each edge counts as crossing the scanlines in `[lower y, upper y)`,
+    /// so a scanline through a vertex counts it once, and every scanline
+    /// crosses the loops an even number of times.
+    fn crossings(&self) -> Vec<Crossing> {
+        let mut crossings = Vec::new();
+        for (loop_index, points) in self.loops.iter().enumerate() {
+            // Each point paired with the next, the last with the first.
+            let edges = points.iter().zip(points.iter().cycle().skip(1));
+            for (edge, (&start, &end)) in edges.enumerate() {
+                if start.1 == end.1 {
+                    continue;
+                }
+                let (low, high) = if start.1 < end.1 {
+                    (start, end)
+                } else {
+                    (end, start)
+                };
+                // `partition_point` is a binary search for the first
+                // scanline at or above each end.
+                let first = self.scanlines.partition_point(|&y| y < low.1);
+                let stop = self.scanlines.partition_point(|&y| y < high.1);
+                for (row, &y) in self.scanlines.iter().enumerate().take(stop).skip(first) {
+                    // Where the edge meets the scanline, exactly in i128.
+                    let along = i128::from(y - low.1) * i128::from(high.0 - low.0)
+                        / i128::from(high.1 - low.1);
+                    #[allow(clippy::cast_possible_truncation)] // Between the ends.
+                    let x = low.0 + along as i64;
+                    crossings.push(Crossing {
+                        row,
+                        x,
+                        loop_index,
+                        edge,
+                        along: (y - start.1).abs(),
+                    });
+                }
             }
         }
+        crossings.sort_unstable_by_key(|crossing| (crossing.row, crossing.x));
+        crossings
     }
-    crossings.sort_unstable();
-    crossings
-        .chunk_by(|a, b| a.0 == b.0)
-        .filter_map(|row| {
-            let stretches: Vec<(i64, i64)> = row
-                .chunks_exact(2)
-                .filter(|pair| pair[1].1 > pair[0].1)
-                .map(|pair| (pair[0].1, pair[1].1))
-                .collect();
-            (!stretches.is_empty()).then(|| (scanlines[row[0].0], stretches))
-        })
-        .collect()
+
+    /// The stretches of each scanline inside the loops, from crossings in
+    /// the order [`Sweep::crossings`] gives.
+    fn rows(&self, crossings: &[Crossing]) -> Vec<Row> {
+        crossings
+            .chunk_by(|a, b| a.row == b.row)
+            .filter_map(|row| {
+                let stretches: Vec<(i64, i64)> = row
+                    .chunks_exact(2)
+                    .filter(|pair| pair[1].x > pair[0].x)
+                    .map(|pair| (pair[0].x, pair[1].x))
+                    .collect();
+                (!stretches.is_empty()).then(|| (self.scanlines[row[0].row], stretches))
+            })
+            .collect()
+    }
+}
+
+/// Joins the stretches of a sweep into zig-zags.
+///
+/// Two stretch ends are joined when they are on neighbouring scanlines and
+/// next to each other along a loop, with no other crossing between them:
+/// the link then follows the outline from one to the other.
+struct ZigZag<'a> {
+    sweep: &'a Sweep,
+    /// Crossings in the order [`Sweep::crossings`] gives.
+    crossings: &'a [Crossing],
+    /// Longest link, in units.
+    max_link: i64,
+}
+
+impl ZigZag<'_> {
+    /// The joined paths, starting from the lowest leftmost stretch.
+    fn paths(&self, frame: &Frame, flow: Flow, role: InfillRole) -> Vec<ExtrusionPath> {
+        let count = self.crossings.len();
+        // The other end of each crossing's stretch, if it has one.
+        let mut partner: Vec<Option<usize>> = vec![None; count];
+        let mut start = 0;
+        for row in self.crossings.chunk_by(|a, b| a.row == b.row) {
+            for pair in (start..start + row.len()).step_by(2) {
+                if pair + 1 < start + row.len()
+                    && self.crossings[pair + 1].x > self.crossings[pair].x
+                {
+                    partner[pair] = Some(pair + 1);
+                    partner[pair + 1] = Some(pair);
+                }
+            }
+            start += row.len();
+        }
+        // Each crossing's neighbours along its loop, before and after.
+        let mut by_loop: Vec<usize> = (0..count).collect();
+        by_loop.sort_unstable_by_key(|&index| {
+            let crossing = &self.crossings[index];
+            (crossing.loop_index, crossing.edge, crossing.along)
+        });
+        let mut before = vec![0; count];
+        let mut after = vec![0; count];
+        for group in
+            by_loop.chunk_by(|&a, &b| self.crossings[a].loop_index == self.crossings[b].loop_index)
+        {
+            for (position, &index) in group.iter().enumerate() {
+                after[index] = group[(position + 1) % group.len()];
+                before[index] = group[(position + group.len() - 1) % group.len()];
+            }
+        }
+        let point = |index: usize| {
+            let crossing = &self.crossings[index];
+            (crossing.x, self.sweep.scanlines[crossing.row])
+        };
+        let mut used = vec![false; count];
+        let mut paths = Vec::new();
+        for first in 0..count {
+            if used[first] || partner[first].is_none() {
+                continue;
+            }
+            let mut points = Vec::new();
+            let mut entry = first;
+            while let Some(exit) = partner[entry] {
+                used[entry] = true;
+                used[exit] = true;
+                points.push(point(entry));
+                points.push(point(exit));
+                // Join the next scanline's stretch along the outline, by
+                // the shorter way if both neighbours qualify.
+                let link = [(after[exit], true), (before[exit], false)]
+                    .into_iter()
+                    .filter(|&(next, _)| {
+                        self.crossings[next].row == self.crossings[exit].row + 1
+                            && partner[next].is_some()
+                            && !used[next]
+                    })
+                    .filter_map(|(next, forward)| {
+                        let chain = self.chain(exit, next, forward);
+                        let length = path_length(point(exit), &chain, point(next));
+                        (length <= self.max_link).then_some((next, chain, length))
+                    })
+                    .min_by_key(|(_, _, length)| *length);
+                let Some((next, chain, _)) = link else {
+                    break;
+                };
+                points.extend(chain);
+                entry = next;
+            }
+            points.dedup();
+            paths.push(ExtrusionPath {
+                points: points.iter().map(|&(x, y)| frame.turn_back(x, y)).collect(),
+                flow,
+                role,
+            });
+        }
+        paths
+    }
+
+    /// The outline's points between two crossings on one loop, going
+    /// forwards (in the loop's order) or backwards from `from`.
+    fn chain(&self, from: usize, to: usize, forward: bool) -> Vec<(i64, i64)> {
+        let (from, to) = (&self.crossings[from], &self.crossings[to]);
+        let points = &self.sweep.loops[from.loop_index];
+        let count = points.len();
+        let mut chain = Vec::new();
+        if forward {
+            if from.edge == to.edge && to.along >= from.along {
+                return chain;
+            }
+            // Edge `i` ends at point `i + 1`: walk the ends up to `to`'s
+            // edge.
+            let mut edge = from.edge;
+            loop {
+                edge = (edge + 1) % count;
+                chain.push(points[edge]);
+                if edge == to.edge {
+                    break;
+                }
+            }
+        } else {
+            if from.edge == to.edge && to.along <= from.along {
+                return chain;
+            }
+            // Edge `i` starts at point `i`: walk the starts back to the
+            // edge after `to`'s.
+            let stop = (to.edge + 1) % count;
+            let mut edge = from.edge;
+            loop {
+                chain.push(points[edge]);
+                if edge == stop {
+                    break;
+                }
+                edge = (edge + count - 1) % count;
+            }
+        }
+        chain
+    }
+}
+
+/// Length in units of the path from `start` through `chain` to `end`.
+fn path_length(start: (i64, i64), chain: &[(i64, i64)], end: (i64, i64)) -> i64 {
+    let mut length = 0.0;
+    let mut previous = start;
+    for &point in chain.iter().chain(std::iter::once(&end)) {
+        #[allow(clippy::cast_precision_loss)]
+        let (dx, dy) = ((point.0 - previous.0) as f64, (point.1 - previous.1) as f64);
+        length += (dx * dx + dy * dy).sqrt();
+        previous = point;
+    }
+    #[allow(clippy::cast_possible_truncation)] // Lengths fit the coordinates.
+    let length = length.round() as i64;
+    length
 }
 
 /// Turn scanline stretches into paths in printing order: back and forth,
@@ -743,14 +984,107 @@ mod tests {
         assert!((right - (10.0 - 0.1125)).abs() < 1e-5);
     }
 
+    /// The pieces of a path: each consecutive pair of its points.
+    fn pieces(path: &ExtrusionPath) -> impl Iterator<Item = (Point2, Point2)> + '_ {
+        path.points.windows(2).map(|pair| (pair[0], pair[1]))
+    }
+
+    #[test]
+    fn zig_zags_join_every_line_of_a_square() {
+        let square = rectangle(0.0, 0.0, 20.0, 20.0);
+        let zigzag = settings(InfillPattern::ZigZag, 0.2, 0.0);
+        let rectilinear = settings(InfillPattern::Rectilinear, 0.2, 0.0);
+
+        let joined = fill_lines(&square, &zigzag, 0, InfillRole::Sparse);
+        let separate = fill_lines(&square, &rectilinear, 0, InfillRole::Sparse);
+
+        // One continuous path: the same lines, plus a link of one pitch up
+        // the side between each pair.
+        assert_eq!(joined.len(), 1);
+        let pitch = zigzag.flow.spacing().to_mm() / 0.2;
+        let links = f64::from(u32::try_from(separate.len() - 1).expect("few lines")) * pitch;
+        assert!((joined[0].length_mm() - (total_length(&separate) + links)).abs() < 1e-4);
+        // Links run along the square's sides.
+        for (from, to) in pieces(&joined[0]).filter(|(from, to)| from.y != to.y) {
+            assert_eq!(from.x, to.x);
+            assert!(from.x.to_mm().abs() < 1e-9 || (from.x.to_mm() - 20.0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn zig_zags_follow_the_outline_round_holes_and_stay_on_their_island() {
+        let mut ring = rectangle(0.0, 0.0, 20.0, 20.0);
+        let corner = |x, y| Point2::from_mm(x, y).expect("in range");
+        ring[0].holes.push(Polygon::new(vec![
+            corner(6.0, 6.0),
+            corner(6.0, 14.0),
+            corner(14.0, 14.0),
+            corner(14.0, 6.0),
+        ]));
+        let mut area = ring;
+        area.extend(rectangle(30.0, 0.0, 40.0, 20.0));
+        let zigzag = settings(InfillPattern::ZigZag, 0.25, 30.0);
+        let rectilinear = settings(InfillPattern::Rectilinear, 0.25, 30.0);
+
+        let joined = fill_lines(&area, &zigzag, 0, InfillRole::Sparse);
+        let lines = fill_lines(&area, &rectilinear, 0, InfillRole::Sparse);
+
+        // Joining only adds links: every line is still drawn.
+        assert!(joined.len() < lines.len());
+        assert!(total_length(&joined) > total_length(&lines));
+        // No piece crosses the hole or the gap between the islands.
+        let outside = |point: Point2| {
+            let (x, y) = (point.x.to_mm(), point.y.to_mm());
+            let in_hole = x > 6.0 + 1e-6 && x < 14.0 - 1e-6 && y > 6.0 + 1e-6 && y < 14.0 - 1e-6;
+            let in_gap = x > 20.0 + 1e-6 && x < 30.0 - 1e-6;
+            in_hole || in_gap
+        };
+        for (from, to) in joined.iter().flat_map(pieces) {
+            let middle = Point2::new(
+                Coord::from_units((from.x.units() + to.x.units()) / 2),
+                Coord::from_units((from.y.units() + to.y.units()) / 2),
+            );
+            assert!(!outside(from) && !outside(middle), "{from:?} to {to:?}");
+        }
+    }
+
+    #[test]
+    fn sparse_slivers_are_left_empty() {
+        // A square and, beside it, a strip narrower than a line.
+        let mut infill_area = rectangle(0.0, 0.0, 10.0, 10.0);
+        infill_area.extend(rectangle(12.0, 0.0, 12.6, 10.0));
+        let surfaces = LayerSurfaces {
+            sparse: infill_area.clone(),
+            ..LayerSurfaces::default()
+        };
+        let sparse = settings(InfillPattern::ZigZag, 0.3, 90.0);
+        let fill = SurfaceFill {
+            sparse,
+            internal_solid: sparse,
+            bottom: sparse,
+            top: sparse,
+        };
+
+        let lines = fill_surfaces(&infill_area, &[surfaces], &[fill], 0);
+
+        assert_ne!(lines, []);
+        let rightmost = lines
+            .iter()
+            .flat_map(|path| &path.points)
+            .map(|point| point.x.to_mm())
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(rightmost < 10.0);
+    }
+
     #[test]
     fn patterns_parse_by_name() {
         assert_eq!("rectilinear".parse(), Ok(InfillPattern::Rectilinear));
         assert_eq!(" grid".parse(), Ok(InfillPattern::Grid));
+        assert_eq!("zig-zag".parse(), Ok(InfillPattern::ZigZag));
         assert_eq!(
-            "zig-zag".parse::<InfillPattern>(),
+            "gyroid".parse::<InfillPattern>(),
             Err(PathError::UnknownInfillPattern {
-                name: "zig-zag".to_owned()
+                name: "gyroid".to_owned()
             })
         );
     }

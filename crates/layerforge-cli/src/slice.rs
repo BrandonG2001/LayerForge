@@ -811,7 +811,7 @@ mod tests {
             "tet\n  Layers:  30 (0.200 to 0.200 mm)\n  Most regions in a layer: 1, holes: 0\n  \
              Sliced volume: 35.990 mm^3\n  Walls: 46 loops, 374.4 mm of line\n  \
              Area inside the walls over all layers: 31.6 mm^2\n  \
-             Infill: 46 lines, 50.7 mm of line\n  \
+             Infill: 43 lines, 49.6 mm of line\n  \
              Surface area over all layers (mm^2):\n    \
              sparse         71.0\n    internal-solid 75.3\n    bottom         17.4\n    \
              bridge         0.0\n    top            16.2\n    overhang       0.0\n"
@@ -955,7 +955,7 @@ mod tests {
         };
         for (key, value) in [
             ("sparse_infill_density", "0%"),
-            ("sparse_infill_pattern", "zig-zag"),
+            ("sparse_infill_pattern", "gyroid"),
         ] {
             model
                 .settings
@@ -974,7 +974,7 @@ mod tests {
                 .all(|line| line.role != InfillRole::Sparse)
         );
         assert!(describe_slices(&slices).contains(
-            "Note: sparse_infill_pattern \"zig-zag\" is not supported yet; using rectilinear"
+            "Note: sparse_infill_pattern \"gyroid\" is not supported yet; using rectilinear"
         ));
     }
 
