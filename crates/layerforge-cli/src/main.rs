@@ -81,16 +81,43 @@ fn main() -> Result<()> {
             )
         }
         Command::Slice(args) => {
-            let slices = slice::slice_model(&load(&args.input)?, &args)?;
+            let model = load(&args.input)?;
+            let slices = slice::slice_model(&model, &args)?;
             if let Some(path) = &args.svg {
                 fs::write(path, slice::layer_svg(&slices, args.svg_z)?)
                     .with_context(|| format!("could not write {}", path.display()))?;
             }
-            slice::describe_slices(&slices)
+            let mut report = slice::describe_slices(&slices);
+            if let Some(path) = &args.gcode {
+                report.push_str(&write_gcode(&slices, &model, path)?);
+            }
+            report
         }
     };
     print!("{report}");
     Ok(())
+}
+
+/// Write a sliced plate's G-code to `path` and describe it: totals, then
+/// a note for each setting not followed.
+fn write_gcode(slices: &slice::SlicedPlate, model: &Model, path: &Path) -> Result<String> {
+    let file =
+        fs::File::create(path).with_context(|| format!("could not create {}", path.display()))?;
+    let summary = slice::write_plate_gcode(slices, &model.settings, file)
+        .with_context(|| format!("could not write {}", path.display()))?;
+    let mut report = format!(
+        "G-code: {} layers, {:.2} m of filament, {:.1} m printed, {:.1} m of travel, written to {}\n",
+        summary.layers,
+        summary.filament_mm / 1000.0,
+        summary.extruded_mm / 1000.0,
+        summary.travel_mm / 1000.0,
+        path.display()
+    );
+    for note in slice::gcode_notes(&model.settings) {
+        // Writing to a `String` cannot fail.
+        let _ = writeln!(report, "  Note: {note}");
+    }
+    Ok(report)
 }
 
 /// Load a model, adding the path to any error.

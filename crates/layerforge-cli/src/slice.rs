@@ -1,5 +1,7 @@
 //! The `slice` subcommand: plan layers, slice every object, summarise the
-//! result and optionally draw one layer as SVG.
+//! result, and optionally draw one layer as SVG and write G-code.
+
+mod gcode;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -74,6 +76,8 @@ const PATTERN_KEYS: [&str; 5] = [
     "ironing_pattern",
 ];
 
+pub use gcode::{gcode_notes, write_plate_gcode};
+
 /// Options of `layerforge slice`. Doc comments become `--help` text.
 #[derive(Debug, Args)]
 pub struct SliceArgs {
@@ -96,6 +100,9 @@ pub struct SliceArgs {
     /// Height in mm of the layer to draw [default: half the tallest object].
     #[arg(long, requires = "svg")]
     pub svg_z: Option<f64>,
+    /// Write G-code for the whole plate to this file.
+    #[arg(long)]
+    pub gcode: Option<PathBuf>,
 }
 
 /// One object's layers, its setting regions and their surfaces.
@@ -1622,6 +1629,7 @@ mod tests {
             adaptive: None,
             svg: None,
             svg_z: None,
+            gcode: None,
         }
     }
 
@@ -2048,6 +2056,20 @@ mod tests {
             .expect("supports on");
         assert!(!manual.automatic);
         assert_eq!(manual.style, SupportStyle::Normal);
+    }
+
+    #[test]
+    fn the_plate_is_written_as_gcode() {
+        let slices = slice_model(&tetrahedron_model(), &args()).expect("valid");
+        let mut out = Vec::new();
+
+        let summary = write_plate_gcode(&slices, &Settings::default(), &mut out).expect("writes");
+
+        let text = String::from_utf8(out).expect("ASCII");
+        assert_eq!(summary.layers, slices.objects[0].layers.len());
+        assert_eq!(text.matches(";LAYER_CHANGE").count(), summary.layers);
+        assert!(text.contains(";TYPE:Outer wall"));
+        assert!(summary.filament_mm > 0.0);
     }
 
     /// The 6 mm tetrahedron flipped point down: its sloping face leans

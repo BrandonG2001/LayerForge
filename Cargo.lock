@@ -648,6 +648,7 @@ dependencies = [
  "anyhow",
  "clap",
  "layerforge-core",
+ "layerforge-gcode",
  "layerforge-io",
  "layerforge-path",
  "winresource",
@@ -661,6 +662,17 @@ dependencies = [
  "criterion",
  "earcut",
  "glam",
+ "rayon",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "layerforge-gcode"
+version = "0.1.0"
+dependencies = [
+ "criterion",
+ "layerforge-core",
+ "layerforge-path",
  "rayon",
  "thiserror 2.0.21",
 ]
