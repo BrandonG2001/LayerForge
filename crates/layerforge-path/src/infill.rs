@@ -1706,6 +1706,7 @@ mod tests {
             .map(|_| Walls {
                 loops: Vec::new(),
                 infill_area: square.clone(),
+                ..Walls::default()
             })
             .collect();
         let surfaces: Vec<Vec<LayerSurfaces>> = (0..layers.len())

@@ -14,8 +14,8 @@ use layerforge_core::{
 };
 use layerforge_path::{
     ExtrusionPath, Flow, InfillPattern, InfillRole, InfillSettings, IroningSettings, SeamSettings,
-    SurfaceFill, WallLoop, WallSettings, Walls, generate_layer_infill, generate_layer_walls,
-    place_layer_seams,
+    SurfaceFill, ThinSettings, VariableWidthLine, WallLoop, WallSettings, Walls,
+    generate_layer_infill, generate_layer_walls, place_layer_seams,
 };
 
 /// Layer heights used when neither the command line nor the project sets
@@ -36,6 +36,8 @@ const MAX_OVERHANG_ANGLE_DEG: f64 = 45.0;
 const DEFAULT_WALL_LOOPS: usize = 2;
 const DEFAULT_NOZZLE_DIAMETER: f64 = 0.4;
 const DEFAULT_LINE_WIDTH: f64 = 0.42;
+/// Narrowest thin wall or gap fill line, as a fraction of the nozzle.
+const DEFAULT_MIN_FEATURE_SIZE: f64 = 0.25;
 /// Largest distance in mm a slice outline may move when simplified.
 const DEFAULT_RESOLUTION: f64 = 0.012;
 /// Infill used when the settings do not give it: sparse density, line
@@ -154,7 +156,11 @@ pub fn slice_model(model: &Model, args: &SliceArgs) -> Result<Vec<ObjectSlices>>
             let infill = generate_layer_infill(&walls, &surfaces, &fills, &layers);
             let mut notes: Vec<String> = region_settings
                 .iter()
-                .flat_map(unsupported_patterns)
+                .flat_map(|settings| {
+                    let mut notes = unsupported_patterns(settings);
+                    notes.extend(wall_notes(settings));
+                    notes
+                })
                 .collect();
             notes.sort_unstable();
             notes.dedup();
@@ -219,15 +225,7 @@ fn shell_settings(settings: &Settings) -> Result<ShellSettings> {
 /// `line_width`, then the default. Widths are in mm, or a percentage of
 /// the nozzle diameter; zero means "not set".
 fn line_width(settings: &Settings, key: &str, first_layer: bool) -> Result<Coord> {
-    let nozzle = number(settings, "nozzle_diameter").unwrap_or(DEFAULT_NOZZLE_DIAMETER);
-    let width_of = |key: &str| {
-        let value = settings.first(key)?.trim();
-        let width = match value.strip_suffix('%') {
-            Some(percent) => percent.trim().parse::<f64>().ok()? * nozzle / 100.0,
-            None => value.parse::<f64>().ok()?,
-        };
-        (width > 0.0).then_some(width)
-    };
+    let width_of = |key: &str| width_setting(settings, key).filter(|&width| width > 0.0);
     let width = first_layer
         .then(|| width_of("initial_layer_line_width"))
         .flatten()
@@ -235,6 +233,62 @@ fn line_width(settings: &Settings, key: &str, first_layer: bool) -> Result<Coord
         .or_else(|| width_of("line_width"))
         .unwrap_or(DEFAULT_LINE_WIDTH);
     Ok(Coord::from_mm(width)?)
+}
+
+/// A width setting in mm, given in mm or as a percentage of the nozzle
+/// diameter.
+fn width_setting(settings: &Settings, key: &str) -> Option<f64> {
+    let value = settings.first(key)?.trim();
+    match value.strip_suffix('%') {
+        Some(percent) => {
+            let nozzle = number(settings, "nozzle_diameter").unwrap_or(DEFAULT_NOZZLE_DIAMETER);
+            Some(percent.trim().parse::<f64>().ok()? * nozzle / 100.0)
+        }
+        None => value.parse().ok(),
+    }
+}
+
+/// What to print where walls do not fit. Arachne walls, the project
+/// default, print thin parts on their own, so they turn thin walls on.
+fn thin_settings(settings: &Settings) -> Result<ThinSettings> {
+    let arachne = settings
+        .first("wall_generator")
+        .is_none_or(|name| name.trim() == "arachne");
+    let detect = number::<u8>(settings, "detect_thin_wall").is_some_and(|value| value != 0);
+    let min_width = width_setting(settings, "min_feature_size").unwrap_or_else(|| {
+        DEFAULT_MIN_FEATURE_SIZE
+            * number(settings, "nozzle_diameter").unwrap_or(DEFAULT_NOZZLE_DIAMETER)
+    });
+    Ok(ThinSettings {
+        thin_walls: arachne || detect,
+        gap_fill: settings
+            .first("gap_fill_target")
+            .is_none_or(|target| target.trim() != "nowhere"),
+        min_width: Coord::from_mm(min_width)?,
+        min_gap_length: Coord::from_mm(number(settings, "filter_out_gap_fill").unwrap_or(0.0))?,
+    })
+}
+
+/// A note for each wall setting only approximated so far.
+fn wall_notes(settings: &Settings) -> Vec<String> {
+    let mut notes = Vec::new();
+    if settings
+        .first("wall_generator")
+        .is_none_or(|name| name.trim() == "arachne")
+    {
+        notes.push(
+            "wall_generator \"arachne\" is not supported yet; using classic walls with thin \
+             walls and gap fill"
+                .to_owned(),
+        );
+    }
+    if settings.first("gap_fill_target").map(str::trim) == Some("topbottom") {
+        notes.push(
+            "gap_fill_target \"topbottom\" is not supported yet; filling gaps everywhere"
+                .to_owned(),
+        );
+    }
+    notes
 }
 
 /// Wall count and flows for one layer.
@@ -249,6 +303,7 @@ fn wall_settings(settings: &Settings, layer: &Layer, first_layer: bool) -> Resul
         loops: number(settings, "wall_loops").unwrap_or(DEFAULT_WALL_LOOPS),
         outer: flow("outer_wall_line_width")?,
         inner: flow("inner_wall_line_width")?,
+        thin: thin_settings(settings)?,
     })
 }
 
@@ -455,42 +510,7 @@ pub fn describe_slices(slices: &[ObjectSlices]) -> String {
                 let _ = writeln!(text, "    {label}: {share:.3} mm^3");
             }
         }
-        let wall_loops = object.walls.iter().flat_map(|walls| &walls.loops);
-        let (loop_count, wall_length) = wall_loops.fold((0, 0.0), |(count, length), wall| {
-            (count + 1, length + wall.path.length_mm())
-        });
-        let infill_area: f64 = object
-            .walls
-            .iter()
-            .map(|walls| area(&walls.infill_area))
-            .sum();
-        let _ = writeln!(
-            text,
-            "  Walls: {loop_count} loops, {wall_length:.1} mm of line"
-        );
-        let _ = writeln!(
-            text,
-            "  Area inside the walls over all layers: {infill_area:.1} mm^2"
-        );
-        let (line_count, line_length, ironing_length) =
-            object
-                .infill
-                .iter()
-                .flatten()
-                .fold((0, 0.0, 0.0), |(count, length, ironing), line| {
-                    if line.role == InfillRole::Ironing {
-                        (count, length, ironing + line.length_mm())
-                    } else {
-                        (count + 1, length + line.length_mm(), ironing)
-                    }
-                });
-        let _ = writeln!(
-            text,
-            "  Infill: {line_count} lines, {line_length:.1} mm of line"
-        );
-        if ironing_length > 0.0 {
-            let _ = writeln!(text, "  Ironing: {ironing_length:.1} mm of line");
-        }
+        describe_paths(&mut text, object);
         for note in &object.notes {
             let _ = writeln!(text, "  Note: {note}");
         }
@@ -506,6 +526,63 @@ pub fn describe_slices(slices: &[ObjectSlices]) -> String {
         }
     }
     text
+}
+
+/// Append the lengths of an object's walls, thin walls, gap fill, infill
+/// and ironing to a summary.
+fn describe_paths(text: &mut String, object: &ObjectSlices) {
+    let wall_loops = object.walls.iter().flat_map(|walls| &walls.loops);
+    let (loop_count, wall_length) = wall_loops.fold((0, 0.0), |(count, length), wall| {
+        (count + 1, length + wall.path.length_mm())
+    });
+    let infill_area: f64 = object
+        .walls
+        .iter()
+        .map(|walls| area(&walls.infill_area))
+        .sum();
+    let _ = writeln!(
+        text,
+        "  Walls: {loop_count} loops, {wall_length:.1} mm of line"
+    );
+    let thin_length = |lines: fn(&Walls) -> &[VariableWidthLine]| -> f64 {
+        object
+            .walls
+            .iter()
+            .flat_map(lines)
+            .map(VariableWidthLine::length_mm)
+            .sum()
+    };
+    for (name, length) in [
+        ("Thin walls", thin_length(|walls| &walls.thin_walls)),
+        ("Gap fill", thin_length(|walls| &walls.gap_fill)),
+    ] {
+        if length > 0.0 {
+            let _ = writeln!(text, "  {name}: {length:.1} mm of line");
+        }
+    }
+    let _ = writeln!(
+        text,
+        "  Area inside the walls over all layers: {infill_area:.1} mm^2"
+    );
+    let (line_count, line_length, ironing_length) =
+        object
+            .infill
+            .iter()
+            .flatten()
+            .fold((0, 0.0, 0.0), |(count, length, ironing), line| {
+                if line.role == InfillRole::Ironing {
+                    (count, length, ironing + line.length_mm())
+                } else {
+                    (count + 1, length + line.length_mm(), ironing)
+                }
+            });
+    let _ = writeln!(
+        text,
+        "  Infill: {line_count} lines, {line_length:.1} mm of line"
+    );
+    if ironing_length > 0.0 {
+        let _ = writeln!(text, "  Ironing: {ironing_length:.1} mm of line");
+    }
 }
 
 /// Sum of each layer's height times its area, given by `area_of(layer
@@ -604,6 +681,14 @@ pub fn layer_svg(slices: &[ObjectSlices], z_mm: Option<f64>) -> Result<String> {
             );
         }
     }
+    push_layer_paths(&mut svg, &picked);
+    svg.push_str("</g>\n</svg>\n");
+    Ok(svg)
+}
+
+/// Append the paths of each picked object's layer to an SVG: infill, gap
+/// fill and thin walls, then walls on top.
+fn push_layer_paths(svg: &mut String, picked: &[(&ObjectSlices, usize)]) {
     let walls: Vec<&WallLoop> = picked
         .iter()
         .flat_map(|&(object, index)| &object.walls[index].loops)
@@ -612,10 +697,22 @@ pub fn layer_svg(slices: &[ObjectSlices], z_mm: Option<f64>) -> Result<String> {
         .iter()
         .flat_map(|&(object, index)| &object.infill[index])
         .collect();
-    push_infill(&mut svg, &infill);
-    push_walls(&mut svg, &walls);
-    svg.push_str("</g>\n</svg>\n");
-    Ok(svg)
+    push_infill(svg, &infill);
+    for (class, colour, lines) in [
+        (
+            "gap-fill",
+            "#0984e3",
+            (|walls: &Walls| &walls.gap_fill) as fn(&Walls) -> &[VariableWidthLine],
+        ),
+        ("thin-wall", "#2d3436", |walls: &Walls| &walls.thin_walls),
+    ] {
+        let lines: Vec<&VariableWidthLine> = picked
+            .iter()
+            .flat_map(|&(object, index)| lines(&object.walls[index]))
+            .collect();
+        push_variable_width(svg, &lines, class, colour);
+    }
+    push_walls(svg, &walls);
 }
 
 /// Append infill lines to an SVG, drawn as wide as their beads, and
@@ -650,6 +747,32 @@ fn push_infill(svg: &mut String, lines: &[&ExtrusionPath]) {
                 r#"stroke-width="0.03" d="{}"/>"#
             ),
             ironing
+        );
+    }
+}
+
+/// Append lines whose width changes to an SVG, each piece drawn as wide as
+/// its bead's mean width there, to the nearest 0.01 mm.
+fn push_variable_width(svg: &mut String, lines: &[&VariableWidthLine], class: &str, colour: &str) {
+    let mut pieces_by_width: BTreeMap<i64, String> = BTreeMap::new();
+    for line in lines {
+        for (points, widths) in line.points.windows(2).zip(line.widths.windows(2)) {
+            let width = (widths[0].units() + widths[1].units()) / 2;
+            let rounded = (width + 5_000) / 10_000 * 10_000;
+            push_polyline(pieces_by_width.entry(rounded).or_default(), points);
+        }
+    }
+    for (width, pieces) in pieces_by_width {
+        let _ = writeln!(
+            svg,
+            concat!(
+                r#"<path class="{}" fill="none" stroke="{}" stroke-opacity="0.6" "#,
+                r#"stroke-linecap="round" stroke-width="{:.3}" d="{}"/>"#
+            ),
+            class,
+            colour,
+            Coord::from_units(width).to_mm(),
+            pieces
         );
     }
 }
@@ -859,8 +982,11 @@ mod tests {
             text,
             "tet\n  Layers:  30 (0.200 to 0.200 mm)\n  Most regions in a layer: 1, holes: 0\n  \
              Sliced volume: 35.990 mm^3\n  Walls: 46 loops, 374.4 mm of line\n  \
-             Area inside the walls over all layers: 31.6 mm^2\n  \
-             Infill: 43 lines, 49.6 mm of line\n  \
+             Thin walls: 0.6 mm of line\n  Gap fill: 0.3 mm of line\n  \
+             Area inside the walls over all layers: 31.4 mm^2\n  \
+             Infill: 41 lines, 49.6 mm of line\n  \
+             Note: wall_generator \"arachne\" is not supported yet; using classic walls with \
+             thin walls and gap fill\n  \
              Surface area over all layers (mm^2):\n    \
              sparse         71.0\n    internal-solid 75.3\n    bottom         17.4\n    \
              bridge         0.0\n    top            16.2\n    overhang       0.0\n"
@@ -1025,6 +1151,53 @@ mod tests {
         assert!(describe_slices(&slices).contains(
             "Note: sparse_infill_pattern \"hilbertcurve\" is not supported yet; using rectilinear"
         ));
+    }
+
+    #[test]
+    fn variable_width_lines_are_drawn_piece_by_piece() {
+        let point = |x| Point2::from_mm(x, 0.0).expect("in range");
+        let width = |mm| Coord::from_mm(mm).expect("in range");
+        let line = VariableWidthLine {
+            points: vec![point(0.0), point(1.0), point(2.0)],
+            widths: vec![width(0.2), width(0.2), width(0.4)],
+        };
+        let mut svg = String::new();
+
+        push_variable_width(&mut svg, &[&line], "gap-fill", "#0984e3");
+
+        // Two pieces of different mean width: 0.2 and 0.3 mm.
+        assert_eq!(svg.matches("<path ").count(), 2);
+        assert!(svg.contains(r#"class="gap-fill""#));
+        assert!(svg.contains(r#"stroke-width="0.200""#));
+        assert!(svg.contains(r#"stroke-width="0.300""#));
+    }
+
+    #[test]
+    fn thin_wall_settings_come_from_the_project() {
+        let mut settings = Settings::default();
+        let defaults = thin_settings(&settings).expect("valid");
+        assert!(defaults.thin_walls && defaults.gap_fill);
+        assert!((defaults.min_width.to_mm() - 0.1).abs() < 1e-9);
+        for (key, value) in [
+            ("wall_generator", "classic"),
+            ("gap_fill_target", "nowhere"),
+            ("min_feature_size", "50%"),
+            ("filter_out_gap_fill", "2"),
+        ] {
+            settings.insert(key, SettingValue::Single(value.into()));
+        }
+
+        let thin = thin_settings(&settings).expect("valid");
+
+        assert!(!thin.thin_walls && !thin.gap_fill);
+        assert!((thin.min_width.to_mm() - 0.2).abs() < 1e-9);
+        assert!((thin.min_gap_length.to_mm() - 2.0).abs() < 1e-9);
+        assert_eq!(wall_notes(&settings), Vec::<String>::new());
+        settings.insert("detect_thin_wall", SettingValue::Single("1".into()));
+        settings.insert("gap_fill_target", SettingValue::Single("topbottom".into()));
+        let thin = thin_settings(&settings).expect("valid");
+        assert!(thin.thin_walls && thin.gap_fill);
+        assert_eq!(wall_notes(&settings).len(), 1);
     }
 
     #[test]

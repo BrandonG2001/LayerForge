@@ -9,7 +9,7 @@ use criterion::{BatchSize, BenchmarkGroup, Criterion, criterion_group, criterion
 use layerforge_core::{Coord, ExPolygon, LayerSurfaces, Point2, Polygon, fixed_layers, union};
 use layerforge_path::{
     Flow, InfillPattern, InfillSettings, IroningSettings, SeamPosition, SeamSettings, SurfaceFill,
-    WallSettings, Walls, generate_layer_infill, generate_layer_walls, generate_walls,
+    ThinSettings, WallSettings, Walls, generate_layer_infill, generate_layer_walls, generate_walls,
     place_layer_seams,
 };
 
@@ -42,6 +42,7 @@ fn bench_paths(criterion: &mut Criterion) {
         loops: 3,
         outer: Flow::new(mm(0.42), mm(0.2)).expect("valid"),
         inner: Flow::new(mm(0.45), mm(0.2)).expect("valid"),
+        thin: ThinSettings::default(),
     };
     // Timing walls that silently came out empty would be meaningless.
     assert_eq!(generate_walls(&layers[0], &settings).loops.len(), 6);
@@ -51,6 +52,20 @@ fn bench_paths(criterion: &mut Criterion) {
     let per_layer = vec![settings; LAYERS];
     group.bench_function("three_walls_550_layers", |bencher| {
         bencher.iter(|| generate_layer_walls(black_box(&layers), &per_layer));
+    });
+    // The same walls, also looking for thin parts and gaps to fill.
+    let thin = WallSettings {
+        thin: ThinSettings {
+            thin_walls: true,
+            gap_fill: true,
+            min_width: mm(0.1),
+            min_gap_length: Coord::default(),
+        },
+        ..settings
+    };
+    let per_layer_thin = vec![thin; LAYERS];
+    group.bench_function("three_walls_thin_and_gap_fill_550_layers", |bencher| {
+        bencher.iter(|| generate_layer_walls(black_box(&layers), &per_layer_thin));
     });
     let walls = generate_layer_walls(&layers, &per_layer);
     for (name, position) in [

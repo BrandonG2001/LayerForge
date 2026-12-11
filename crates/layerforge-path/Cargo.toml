@@ -11,6 +11,7 @@ authors.workspace = true
 [dependencies]
 layerforge-core.workspace = true
 rayon.workspace = true
+spade.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
