@@ -187,7 +187,7 @@ fn brim_area(footprint: &[ExPolygon], settings: &BrimSettings) -> Vec<ExPolygon>
             let discs: Vec<Polygon> = footprint
                 .iter()
                 .flat_map(|region| ear_centres(&region.contour, settings))
-                .map(|centre| disc(centre, settings.width))
+                .map(|centre| disc(centre, settings.width, EAR_SIDES))
                 .collect();
             if discs.is_empty() {
                 return Vec::new();
@@ -283,14 +283,15 @@ fn ear_centres(contour: &Polygon, settings: &BrimSettings) -> Vec<Point2> {
         .collect()
 }
 
-/// A disc of `radius` round `centre`, as an anticlockwise polygon.
-fn disc(centre: Point2, radius: Coord) -> Polygon {
+/// A disc of `radius` round `centre` with `sides` corners, as an
+/// anticlockwise polygon.
+pub(crate) fn disc(centre: Point2, radius: Coord, sides: u32) -> Polygon {
     #[allow(clippy::cast_precision_loss)]
     let radius = radius.units() as f64;
     Polygon::new(
-        (0..EAR_SIDES)
+        (0..sides)
             .map(|side| {
-                let angle = TAU * f64::from(side) / f64::from(EAR_SIDES);
+                let angle = TAU * f64::from(side) / f64::from(sides);
                 #[allow(clippy::cast_possible_truncation)]
                 let point = Point2::new(
                     Coord::from_units(centre.x.units() + (radius * angle.cos()).round() as i64),
@@ -640,7 +641,7 @@ mod tests {
         // Each ear is a disc less the quarter, and the 0.1 mm strips
         // along two sides, within the gap of the square.
         let ears = brim_area(&square(0.0, 0.0, 10.0), &settings);
-        let disc_area = area(&union(&[disc(Point2::default(), mm(2.0))]));
+        let disc_area = area(&union(&[disc(Point2::default(), mm(2.0), EAR_SIDES)]));
         let expected = disc_area * 0.75 - 2.0 * 0.1 * 2.0;
         assert_eq!(ears.len(), 4);
         for ear in &ears {

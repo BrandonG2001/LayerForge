@@ -15,10 +15,10 @@ use layerforge_core::{
 use layerforge_path::{
     BridgeFill, Brim, BrimSettings, BrimType, ExtrusionPath, Flow, FuzzySkinSettings,
     InfillPattern, InfillRole, InfillSettings, IroningSettings, PathError, RaftSettings,
-    SeamSettings, SupportFill, SupportLayer, SupportSettings, SupportVolumes, SurfaceFill,
-    ThinSettings, VariableWidthLine, WallGenerator, WallLoop, WallSettings, Walls,
-    apply_fuzzy_skin, generate_layer_infill, generate_layer_walls, generate_raft,
-    generate_supports, place_layer_seams, plate_brims, skirt_loops,
+    SeamSettings, SupportFill, SupportLayer, SupportSettings, SupportStyle, SupportVolumes,
+    SurfaceFill, ThinSettings, TreeSettings, VariableWidthLine, WallGenerator, WallLoop,
+    WallSettings, Walls, apply_fuzzy_skin, generate_layer_infill, generate_layer_walls,
+    generate_raft, generate_supports, place_layer_seams, plate_brims, skirt_loops,
 };
 
 /// Layer heights used when neither the command line nor the project sets
@@ -835,7 +835,9 @@ fn support_settings(settings: &Settings) -> Result<Option<SupportSettings>> {
 }
 
 /// Every support setting, whether supports are on or not: rafts use the
-/// lines. The interface lines cross the base lines.
+/// lines. The interface lines cross the base lines. A `support_type` of
+/// `tree(auto)` or `tree(manual)` grows branches, from the
+/// `tree_support_*` settings.
 fn support_config(settings: &Settings) -> Result<SupportSettings> {
     let defaults = SupportSettings::default();
     let length = |key, default: Coord| -> Result<Coord> {
@@ -864,10 +866,23 @@ fn support_config(settings: &Settings) -> Result<SupportSettings> {
         .map_or(defaults.bottom_interface_layers, |count| {
             usize::try_from(count).unwrap_or(top_interface_layers)
         });
+    let kind = settings.first("support_type").map_or("", str::trim);
+    let style = if kind.starts_with("tree") {
+        let tree = TreeSettings::default();
+        SupportStyle::Tree(TreeSettings {
+            branch_angle_deg: number(settings, "tree_support_branch_angle")
+                .unwrap_or(tree.branch_angle_deg),
+            branch_distance: length("tree_support_branch_distance", tree.branch_distance)?,
+            tip_diameter: length("tree_support_tip_diameter", tree.tip_diameter)?,
+            diameter_angle_deg: number(settings, "tree_support_branch_diameter_angle")
+                .unwrap_or(tree.diameter_angle_deg),
+        })
+    } else {
+        SupportStyle::Normal
+    };
     Ok(SupportSettings {
-        automatic: !settings
-            .first("support_type")
-            .is_some_and(|kind| kind.trim().ends_with("(manual)")),
+        style,
+        automatic: !kind.ends_with("(manual)"),
         max_overhang_angle_deg: max_overhang_angle(settings),
         top_z_distance: length("support_top_z_distance", defaults.top_z_distance)?,
         bottom_z_distance: length("support_bottom_z_distance", defaults.bottom_z_distance)?,
@@ -898,25 +913,18 @@ fn support_notes(settings: &Settings) -> Vec<String> {
     if number::<u8>(settings, "enable_support").is_none_or(|value| value == 0) {
         return Vec::new();
     }
-    let kind = settings.first("support_type").map_or("", str::trim);
-    let mut notes = Vec::new();
-    if kind.starts_with("tree") {
-        notes.push(format!(
-            "support_type {kind:?} is not supported yet; using normal supports"
-        ));
-    }
-    for key in ["support_base_pattern", "support_interface_pattern"] {
-        if let Some(name) = settings
-            .first(key)
-            .filter(|name| support_pattern(name).is_none())
-        {
-            notes.push(format!(
+    ["support_base_pattern", "support_interface_pattern"]
+        .into_iter()
+        .filter_map(|key| {
+            let name = settings
+                .first(key)
+                .filter(|name| support_pattern(name).is_none())?;
+            Some(format!(
                 "{key} {:?} is not supported yet; using rectilinear",
                 name.trim()
-            ));
-        }
-    }
-    notes
+            ))
+        })
+        .collect()
 }
 
 /// A raft's layers, the gap between it and the object, and its lines.
@@ -1998,6 +2006,8 @@ mod tests {
             ("support_base_pattern_spacing", "2"),
             ("support_interface_pattern", "rectilinear_interlaced"),
             ("support_angle", "30"),
+            ("tree_support_branch_angle", "35"),
+            ("tree_support_branch_distance", "4"),
         ] {
             settings.insert(key, SettingValue::Single(value.into()));
         }
@@ -2022,10 +2032,13 @@ mod tests {
         assert_eq!(support.base.spacing, mm(2.0));
         assert!(support.interface.alternate);
         assert!((support.interface.angle_deg - 120.0).abs() < 1e-12);
-        assert_eq!(
-            support_notes(&settings),
-            ["support_type \"tree(auto)\" is not supported yet; using normal supports"]
-        );
+        let SupportStyle::Tree(tree) = support.style else {
+            panic!("tree supports, not {:?}", support.style);
+        };
+        assert!((tree.branch_angle_deg - 35.0).abs() < 1e-12);
+        assert_eq!(tree.branch_distance, mm(4.0));
+        assert_eq!(tree.tip_diameter, TreeSettings::default().tip_diameter);
+        assert_eq!(support_notes(&settings), Vec::<String>::new());
         settings.insert(
             "support_type",
             SettingValue::Single("normal(manual)".into()),
@@ -2034,7 +2047,7 @@ mod tests {
             .expect("valid")
             .expect("supports on");
         assert!(!manual.automatic);
-        assert_eq!(support_notes(&settings), Vec::<String>::new());
+        assert_eq!(manual.style, SupportStyle::Normal);
     }
 
     /// The 6 mm tetrahedron flipped point down: its sloping face leans
