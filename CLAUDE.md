@@ -41,6 +41,7 @@ shared doc: https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt. Tick items there 
 - [ ] Phase 4: support painting (needs per-triangle paint data from 3MF)
 - [x] Phase 5: path ordering (nearest neighbour then 2-opt), streaming G-code writer,
       per-feature speeds
-- [ ] Phase 5: retraction, wipe, z-hop; acceleration and pressure advance; cooling;
+- [x] Phase 5: retraction, wipe, z-hop
+- [ ] Phase 5: avoid crossing perimeters; acceleration and pressure advance; cooling;
       flavours and start/end templates; arcs; time estimate; thumbnails
 - [x] Simplify slice outlines (Douglas-Peucker at the project's `resolution`)

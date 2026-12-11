@@ -8,6 +8,29 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Retraction, wipe and z-hop between lines (`RetractionSettings`, `ZHop`):
+  - **When:** travels of at least the minimum length retract, and so does
+    every layer change if `retract_when_changing_layer` is set.
+  - **Wipe:** the nozzle wipes back along the line it just printed. Part
+    of the retraction happens before the wipe and the rest during it.
+  - **Lift:** the nozzle lifts straight up, or up a ramp at the travel
+    slope at the start of the move, then lowers and pushes the filament
+    back, plus any restart extra.
+  - **Layer changes:** the move to the new layer's height happens during
+    that lift.
+  - **Settings read:** `retraction_length`, `retraction_speed`,
+    `deretraction_speed`, `retraction_minimum_travel`,
+    `retract_when_changing_layer`, `retract_restart_extra`, `z_hop`,
+    `z_hop_types`, `retract_lift_above`, `retract_lift_below`,
+    `travel_slope`, `travel_speed_z` (else `machine_max_speed_z`),
+    `wipe`, `wipe_distance`, `retract_before_wipe` and `wipe_speed`. A
+    filament's own `filament_*` value wins unless it is `nil`.
+  - **Not supported yet, noted when set:** spiral and auto lifts (a
+    sloped lift is used), `retract_lift_enforce`,
+    `reduce_infill_retraction` and firmware retraction.
+  - **Speed:** writing 300 layers now takes 49 ms, up from 40 ms, since
+    the benchmark now writes retractions too.
+
 - G-code output, in a new `layerforge-gcode` crate:
   - **Ordering:** `order_pieces` orders pieces by nearest neighbour, then
     improves the order with 2-opt for up to 400 pieces. Reversible pieces

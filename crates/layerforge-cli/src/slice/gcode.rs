@@ -10,7 +10,7 @@ use anyhow::Result;
 use layerforge_core::{Coord, Layer, Point2, Settings};
 use layerforge_gcode::{
     Extrusion, FeatureSpeeds, GcodeSettings, GcodeSummary, LayerContent, ObjectLayer, PlannedLayer,
-    WallOrder, plan_layer, write_gcode,
+    RetractionSettings, WallOrder, ZHop, plan_layer, write_gcode,
 };
 
 /// Everything printed at one height, and how thick that layer is.
@@ -126,9 +126,31 @@ fn wall_order(settings: &Settings) -> WallOrder {
 ///
 /// One line per setting, and one for what is not written yet.
 pub fn gcode_notes(settings: &Settings) -> Vec<String> {
-    let mut notes = vec![
-        "start and end G-code, retraction, cooling and temperatures are not written yet".to_owned(),
-    ];
+    let mut notes =
+        vec!["start and end G-code, cooling and temperatures are not written yet".to_owned()];
+    if let Some(kind @ ("Spiral Lift" | "Auto Lift")) = retraction_value(settings, "z_hop_types") {
+        notes.push(format!(
+            "z_hop_types {kind:?} is not supported yet; using a sloped lift"
+        ));
+    }
+    if retraction_value(settings, "retract_lift_enforce")
+        .is_some_and(|surfaces| surfaces != "All Surfaces")
+    {
+        notes.push(
+            "retract_lift_enforce is not supported yet; lifting over all surfaces".to_owned(),
+        );
+    }
+    if number::<u8>(settings, "reduce_infill_retraction").is_some_and(|value| value != 0) {
+        notes.push(
+            "reduce_infill_retraction is not supported yet; retracting on every long travel"
+                .to_owned(),
+        );
+    }
+    if number::<u8>(settings, "use_firmware_retraction").is_some_and(|value| value != 0) {
+        notes.push(
+            "use_firmware_retraction is not supported yet; retracting with E moves".to_owned(),
+        );
+    }
     if settings
         .first("wall_sequence")
         .is_some_and(|order| order.trim() == "inner-outer-inner wall")
@@ -141,8 +163,9 @@ pub fn gcode_notes(settings: &Settings) -> Vec<String> {
     notes
 }
 
-/// Filament and speeds from `filament_diameter`, `filament_flow_ratio` and
-/// the `*_speed` settings, each defaulting to Creality's.
+/// Filament, speeds and retraction from `filament_diameter`,
+/// `filament_flow_ratio`, the `*_speed` settings and the retraction
+/// settings, each defaulting to Creality's.
 fn gcode_settings(settings: &Settings) -> GcodeSettings {
     let defaults = GcodeSettings::default();
     let speed = defaults.speeds;
@@ -164,6 +187,80 @@ fn gcode_settings(settings: &Settings) -> GcodeSettings {
             first_layer: read("initial_layer_speed", speed.first_layer),
             travel: read("travel_speed", speed.travel),
         },
+        retraction: retraction_settings(settings, read("travel_speed", speed.travel)),
+    }
+}
+
+/// A retraction setting: the filament's own (`filament_<key>`) unless it
+/// is `nil`, else the printer's.
+fn retraction_value<'a>(settings: &'a Settings, key: &str) -> Option<&'a str> {
+    settings
+        .first(&format!("filament_{key}"))
+        .map(str::trim)
+        .filter(|value| *value != "nil")
+        .or_else(|| settings.first(key).map(str::trim))
+}
+
+/// A percentage such as `70%` as a number of percent.
+fn percent(value: &str) -> Option<f64> {
+    value.strip_suffix('%')?.trim().parse().ok()
+}
+
+/// Retraction, wipe and lift from Creality's settings, filament values
+/// over printer ones. A wipe speed in percent is of `travel_speed`; a
+/// lift speed of zero is the printer's fastest Z speed.
+fn retraction_settings(settings: &Settings, travel_speed: f64) -> RetractionSettings {
+    let defaults = RetractionSettings::default();
+    let read = |key, default: f64| {
+        retraction_value(settings, key)
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default)
+    };
+    let flag = |key, default: bool| {
+        retraction_value(settings, key)
+            .and_then(|value| value.parse::<u8>().ok())
+            .map_or(default, |value| value != 0)
+    };
+    let speed = read("retraction_speed", defaults.speed);
+    let wipe_speed = settings
+        .first("wipe_speed")
+        .map(str::trim)
+        .and_then(|value| {
+            percent(value)
+                .map(|share| travel_speed * share / 100.0)
+                .or_else(|| value.parse().ok())
+        });
+    let lift_speed = ["travel_speed_z", "machine_max_speed_z"]
+        .into_iter()
+        .filter_map(|key| number::<f64>(settings, key))
+        .find(|&speed| speed > 0.0)
+        .unwrap_or(defaults.lift_speed);
+    RetractionSettings {
+        length: read("retraction_length", defaults.length),
+        speed,
+        // Zero means as fast as retracting.
+        deretraction_speed: Some(read("deretraction_speed", 0.0))
+            .filter(|&value| value > 0.0)
+            .unwrap_or(speed),
+        minimum_travel: read("retraction_minimum_travel", defaults.minimum_travel),
+        on_layer_change: flag("retract_when_changing_layer", defaults.on_layer_change),
+        restart_extra: read("retract_restart_extra", defaults.restart_extra),
+        lift: read("z_hop", defaults.lift),
+        lift_type: match retraction_value(settings, "z_hop_types") {
+            Some("Normal Lift") => ZHop::Normal,
+            Some(_) => ZHop::Slope,
+            None => defaults.lift_type,
+        },
+        lift_above: read("retract_lift_above", defaults.lift_above),
+        lift_below: read("retract_lift_below", defaults.lift_below),
+        lift_slope_deg: number(settings, "travel_slope").unwrap_or(defaults.lift_slope_deg),
+        lift_speed,
+        wipe: flag("wipe", defaults.wipe),
+        wipe_distance: read("wipe_distance", defaults.wipe_distance),
+        retract_before_wipe: retraction_value(settings, "retract_before_wipe")
+            .and_then(percent)
+            .map_or(defaults.retract_before_wipe, |share| share / 100.0),
+        wipe_speed: wipe_speed.unwrap_or(defaults.wipe_speed),
     }
 }
 
@@ -180,6 +277,15 @@ mod tests {
             ("filament_diameter", "2.85"),
             ("outer_wall_speed", "120"),
             ("wall_sequence", "outer wall/inner wall"),
+            ("retraction_length", "0.8"),
+            ("filament_retraction_length", "1.2"),
+            ("filament_wipe_distance", "nil"),
+            ("wipe_distance", "2"),
+            ("wipe_speed", "50%"),
+            ("retract_before_wipe", "40%"),
+            ("z_hop_types", "Normal Lift"),
+            ("travel_speed_z", "0"),
+            ("machine_max_speed_z", "12"),
         ] {
             settings.insert(key, SettingValue::Single(value.into()));
         }
@@ -190,6 +296,14 @@ mod tests {
         assert!((gcode.speeds.outer_wall - 120.0).abs() < 1e-12);
         assert!((gcode.speeds.travel - 500.0).abs() < 1e-12);
         assert_eq!(wall_order(&settings), WallOrder::OuterFirst);
+        let retraction = gcode.retraction;
+        // The filament's length wins; its `nil` wipe distance does not.
+        assert!((retraction.length - 1.2).abs() < 1e-12);
+        assert!((retraction.wipe_distance - 2.0).abs() < 1e-12);
+        assert!((retraction.wipe_speed - 250.0).abs() < 1e-12);
+        assert!((retraction.retract_before_wipe - 0.4).abs() < 1e-12);
+        assert_eq!(retraction.lift_type, ZHop::Normal);
+        assert!((retraction.lift_speed - 12.0).abs() < 1e-12);
         assert_eq!(gcode_notes(&settings).len(), 1);
     }
 }

@@ -4,14 +4,18 @@
 //! [`plan_layer`] puts a layer's skirt, brims, supports, walls and infill
 //! in printing order, keeping travel short with [`order_pieces`].
 //! [`write_gcode`] then writes the planned layers out, formatting batches
-//! of layers in parallel and streaming them through a buffer.
+//! of layers in parallel and streaming them through a buffer, and
+//! retracting, wiping and lifting the nozzle between lines as
+//! [`RetractionSettings`] say.
 
 mod error;
 mod order;
 mod plan;
+mod travel;
 mod writer;
 
 pub use error::GcodeError;
 pub use order::{Piece, Visit, order_pieces};
 pub use plan::{Extrusion, Feature, LayerContent, ObjectLayer, WallOrder, plan_layer};
+pub use travel::{RetractionSettings, ZHop};
 pub use writer::{FeatureSpeeds, GcodeSettings, GcodeSummary, PlannedLayer, write_gcode};
