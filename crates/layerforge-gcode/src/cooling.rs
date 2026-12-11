@@ -170,6 +170,8 @@ mod tests {
             width: mm(0.4),
             widths: Vec::new(),
             height: mm(0.2),
+            heights: Vec::new(),
+            lowered: Vec::new(),
             feature,
             flow_ratio: 1.0,
         }

@@ -14,6 +14,7 @@ use layerforge_core::{Coord, Point2, Polygon};
 use layerforge_path::{ExtrusionPath, InfillRole, VariableWidthLine, Walls};
 
 use crate::order::{Piece, Visit, order_pieces};
+use crate::scarf::{ScarfSettings, scarf};
 
 /// Farthest, in coordinate units (2 mm), a line may start from the start
 /// or end of the line before it and still continue its run.
@@ -113,8 +114,14 @@ pub struct Extrusion {
     /// The bead's width at each point, changing evenly between them, or
     /// empty for `width` throughout.
     pub widths: Vec<Coord>,
-    /// The bead's height.
+    /// The bead's height where `heights` is empty: the layer's.
     pub height: Coord,
+    /// The bead's height at each point, changing evenly between them, or
+    /// empty for `height` throughout; set by scarf seams.
+    pub heights: Vec<Coord>,
+    /// How far below the layer's top the nozzle is at each point, or empty
+    /// for at the top throughout; set by scarf seams.
+    pub lowered: Vec<Coord>,
     /// What it prints.
     pub feature: Feature,
     /// Fraction of the bead's full amount of plastic laid: 1 except for
@@ -148,10 +155,22 @@ impl Extrusion {
         self.widths.get(index).copied().unwrap_or(self.width)
     }
 
+    /// The bead's height at point `index`.
+    pub(crate) fn height_at(&self, index: usize) -> Coord {
+        self.heights.get(index).copied().unwrap_or(self.height)
+    }
+
+    /// How far below the layer's top the nozzle is at point `index`.
+    pub(crate) fn lowered_at(&self, index: usize) -> Coord {
+        self.lowered.get(index).copied().unwrap_or_default()
+    }
+
     /// The same line printed from its end to its start.
     fn reversed(mut self) -> Self {
         self.points.reverse();
         self.widths.reverse();
+        self.heights.reverse();
+        self.lowered.reverse();
         self
     }
 
@@ -162,6 +181,8 @@ impl Extrusion {
             width: path.flow.width(),
             widths: Vec::new(),
             height: path.flow.height(),
+            heights: Vec::new(),
+            lowered: Vec::new(),
             feature: Feature::of(path.role),
             flow_ratio: path.flow_ratio,
         }
@@ -174,6 +195,8 @@ impl Extrusion {
             width: line.widths.first().copied().unwrap_or_default(),
             widths: line.widths.clone(),
             height,
+            heights: Vec::new(),
+            lowered: Vec::new(),
             feature,
             flow_ratio: 1.0,
         }
@@ -205,6 +228,8 @@ pub struct ObjectLayer<'a> {
     pub height: Coord,
     /// Which walls print first.
     pub wall_order: WallOrder,
+    /// Scarf seams on wall loops, if any.
+    pub scarf: Option<ScarfSettings>,
 }
 
 /// Everything printed on one layer.
@@ -395,9 +420,17 @@ fn islands(object: &ObjectLayer) -> (Vec<Island>, Island) {
             width: wall.flow.width(),
             widths,
             height: wall.flow.height(),
+            heights: Vec::new(),
+            lowered: Vec::new(),
             feature: Feature::wall(wall.depth),
             flow_ratio: 1.0,
         };
+        let hole = wall.path.signed_area_mm2() < 0.0;
+        let extrusion = object
+            .scarf
+            .filter(|settings| settings.applies(wall.depth, hole))
+            .and_then(|settings| scarf(&extrusion, &settings))
+            .unwrap_or(extrusion);
         home(&mut islands, &mut loose, first)
             .walls
             .push((wall.depth, false, extrusion));
@@ -624,6 +657,7 @@ mod tests {
                 support: &[],
                 height: mm(0.2),
                 wall_order,
+                scarf: None,
             }],
         }
     }

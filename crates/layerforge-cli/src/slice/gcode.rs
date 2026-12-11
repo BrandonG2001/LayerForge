@@ -13,8 +13,8 @@ use layerforge_core::{
 use layerforge_gcode::{
     CoolingSettings, DetourLimit, Extrusion, Flavor, GcodeSettings, GcodeSummary, GcodeTemplates,
     LayerContent, MachineLimits, MotionSettings, ObjectLayer, PerFeature, PlannedLayer,
-    RetractionSettings, Temperatures, Thumbnail, ThumbnailFormat, WallOrder, ZHop, fill_template,
-    placeholders, plan_layer, render_thumbnail, write_gcode,
+    RetractionSettings, ScarfSettings, Temperatures, Thumbnail, ThumbnailFormat, WallOrder, ZHop,
+    fill_template, placeholders, plan_layer, render_thumbnail, write_gcode,
 };
 
 /// Everything printed at one height, and how thick that layer is.
@@ -62,6 +62,7 @@ pub fn write_plate_gcode(
             level(&mut levels, first).adhesion.push(&object.brim.loops);
         }
         let wall_order = wall_order(&object.settings);
+        let scarf = scarf_settings(&object.settings);
         for (index, ((layer, walls), infill)) in object
             .layers
             .iter()
@@ -78,6 +79,7 @@ pub fn write_plate_gcode(
                     .map_or(&[], |support| support.paths.as_slice()),
                 height: layer.height(),
                 wall_order,
+                scarf,
             });
         }
     }
@@ -112,6 +114,43 @@ pub fn write_plate_gcode(
     let mut gcode = gcode_settings(settings, layers.len());
     gcode.thumbnails = thumbnails(model)?;
     Ok(write_gcode(out, &layers, &gcode)?)
+}
+
+/// Scarf seams from `seam_slope_type` (`external` for loops round the
+/// part, `all` for holes too), `seam_slope_min_length` or
+/// `seam_slope_entire_loop`, `seam_slope_steps`, `seam_slope_start_height`
+/// (in mm, or percent of `layer_height`), `seam_slope_inner_walls`, and
+/// with `seam_slope_conditional` on, `scarf_angle_threshold`.
+fn scarf_settings(settings: &Settings) -> Option<ScarfSettings> {
+    let holes = match settings.first("seam_slope_type").map(str::trim) {
+        Some("external") => false,
+        Some("all") => true,
+        _ => return None,
+    };
+    let defaults = ScarfSettings::default();
+    let layer_height = number(settings, "layer_height").unwrap_or(0.2_f64);
+    let start_height = settings
+        .first("seam_slope_start_height")
+        .map(str::trim)
+        .and_then(|value| {
+            percent(value)
+                .map(|share| share / 100.0)
+                .or_else(|| value.parse::<f64>().ok().map(|mm| mm / layer_height))
+        })
+        .unwrap_or(defaults.start_height);
+    Some(ScarfSettings {
+        length: if flag(settings, "seam_slope_entire_loop") {
+            None
+        } else {
+            Some(number(settings, "seam_slope_min_length").unwrap_or(20.0))
+        },
+        steps: number(settings, "seam_slope_steps").unwrap_or(defaults.steps),
+        start_height,
+        holes,
+        inner_walls: flag(settings, "seam_slope_inner_walls"),
+        min_corner_deg: flag(settings, "seam_slope_conditional")
+            .then(|| number(settings, "scarf_angle_threshold").unwrap_or(155.0)),
+    })
 }
 
 /// Whether a 0/1 setting is on.
@@ -242,6 +281,15 @@ fn wall_order(settings: &Settings) -> WallOrder {
 /// One line per setting, and one for what is not written yet.
 pub fn gcode_notes(settings: &Settings) -> Vec<String> {
     let mut notes = Vec::new();
+    cooling_notes(settings, &mut notes);
+    template_notes(settings, &mut notes);
+    motion_notes(settings, &mut notes);
+    wall_notes(settings, &mut notes);
+    notes
+}
+
+/// Notes on the fans and slowing down.
+fn cooling_notes(settings: &Settings, notes: &mut Vec<String>) {
     let on = |key| number::<f64>(settings, key).is_some_and(|value| value > 0.0);
     if on("auxiliary_fan") && on("additional_cooling_fan_speed") {
         notes.push("the auxiliary fan is not controlled yet".to_owned());
@@ -255,6 +303,10 @@ pub fn gcode_notes(settings: &Settings) -> Vec<String> {
                 .to_owned(),
         );
     }
+}
+
+/// Notes on custom G-code placeholders and thumbnail formats.
+fn template_notes(settings: &Settings, notes: &mut Vec<String>) {
     let unknown: BTreeSet<String> = [
         "machine_start_gcode",
         "machine_end_gcode",
@@ -278,34 +330,6 @@ pub fn gcode_notes(settings: &Settings) -> Vec<String> {
             names.join(", ")
         ));
     }
-    if let Some(kind @ ("Spiral Lift" | "Auto Lift")) = retraction_value(settings, "z_hop_types") {
-        notes.push(format!(
-            "z_hop_types {kind:?} is not supported yet; using a sloped lift"
-        ));
-    }
-    if retraction_value(settings, "retract_lift_enforce")
-        .is_some_and(|surfaces| surfaces != "All Surfaces")
-    {
-        notes.push(
-            "retract_lift_enforce is not supported yet; lifting over all surfaces".to_owned(),
-        );
-    }
-    if number::<u8>(settings, "use_firmware_retraction").is_some_and(|value| value != 0) {
-        notes.push(
-            "use_firmware_retraction is not supported yet; retracting with E moves".to_owned(),
-        );
-    }
-    if number::<u8>(settings, "accel_to_decel_enable").is_some_and(|value| value != 0) {
-        notes.push("accel_to_decel is not written yet; the firmware's own is used".to_owned());
-    }
-    if number::<u8>(settings, "emit_machine_limits_to_gcode").is_some_and(|value| value != 0)
-        && settings.first("gcode_flavor").map(str::trim) != Some("klipper")
-    {
-        notes.push(
-            "emit_machine_limits_to_gcode is not supported yet; the firmware's limits are used"
-                .to_owned(),
-        );
-    }
     let unsupported: BTreeSet<String> = thumbnail_specs(settings)
         .into_iter()
         .map(|(_, _, format)| format)
@@ -318,6 +342,63 @@ pub fn gcode_notes(settings: &Settings) -> Vec<String> {
             names.join(", ")
         ));
     }
+}
+
+/// Notes on retraction, lifting, acceleration and machine limits.
+fn motion_notes(settings: &Settings, notes: &mut Vec<String>) {
+    if let Some(kind @ ("Spiral Lift" | "Auto Lift")) = retraction_value(settings, "z_hop_types") {
+        notes.push(format!(
+            "z_hop_types {kind:?} is not supported yet; using a sloped lift"
+        ));
+    }
+    if retraction_value(settings, "retract_lift_enforce")
+        .is_some_and(|surfaces| surfaces != "All Surfaces")
+    {
+        notes.push(
+            "retract_lift_enforce is not supported yet; lifting over all surfaces".to_owned(),
+        );
+    }
+    if flag(settings, "use_firmware_retraction") {
+        notes.push(
+            "use_firmware_retraction is not supported yet; retracting with E moves".to_owned(),
+        );
+    }
+    if flag(settings, "accel_to_decel_enable") {
+        notes.push("accel_to_decel is not written yet; the firmware's own is used".to_owned());
+    }
+    if flag(settings, "emit_machine_limits_to_gcode")
+        && settings.first("gcode_flavor").map(str::trim) != Some("klipper")
+    {
+        notes.push(
+            "emit_machine_limits_to_gcode is not supported yet; the firmware's limits are used"
+                .to_owned(),
+        );
+    }
+}
+
+/// Notes on wall order and scarf seams.
+fn wall_notes(settings: &Settings, notes: &mut Vec<String>) {
+    if scarf_settings(settings).is_some() {
+        if settings
+            .first("scarf_joint_speed")
+            .is_some_and(|speed| speed.trim() != "100%")
+        {
+            notes.push(
+                "scarf_joint_speed is not supported yet; scarfs print at wall speed".to_owned(),
+            );
+        }
+        if number::<f64>(settings, "scarf_joint_flow_ratio")
+            .is_some_and(|ratio| (ratio - 1.0).abs() > 1e-9)
+        {
+            notes.push(
+                "scarf_joint_flow_ratio is not supported yet; scarfs feed as walls".to_owned(),
+            );
+        }
+        notes.push(
+            "scarf_overhang_threshold is not supported yet; overhanging walls get scarfs too"
+                .to_owned(),
+        );
+    }
     if settings
         .first("wall_sequence")
         .is_some_and(|order| order.trim() == "inner-outer-inner wall")
@@ -327,7 +408,6 @@ pub fn gcode_notes(settings: &Settings) -> Vec<String> {
                 .to_owned(),
         );
     }
-    notes
 }
 
 /// Filament, speeds, retraction, firmware, temperatures and custom G-code
@@ -740,6 +820,51 @@ mod tests {
         assert_eq!(gcode.arc_tolerance, Some(0.02));
         assert_eq!(gcode_settings(&Settings::default(), 1).arc_tolerance, None);
         assert_eq!(gcode_notes(&settings), Vec::<String>::new());
+    }
+
+    #[test]
+    fn scarf_settings_come_from_the_project() {
+        let read = |pairs: &[(&str, &str)]| {
+            let mut settings = Settings::default();
+            for &(key, value) in pairs {
+                settings.insert(key, SettingValue::Single(value.into()));
+            }
+            scarf_settings(&settings)
+        };
+
+        assert_eq!(read(&[("seam_slope_type", "none")]), None);
+        let external = read(&[
+            ("seam_slope_type", "external"),
+            ("seam_slope_min_length", "12"),
+            ("seam_slope_steps", "6"),
+            ("seam_slope_start_height", "0.1"),
+            ("layer_height", "0.2"),
+            ("seam_slope_conditional", "1"),
+            ("scarf_angle_threshold", "150"),
+        ])
+        .expect("scarfed");
+        let all = read(&[
+            ("seam_slope_type", "all"),
+            ("seam_slope_entire_loop", "1"),
+            ("seam_slope_start_height", "25%"),
+            ("seam_slope_inner_walls", "1"),
+        ])
+        .expect("scarfed");
+
+        assert_eq!(
+            external,
+            ScarfSettings {
+                length: Some(12.0),
+                steps: 6,
+                start_height: 0.5,
+                holes: false,
+                inner_walls: false,
+                min_corner_deg: Some(150.0),
+            }
+        );
+        assert_eq!(all.length, None);
+        assert!(all.holes && all.inner_walls);
+        assert!((all.start_height - 0.25).abs() < 1e-12);
     }
 
     #[test]

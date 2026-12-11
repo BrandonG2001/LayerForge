@@ -342,6 +342,8 @@ impl GcodeSummary {
 ///     width: mm(0.4),
 ///     widths: Vec::new(),
 ///     height: mm(0.2),
+///     heights: Vec::new(),
+///     lowered: Vec::new(),
 ///     feature: Feature::Skirt,
 ///     flow_ratio: 1.0,
 /// };
@@ -931,7 +933,6 @@ impl Head<'_> {
             (full_speed * self.cooling.speed_factor)
                 .max(cooling.slow_down_min_speed.min(full_speed))
         };
-        let height = line.height.to_mm();
         let points = &line.points;
         // Length and filament of the segment from point `index` to the
         // next.
@@ -941,14 +942,37 @@ impl Head<'_> {
                 line.width_at(index).to_mm(),
                 line.width_at(index + 1).to_mm(),
             );
-            let feed = bead_area(width, height) * distance * line.flow_ratio * feed_per_volume;
+            // A scarf's thinner bead lays its share of the full one, so the
+            // ramp and the pass over it add up to one layer exactly.
+            let full = line.height.to_mm();
+            let share = if full > 0.0 {
+                f64::midpoint(
+                    line.height_at(index).to_mm(),
+                    line.height_at(index + 1).to_mm(),
+                ) / full
+            } else {
+                1.0
+            };
+            let feed =
+                bead_area(width, full) * share * distance * line.flow_ratio * feed_per_volume;
             (distance, feed)
         };
+        // A scarf's ramp moves the nozzle up and down as it goes, starting
+        // below the layer's top.
+        let sloped = !line.lowered.is_empty();
+        // `move` copies the layer's height into the closure, so it does
+        // not hold on to `self`, which the moves below change.
+        let top = self.z;
+        let nozzle_z = move |index: usize| top - line.lowered_at(index).to_mm();
+        if sloped && line.lowered_at(0) > Coord::default() {
+            self.emit("G1", None, Some(nozzle_z(0)), None, speed);
+        }
         let last = points.len().saturating_sub(1);
         let mut start = 0;
         while start < last {
             let arc = settings
                 .arc_tolerance
+                .filter(|_| !sloped && line.heights.is_empty())
                 .and_then(|tolerance| fit_arc(points, start, tolerance));
             let end = arc.map_or(start + 1, |arc| arc.end);
             let (distance, feed) = (start..end)
@@ -959,9 +983,12 @@ impl Head<'_> {
             if distance > 0.0 {
                 self.totals.extruded_mm += distance;
                 self.totals.filament_mm += feed;
-                match arc {
-                    Some(arc) => self.emit_arc(&points[start..=end], arc, feed, speed),
-                    None => self.emit("G1", Some(points[end]), None, Some(feed), speed),
+                if let Some(arc) = arc {
+                    self.emit_arc(&points[start..=end], arc, feed, speed);
+                } else {
+                    // Z only where a scarf's ramp changes it.
+                    let z = (line.lowered_at(start) != line.lowered_at(end)).then(|| nozzle_z(end));
+                    self.emit("G1", Some(points[end]), z, Some(feed), speed);
                 }
             }
             start = end;
@@ -972,7 +999,7 @@ impl Head<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DetourLimit, MachineLimits};
+    use crate::{DetourLimit, MachineLimits, ScarfSettings};
 
     fn mm(value: f64) -> Coord {
         Coord::from_mm(value).expect("in range")
@@ -988,6 +1015,8 @@ mod tests {
             width: mm(0.4),
             widths: Vec::new(),
             height: mm(0.2),
+            heights: Vec::new(),
+            lowered: Vec::new(),
             feature,
             flow_ratio: 1.0,
         }
@@ -1492,6 +1521,41 @@ mod tests {
         assert_eq!(always.matches("G1 E-0.80000").count(), 3);
         assert_eq!(reduced.matches("G1 E-0.80000").count(), 1);
         assert!(reduced.contains("G1 E-0.80000 F1800\nG0 X5.000 Y15.000"));
+    }
+
+    #[test]
+    fn scarfed_loops_slope_in_and_feed_one_layer() {
+        let square = line(
+            vec![
+                at(0.0, 0.0),
+                at(10.0, 0.0),
+                at(10.0, 10.0),
+                at(0.0, 10.0),
+                at(0.0, 0.0),
+            ],
+            Feature::OuterWall,
+        );
+        let settings = ScarfSettings {
+            length: Some(15.0),
+            steps: 3,
+            ..ScarfSettings::default()
+        };
+        let sloped = crate::scarf::scarf(&square, &settings).expect("scarfed");
+        let plain = [layer(0.2, Vec::new()), layer(0.4, vec![square])];
+        let scarfed = [layer(0.2, Vec::new()), layer(0.4, vec![sloped])];
+
+        let (_, plain_totals) = gcode(&plain);
+        let (text, totals) = gcode(&scarfed);
+
+        // Down to the layer below, then up the ramp a third of the layer
+        // at a time.
+        assert!(
+            text.contains("G1 Z0.200 F12000\nG1 X5.000 Y0.000 Z0.267 E"),
+            "{text}"
+        );
+        assert!(text.contains("G1 X10.000 Y5.000 Z0.400 E"));
+        assert_eq!(text.matches("Z0.400 E").count(), 1);
+        assert!((totals.filament_mm - plain_totals.filament_mm).abs() < 1e-9);
     }
 
     #[test]

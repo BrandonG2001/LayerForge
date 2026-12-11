@@ -103,6 +103,7 @@ fn bench_gcode(criterion: &mut Criterion) {
         support: &[],
         height: mm(0.2),
         wall_order: WallOrder::InnerFirst,
+        scarf: None,
     };
     let content = LayerContent {
         adhesion: Vec::new(),
