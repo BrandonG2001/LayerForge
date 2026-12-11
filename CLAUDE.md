@@ -44,6 +44,7 @@ shared doc: https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt. Tick items there 
 - [x] Phase 5: retraction, wipe, z-hop
 - [x] Phase 5: Klipper and Marlin flavours, start/end/layer-change templates, temperatures
 - [x] Phase 5: cooling and fan control by layer time
-- [ ] Phase 5: avoid crossing perimeters; acceleration and pressure advance; arcs;
-      time estimate; thumbnails
+- [x] Phase 5: per-feature acceleration and jerk, pressure advance, time and filament
+      estimate
+- [ ] Phase 5: avoid crossing perimeters; arcs; thumbnails
 - [x] Simplify slice outlines (Douglas-Peucker at the project's `resolution`)

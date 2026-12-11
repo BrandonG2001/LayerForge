@@ -9,9 +9,9 @@ use super::{SlicedPlate, number};
 use anyhow::Result;
 use layerforge_core::{Coord, Layer, Point2, SettingValue, Settings};
 use layerforge_gcode::{
-    CoolingSettings, Extrusion, FeatureSpeeds, Flavor, GcodeSettings, GcodeSummary, GcodeTemplates,
-    LayerContent, ObjectLayer, PlannedLayer, RetractionSettings, Temperatures, WallOrder, ZHop,
-    fill_template, placeholders, plan_layer, write_gcode,
+    CoolingSettings, Extrusion, Flavor, GcodeSettings, GcodeSummary, GcodeTemplates, LayerContent,
+    MachineLimits, MotionSettings, ObjectLayer, PerFeature, PlannedLayer, RetractionSettings,
+    Temperatures, WallOrder, ZHop, fill_template, placeholders, plan_layer, write_gcode,
 };
 
 /// Everything printed at one height, and how thick that layer is.
@@ -188,6 +188,17 @@ pub fn gcode_notes(settings: &Settings) -> Vec<String> {
             "use_firmware_retraction is not supported yet; retracting with E moves".to_owned(),
         );
     }
+    if number::<u8>(settings, "accel_to_decel_enable").is_some_and(|value| value != 0) {
+        notes.push("accel_to_decel is not written yet; the firmware's own is used".to_owned());
+    }
+    if number::<u8>(settings, "emit_machine_limits_to_gcode").is_some_and(|value| value != 0)
+        && settings.first("gcode_flavor").map(str::trim) != Some("klipper")
+    {
+        notes.push(
+            "emit_machine_limits_to_gcode is not supported yet; the firmware's limits are used"
+                .to_owned(),
+        );
+    }
     if settings
         .first("wall_sequence")
         .is_some_and(|order| order.trim() == "inner-outer-inner wall")
@@ -210,7 +221,8 @@ fn gcode_settings(settings: &Settings, layer_count: usize) -> GcodeSettings {
     GcodeSettings {
         filament_diameter: read("filament_diameter", defaults.filament_diameter),
         extrusion_multiplier: read("filament_flow_ratio", defaults.extrusion_multiplier),
-        speeds: FeatureSpeeds {
+        filament_density: read("filament_density", defaults.filament_density),
+        speeds: PerFeature {
             outer_wall: read("outer_wall_speed", speed.outer_wall),
             inner_wall: read("inner_wall_speed", speed.inner_wall),
             gap_fill: read("gap_infill_speed", speed.gap_fill),
@@ -226,6 +238,7 @@ fn gcode_settings(settings: &Settings, layer_count: usize) -> GcodeSettings {
         },
         retraction: retraction_settings(settings, read("travel_speed", speed.travel)),
         cooling: cooling_settings(settings),
+        motion: motion_settings(settings),
         flavor: match settings.first("gcode_flavor").map(str::trim) {
             Some("klipper") => Flavor::Klipper,
             _ => Flavor::Marlin,
@@ -262,6 +275,83 @@ fn cooling_settings(settings: &Settings) -> CoolingSettings {
         slow_down_layer_time: read("slow_down_layer_time", defaults.slow_down_layer_time),
         slow_down_min_speed: read("slow_down_min_speed", defaults.slow_down_min_speed),
         keep_outer_wall_speed: flag("dont_slow_down_outer_wall", defaults.keep_outer_wall_speed),
+    }
+}
+
+/// Acceleration and jerk per feature, pressure advance and the printer's
+/// limits from Creality's settings.
+///
+/// Accelerations are written only when `default_acceleration` is set, and
+/// jerks only when `default_jerk` is; a feature's value of zero is the
+/// default. Accelerations in percent are of `default_acceleration`, except
+/// the bridge's, which is of the outer wall's. Infill's jerk is used for
+/// sparse and solid infill. The limits are the lower of the X and Y axes'.
+fn motion_settings(settings: &Settings) -> MotionSettings {
+    let positive = |key: &str| number::<f64>(settings, key).filter(|&value| value > 0.0);
+    // A feature's value: a number, a share of `base` in percent, or the
+    // default when missing or zero.
+    let value = |key: &str, base: f64, default: f64| {
+        settings
+            .first(key)
+            .map(str::trim)
+            .and_then(|text| {
+                percent(text)
+                    .map(|share| base * share / 100.0)
+                    .or_else(|| text.parse().ok())
+            })
+            .filter(|&value: &f64| value > 0.0)
+            .unwrap_or(default)
+    };
+    let accelerations = positive("default_acceleration").map(|default| {
+        let read = |key| value(key, default, default);
+        let outer_wall = read("outer_wall_acceleration");
+        PerFeature {
+            outer_wall,
+            inner_wall: read("inner_wall_acceleration"),
+            sparse: read("sparse_infill_acceleration"),
+            internal_solid: read("internal_solid_infill_acceleration"),
+            top: read("top_surface_acceleration"),
+            bridge: value("bridge_acceleration", outer_wall, default),
+            first_layer: read("initial_layer_acceleration"),
+            travel: read("travel_acceleration"),
+            ..PerFeature::uniform(default)
+        }
+    });
+    let jerks = positive("default_jerk").map(|default| {
+        let read = |key| value(key, default, default);
+        let infill = read("infill_jerk");
+        PerFeature {
+            outer_wall: read("outer_wall_jerk"),
+            inner_wall: read("inner_wall_jerk"),
+            sparse: infill,
+            internal_solid: infill,
+            top: read("top_surface_jerk"),
+            first_layer: read("initial_layer_jerk"),
+            travel: read("travel_jerk"),
+            ..PerFeature::uniform(default)
+        }
+    });
+    let defaults = MachineLimits::default();
+    let axes = |x: &str, y: &str, default: f64| match (positive(x), positive(y)) {
+        (Some(x), Some(y)) => x.min(y),
+        (Some(one), None) | (None, Some(one)) => one,
+        (None, None) => default,
+    };
+    MotionSettings {
+        accelerations,
+        jerks,
+        pressure_advance: number::<u8>(settings, "enable_pressure_advance")
+            .filter(|&on| on != 0)
+            .and_then(|_| number(settings, "pressure_advance")),
+        limits: MachineLimits {
+            acceleration: axes(
+                "machine_max_acceleration_x",
+                "machine_max_acceleration_y",
+                defaults.acceleration,
+            ),
+            speed: axes("machine_max_speed_x", "machine_max_speed_y", defaults.speed),
+            jerk: axes("machine_max_jerk_x", "machine_max_jerk_y", defaults.jerk),
+        },
     }
 }
 
@@ -516,5 +606,50 @@ mod tests {
         assert_eq!(cooling.support_interface_fan_speed, None);
         assert!(cooling.keep_outer_wall_speed);
         assert_eq!(gcode_notes(&settings), Vec::<String>::new());
+    }
+    #[test]
+    fn motion_settings_come_from_the_project() {
+        let mut settings = Settings::default();
+        for (key, value) in [
+            ("default_acceleration", "5000"),
+            ("outer_wall_acceleration", "2000"),
+            ("sparse_infill_acceleration", "80%"),
+            ("bridge_acceleration", "50%"),
+            ("initial_layer_acceleration", "500"),
+            ("travel_acceleration", "0"),
+            ("default_jerk", "12"),
+            ("outer_wall_jerk", "9"),
+            ("infill_jerk", "10"),
+            ("enable_pressure_advance", "1"),
+            ("pressure_advance", "0.048"),
+            ("machine_max_acceleration_x", "8000"),
+            ("machine_max_acceleration_y", "6000"),
+            ("machine_max_speed_x", "500"),
+        ] {
+            settings.insert(key, SettingValue::Single(value.into()));
+        }
+
+        let motion = motion_settings(&settings);
+
+        let accelerations = motion.accelerations.expect("default is set");
+        assert!((accelerations.outer_wall - 2000.0).abs() < 1e-12);
+        assert!((accelerations.sparse - 4000.0).abs() < 1e-12);
+        // The bridge's share is of the outer wall's.
+        assert!((accelerations.bridge - 1000.0).abs() < 1e-12);
+        assert!((accelerations.first_layer - 500.0).abs() < 1e-12);
+        // Zero is the default.
+        assert!((accelerations.travel - 5000.0).abs() < 1e-12);
+        let jerks = motion.jerks.expect("default is set");
+        assert!((jerks.outer_wall - 9.0).abs() < 1e-12);
+        assert!((jerks.internal_solid - 10.0).abs() < 1e-12);
+        assert!((jerks.travel - 12.0).abs() < 1e-12);
+        assert_eq!(motion.pressure_advance, Some(0.048));
+        assert!((motion.limits.acceleration - 6000.0).abs() < 1e-12);
+        assert!((motion.limits.speed - 500.0).abs() < 1e-12);
+        assert!((motion.limits.jerk - MachineLimits::default().jerk).abs() < 1e-12);
+        assert_eq!(
+            motion_settings(&Settings::default()),
+            MotionSettings::default()
+        );
     }
 }
