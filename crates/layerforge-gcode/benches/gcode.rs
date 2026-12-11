@@ -1,6 +1,7 @@
 //! Planning and writing 300 layers of 25 square islands, each with three
-//! walls and 40 infill lines: about 1,800 lines a layer; and drawing a
-//! thumbnail of an 80,000-triangle surface.
+//! walls and 40 infill lines: about 1,800 lines a layer, also with every
+//! island's walls half over unsupported area; and drawing a thumbnail of
+//! an 80,000-triangle surface.
 
 use std::hint::black_box;
 use std::io::sink;
@@ -94,6 +95,25 @@ fn islands(flow: Flow) -> (Walls, Vec<ExtrusionPath>) {
     (walls, infill)
 }
 
+/// Unsupported area: a stripe down the right half of each column of
+/// islands.
+fn stripes() -> Vec<ExPolygon> {
+    (0..5)
+        .map(|column| {
+            let x0 = 12.0 * f64::from(column) + 4.0;
+            ExPolygon {
+                contour: Polygon::new(vec![
+                    at(x0, -1.0),
+                    at(x0 + 6.0, -1.0),
+                    at(x0 + 6.0, 60.0),
+                    at(x0, 60.0),
+                ]),
+                holes: Vec::new(),
+            }
+        })
+        .collect()
+}
+
 fn bench_gcode(criterion: &mut Criterion) {
     let flow = Flow::new(mm(0.4), mm(0.2)).expect("valid");
     let (walls, infill) = islands(flow);
@@ -104,12 +124,21 @@ fn bench_gcode(criterion: &mut Criterion) {
         height: mm(0.2),
         wall_order: WallOrder::InnerFirst,
         scarf: None,
+        unsupported: &[],
     };
     let content = LayerContent {
         adhesion: Vec::new(),
         objects: vec![object],
     };
-    let plan = || -> Vec<PlannedLayer> {
+    let stripes = stripes();
+    let overhanging = LayerContent {
+        adhesion: Vec::new(),
+        objects: vec![ObjectLayer {
+            unsupported: &stripes,
+            ..object
+        }],
+    };
+    let plan_all = |content: &LayerContent| -> Vec<PlannedLayer> {
         (0..LAYERS)
             .into_par_iter()
             .map(|index| {
@@ -118,13 +147,14 @@ fn bench_gcode(criterion: &mut Criterion) {
                 PlannedLayer {
                     z,
                     height: mm(0.2),
-                    extrusions: plan_layer(black_box(&content), Point2::default()),
+                    extrusions: plan_layer(black_box(content), Point2::default()),
                     outer_walls: content.outer_walls(),
                     infill_areas: content.infill_areas(),
                 }
             })
             .collect()
     };
+    let plan = || plan_all(&content);
     let layers = plan();
     let dots: Vec<Piece> = infill
         .iter()
@@ -140,6 +170,9 @@ fn bench_gcode(criterion: &mut Criterion) {
         bencher.iter(|| order_pieces(black_box(&dots), Point2::default()));
     });
     group.bench_function("plan_300_layers", |bencher| bencher.iter(plan));
+    group.bench_function("plan_300_layers_with_overhangs", |bencher| {
+        bencher.iter(|| plan_all(&overhanging));
+    });
     group.bench_function("write_300_layers", |bencher| {
         bencher.iter(|| write_gcode(sink(), black_box(&layers), &GcodeSettings::default()));
     });

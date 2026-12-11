@@ -8,6 +8,16 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Overhanging walls get the overhang fan:
+  - **Where:** a wall overhangs where more than `overhang_fan_threshold`
+    of an outer wall's width (50% when not set) would hang past the layer
+    below (`unsupported_areas`, given as `ObjectLayer::unsupported`).
+  - **How:** wall lines are cut where they cross into that area, at the
+    crossing found by halving. The pieces over it are marked
+    `Extrusion::overhang`, labelled `;TYPE:Overhang wall` and cooled at
+    `overhang_fan_speed` (`CoolingSettings::overhang_fan_speed`).
+  - **Noted:** overhang speeds (`enable_overhang_speed`); overhanging
+    walls print at wall speed.
 - Slicing settings the slicer used to note as unsupported:
   - **`brim_type` "auto_brim"**: an object standing taller than three
     times its footprint's typical width (four times its area over its

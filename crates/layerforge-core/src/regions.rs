@@ -295,20 +295,70 @@ pub fn overhang_areas(
     if !(0.0..=90.0).contains(&angle) {
         return Err(CoreError::InvalidOverhangAngle { value_deg: angle });
     }
-    Ok((0..outline.len())
+    if angle >= 90.0 {
+        return Ok(vec![Vec::new(); outline.len()]);
+    }
+    let tan = angle.to_radians().tan();
+    let reach: Vec<Coord> = layers
+        .iter()
+        // Under a layer height times tan(90 deg), so in range.
+        .map(|layer| Coord::from_mm(layer.height().to_mm() * tan).unwrap_or_default())
+        .collect();
+    Ok(unsupported_areas(outline, &reach))
+}
+
+/// The parts of each layer more than `reach` past the layer below: what
+/// the layer below does not hold up. The first layer rests on the bed,
+/// so none of it is unsupported.
+///
+/// # Arguments
+///
+/// * `outline` - The area of each layer, bottom up.
+/// * `reach` - How far each layer may stick out past the one below and
+///   still be held up; negative to count lines whose edge is held up but
+///   whose middle is over air. Layers past its end are wholly held up.
+///
+/// # Returns
+///
+/// The unsupported area of each layer, in layer order.
+///
+/// # Examples
+///
+/// ```
+/// use layerforge_core::{Coord, Point2, Polygon, union, unsupported_areas};
+///
+/// let square = |side: f64| {
+///     let corner = |x, y| Point2::from_mm(x, y).expect("in range");
+///     union(&[Polygon::new(vec![
+///         corner(0.0, 0.0),
+///         corner(side, 0.0),
+///         corner(side, side),
+///         corner(0.0, side),
+///     ])])
+/// };
+/// let reach = Coord::from_mm(0.5)?;
+///
+/// let unsupported = unsupported_areas(&[square(4.0), square(10.0)], &[reach, reach]);
+///
+/// assert!(unsupported[0].is_empty());
+/// // All but the 4.5 mm square the layer below holds up.
+/// let area: f64 = unsupported[1].iter().map(|region| region.area_mm2()).sum();
+/// assert!((area - (100.0 - 4.5 * 4.5)).abs() < 1e-6);
+/// # Ok::<(), layerforge_core::CoreError>(())
+/// ```
+#[must_use]
+pub fn unsupported_areas(outline: &[Vec<ExPolygon>], reach: &[Coord]) -> Vec<Vec<ExPolygon>> {
+    // Each layer is compared with the one below on its own rayon thread.
+    (0..outline.len())
         .into_par_iter()
-        .map(|index| match (index.checked_sub(1), layers.get(index)) {
-            (Some(below), Some(layer)) if angle < 90.0 => {
-                let reach = layer.height().to_mm() * angle.to_radians().tan();
-                // `reach` is under a layer height times tan(90 deg), so in range.
-                let supported = Coord::from_mm(reach)
-                    .map(|reach| offset(&outline[below], reach, OffsetJoin::Miter))
-                    .unwrap_or_default();
+        .map(|index| match (index.checked_sub(1), reach.get(index)) {
+            (Some(below), Some(&reach)) => {
+                let supported = offset(&outline[below], reach, OffsetJoin::Miter);
                 difference(&outline[index], &supported)
             }
             _ => Vec::new(),
         })
-        .collect())
+        .collect()
 }
 
 /// Layers above `index` whose top surfaces make `index` part of their

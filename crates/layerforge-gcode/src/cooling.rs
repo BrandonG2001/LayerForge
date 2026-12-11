@@ -29,6 +29,9 @@ pub struct CoolingSettings {
     pub full_fan_layer: usize,
     /// Fan speed while printing bridges, if they get their own.
     pub bridge_fan_speed: Option<f64>,
+    /// Fan speed while printing walls over unsupported area, if they get
+    /// their own.
+    pub overhang_fan_speed: Option<f64>,
     /// Fan speed while printing support interfaces, if they get their
     /// own.
     pub support_interface_fan_speed: Option<f64>,
@@ -57,6 +60,7 @@ impl Default for CoolingSettings {
             fan_off_layers: 1,
             full_fan_layer: 0,
             bridge_fan_speed: Some(100.0),
+            overhang_fan_speed: Some(100.0),
             support_interface_fan_speed: None,
             slow_down: true,
             slow_down_layer_time: 5.0,
@@ -139,13 +143,16 @@ impl CoolingSettings {
         }
     }
 
-    /// The fan's speed while printing `feature` on a layer cooled at
+    /// The fan's speed while printing `line` on a layer cooled at
     /// `layer_fan`, unless that is not on yet.
-    pub(crate) fn feature_fan(&self, feature: Feature, layer_fan: f64, number: usize) -> f64 {
+    pub(crate) fn feature_fan(&self, line: &Extrusion, layer_fan: f64, number: usize) -> f64 {
         if number < self.fan_off_layers {
             return layer_fan;
         }
-        match feature {
+        if line.overhang {
+            return self.overhang_fan_speed.unwrap_or(layer_fan);
+        }
+        match line.feature {
             Feature::Bridge => self.bridge_fan_speed.unwrap_or(layer_fan),
             Feature::SupportInterface => self.support_interface_fan_speed.unwrap_or(layer_fan),
             _ => layer_fan,
@@ -182,6 +189,7 @@ mod tests {
             lowered: Vec::new(),
             feature,
             flow_ratio: 1.0,
+            overhang: false,
         }
     }
 
@@ -257,14 +265,27 @@ mod tests {
     }
 
     #[test]
-    fn bridges_get_their_own_fan_once_it_is_on() {
+    fn bridges_and_overhangs_get_their_own_fan_once_it_is_on() {
         let settings = CoolingSettings {
             bridge_fan_speed: Some(80.0),
+            overhang_fan_speed: Some(90.0),
             ..CoolingSettings::default()
         };
+        let bridge = line(1.0, Feature::Bridge);
+        let overhang = Extrusion {
+            overhang: true,
+            ..line(1.0, Feature::OuterWall)
+        };
 
-        assert!((settings.feature_fan(Feature::Bridge, 40.0, 3) - 80.0).abs() < 1e-9);
-        assert!((settings.feature_fan(Feature::Sparse, 40.0, 3) - 40.0).abs() < 1e-9);
-        assert!(settings.feature_fan(Feature::Bridge, 0.0, 0).abs() < 1e-9);
+        assert!((settings.feature_fan(&bridge, 40.0, 3) - 80.0).abs() < 1e-9);
+        assert!((settings.feature_fan(&overhang, 40.0, 3) - 90.0).abs() < 1e-9);
+        let sparse = line(1.0, Feature::Sparse);
+        assert!((settings.feature_fan(&sparse, 40.0, 3) - 40.0).abs() < 1e-9);
+        assert!(settings.feature_fan(&bridge, 0.0, 0).abs() < 1e-9);
+        let held_up = CoolingSettings {
+            overhang_fan_speed: None,
+            ..settings
+        };
+        assert!((held_up.feature_fan(&overhang, 40.0, 3) - 40.0).abs() < 1e-9);
     }
 }
