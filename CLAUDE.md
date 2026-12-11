@@ -33,5 +33,5 @@ shared doc: https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt. Tick items there 
 - [x] Phase 3: infill patterns (rectilinear, grid, monotonic, zig-zag, gyroid,
       concentric, honeycomb, cubic, adaptive and support cubic, lightning)
 - [x] Phase 3: top and bottom solid infill, ironing
-- [ ] Phase 3: gap fill and thin-wall detection (done), fuzzy skin
+- [x] Phase 3: gap fill and thin-wall detection, fuzzy skin
 - [x] Simplify slice outlines (Douglas-Peucker at the project's `resolution`)

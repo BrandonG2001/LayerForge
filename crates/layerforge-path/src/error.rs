@@ -35,4 +35,12 @@ pub enum PathError {
         /// The rejected name.
         name: String,
     },
+    /// A setting given a value that is not one of its options.
+    #[error("unknown value {name:?} for {setting}")]
+    UnknownSettingValue {
+        /// The setting, as project files name it.
+        setting: &'static str,
+        /// The rejected value.
+        name: String,
+    },
 }

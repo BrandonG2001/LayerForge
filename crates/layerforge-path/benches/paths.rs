@@ -8,8 +8,9 @@ use criterion::measurement::WallTime;
 use criterion::{BatchSize, BenchmarkGroup, Criterion, criterion_group, criterion_main};
 use layerforge_core::{Coord, ExPolygon, LayerSurfaces, Point2, Polygon, fixed_layers, union};
 use layerforge_path::{
-    Flow, InfillPattern, InfillSettings, IroningSettings, SeamPosition, SeamSettings, SurfaceFill,
-    ThinSettings, WallGenerator, WallSettings, Walls, generate_layer_infill, generate_layer_walls,
+    Flow, FuzzyNoise, FuzzySkinSettings, FuzzyWalls, InfillPattern, InfillSettings,
+    IroningSettings, SeamPosition, SeamSettings, SurfaceFill, ThinSettings, WallGenerator,
+    WallSettings, Walls, apply_fuzzy_skin, generate_layer_infill, generate_layer_walls,
     generate_walls, place_layer_seams,
 };
 
@@ -91,6 +92,27 @@ fn bench_paths(criterion: &mut Criterion) {
             bencher.iter_batched_ref(
                 || walls.clone(),
                 |walls| place_layer_seams(walls, black_box(&seams)),
+                BatchSize::LargeInput,
+            );
+        });
+    }
+    // Fuzzy skin on every wall, the smooth noise being the costlier.
+    let heights: Vec<Coord> = (1..=LAYERS)
+        .map(|layer| Coord::from_units(200_000 * i64::try_from(layer).expect("few layers")))
+        .collect();
+    for (name, noise) in [
+        ("fuzzy_skin_classic_550_layers", FuzzyNoise::Classic),
+        ("fuzzy_skin_perlin_550_layers", FuzzyNoise::Perlin),
+    ] {
+        let fuzzy = FuzzySkinSettings {
+            walls: FuzzyWalls::All,
+            noise,
+            ..FuzzySkinSettings::default()
+        };
+        group.bench_function(name, |bencher| {
+            bencher.iter_batched_ref(
+                || walls.clone(),
+                |walls| apply_fuzzy_skin(walls, &heights, black_box(&fuzzy)),
                 BatchSize::LargeInput,
             );
         });
