@@ -5,8 +5,8 @@
 //! rounding happens between LayerForge and the clipper.
 
 use clipper2_rust::{
-    ClipType, ClipperOffset, EndType, FillRule, JoinType, Path64, Paths64, Point64, PolyTree64,
-    boolean_op_tree_64, poly_tree_to_faces64,
+    ClipType, Clipper64, ClipperOffset, EndType, FillRule, JoinType, Path64, Paths64, Point64,
+    PolyTree64, boolean_op_tree_64, poly_tree_to_faces64,
 };
 use rayon::prelude::*;
 
@@ -290,6 +290,71 @@ pub fn intersection(subject: &[ExPolygon], clip: &[ExPolygon]) -> Vec<ExPolygon>
         &expolygon_paths(subject),
         &expolygon_paths(clip),
     )
+}
+
+/// The parts of open lines that lie inside some regions.
+///
+/// # Arguments
+///
+/// * `lines` - Open polylines, each a list of points in order.
+/// * `regions` - Where the lines may go.
+///
+/// # Returns
+///
+/// The pieces of the lines inside the regions, each in the direction of
+/// the line it came from. A line that leaves and comes back gives several
+/// pieces.
+///
+/// # Examples
+///
+/// ```
+/// use layerforge_core::{Point2, Polygon, clip_polylines, union};
+///
+/// let point = |x, y| Point2::from_mm(x, y).expect("in range");
+/// let square = union(&[Polygon::new(vec![
+///     point(0.0, 0.0), point(10.0, 0.0), point(10.0, 10.0), point(0.0, 10.0),
+/// ])]);
+///
+/// let pieces = clip_polylines(&[vec![point(-5.0, 5.0), point(15.0, 5.0)]], &square);
+///
+/// assert_eq!(pieces.len(), 1);
+/// assert_eq!(pieces[0].len(), 2);
+/// assert_eq!(pieces[0][0].x.to_mm().min(pieces[0][1].x.to_mm()), 0.0);
+/// ```
+#[must_use]
+pub fn clip_polylines(lines: &[Vec<Point2>], regions: &[ExPolygon]) -> Vec<Vec<Point2>> {
+    if lines.is_empty() || regions.is_empty() {
+        return Vec::new();
+    }
+    let open: Paths64 = lines
+        .iter()
+        .map(|line| {
+            line.iter()
+                .map(|point| Point64::new(point.x.units(), point.y.units()))
+                .collect()
+        })
+        .collect();
+    let mut clipper = Clipper64::new();
+    clipper.add_open_subject(&open);
+    clipper.add_clip(&expolygon_paths(regions));
+    // Open subjects come back in the open solution; nothing is closed.
+    let mut closed = Paths64::new();
+    let mut pieces = Paths64::new();
+    clipper.execute(
+        ClipType::Intersection,
+        FillRule::NonZero,
+        &mut closed,
+        Some(&mut pieces),
+    );
+    pieces
+        .iter()
+        .map(|piece| {
+            piece
+                .iter()
+                .map(|point| Point2::new(Coord::from_units(point.x), Coord::from_units(point.y)))
+                .collect()
+        })
+        .collect()
 }
 
 /// How corners are joined when [`offset`] moves an outline.

@@ -5,6 +5,7 @@
 
 mod error;
 mod flow;
+mod gyroid;
 mod infill;
 mod seams;
 mod walls;
@@ -12,7 +13,7 @@ mod walls;
 pub use error::PathError;
 pub use flow::Flow;
 pub use infill::{
-    ExtrusionPath, InfillPattern, InfillRole, InfillSettings, SurfaceFill, fill_lines,
+    ExtrusionPath, InfillPattern, InfillRole, InfillSettings, LayerPlace, SurfaceFill, fill_lines,
     fill_surfaces, generate_layer_infill,
 };
 pub use seams::{SeamPosition, SeamSettings, place_layer_seams};

@@ -10,10 +10,21 @@
 use std::f64::consts::FRAC_PI_2;
 use std::str::FromStr;
 
-use layerforge_core::{Coord, ExPolygon, LayerSurfaces, OffsetJoin, Point2, intersection, offset};
+use layerforge_core::{
+    Coord, ExPolygon, Layer, LayerSurfaces, OffsetJoin, Point2, clip_polylines, intersection,
+    offset,
+};
 use rayon::prelude::*;
 
+use crate::gyroid::gyroid_curves;
 use crate::{Flow, PathError, Walls};
+
+/// Gyroid period in line pitches. A surface with area `S` per volume cuts
+/// planes in lines of length `pi / 4 * S` per area (stereology's
+/// Cauchy-Crofton relation), and the gyroid has `3.09 / a` area per volume
+/// for period `a`, so lines one pitch `p` apart on average need
+/// `a = pi / 4 * 3.09 * p`.
+const GYROID_PERIOD_PER_PITCH: f64 = 2.43;
 
 /// Longest zig-zag link along the outline, in line pitches.
 const MAX_LINK_PITCHES: i64 = 3;
@@ -32,6 +43,11 @@ pub enum InfillPattern {
     /// Parallel lines joined end to end along the outline, so the nozzle
     /// draws long continuous zig-zags instead of separate lines.
     ZigZag,
+    /// Wavy lines that change from layer to layer, tracing the gyroid
+    /// surface: strong in every direction for little material.
+    Gyroid,
+    /// Loops that follow the outline inwards, like extra walls.
+    Concentric,
 }
 
 impl FromStr for InfillPattern {
@@ -42,7 +58,8 @@ impl FromStr for InfillPattern {
     /// # Errors
     ///
     /// Returns [`PathError::UnknownInfillPattern`] for any name but
-    /// `rectilinear`, `grid`, `monotonic` and `zig-zag` (or `zigzag`).
+    /// `rectilinear`, `grid`, `monotonic`, `zig-zag` (or `zigzag`),
+    /// `gyroid` and `concentric`.
     ///
     /// # Examples
     ///
@@ -50,7 +67,7 @@ impl FromStr for InfillPattern {
     /// use layerforge_path::InfillPattern;
     ///
     /// assert_eq!("monotonic".parse::<InfillPattern>()?, InfillPattern::Monotonic);
-    /// assert!("gyroid".parse::<InfillPattern>().is_err());
+    /// assert!("honeycomb".parse::<InfillPattern>().is_err());
     /// # Ok::<(), layerforge_path::PathError>(())
     /// ```
     fn from_str(name: &str) -> Result<Self, Self::Err> {
@@ -59,6 +76,8 @@ impl FromStr for InfillPattern {
             "grid" => Ok(Self::Grid),
             "monotonic" => Ok(Self::Monotonic),
             "zig-zag" | "zigzag" => Ok(Self::ZigZag),
+            "gyroid" => Ok(Self::Gyroid),
+            "concentric" => Ok(Self::Concentric),
             other => Err(PathError::UnknownInfillPattern {
                 name: other.to_owned(),
             }),
@@ -141,7 +160,20 @@ pub struct SurfaceFill {
     pub top: InfillSettings,
 }
 
+/// Which layer is being filled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LayerPlace {
+    /// The layer, counted from 0, for patterns that alternate.
+    pub index: usize,
+    /// The layer's height, for patterns that change with it.
+    pub z: Coord,
+}
+
 /// Fill an area with lines.
+///
+/// Gyroid curves trace the gyroid at the layer's height, with the period
+/// that gives the density; they ignore the direction. Concentric loops step
+/// inwards from the area's outline.
 ///
 /// Zig-zag lines are joined end to end along the outline where the link is
 /// at most three line pitches long.
@@ -156,8 +188,7 @@ pub struct SurfaceFill {
 ///
 /// * `area` - Where the lines' centres may go.
 /// * `settings` - Pattern, density, direction and flow.
-/// * `layer_index` - The layer, counted from 0, for alternating
-///   directions.
+/// * `layer` - Which layer, for alternating directions and the gyroid.
 /// * `role` - What the lines fill.
 ///
 /// # Returns
@@ -168,7 +199,9 @@ pub struct SurfaceFill {
 ///
 /// ```
 /// use layerforge_core::{Coord, Point2, Polygon, union};
-/// use layerforge_path::{Flow, InfillPattern, InfillRole, InfillSettings, fill_lines};
+/// use layerforge_path::{
+///     Flow, InfillPattern, InfillRole, InfillSettings, LayerPlace, fill_lines,
+/// };
 ///
 /// let mm = |value| Coord::from_mm(value).expect("in range");
 /// let corner = |x, y| Point2::from_mm(x, y).expect("in range");
@@ -184,7 +217,7 @@ pub struct SurfaceFill {
 ///     wall_overlap: 0.0,
 /// };
 ///
-/// let lines = fill_lines(&square, &settings, 0, InfillRole::Top);
+/// let lines = fill_lines(&square, &settings, LayerPlace::default(), InfillRole::Top);
 ///
 /// // Lines at most 0.457 mm apart span 10 mm in 22 gaps, so 23 lines.
 /// assert_eq!(lines.len(), 23);
@@ -194,12 +227,71 @@ pub struct SurfaceFill {
 pub fn fill_lines(
     area: &[ExPolygon],
     settings: &InfillSettings,
-    layer_index: usize,
+    layer: LayerPlace,
     role: InfillRole,
 ) -> Vec<ExtrusionPath> {
     if settings.density <= 0.0 || area.is_empty() {
         return Vec::new();
     }
+    // Distance between neighbouring lines.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    let pitch = ((settings.flow.spacing().units() as f64 / settings.density.min(1.0)).round()
+        as i64)
+        .max(1);
+    let path = |points| ExtrusionPath {
+        points,
+        flow: settings.flow,
+        role,
+    };
+    match settings.pattern {
+        InfillPattern::Gyroid => {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+            let period = (pitch as f64 * GYROID_PERIOD_PER_PITCH).round() as i64;
+            clip_polylines(&gyroid_curves(area, period, layer.z), area)
+                .into_iter()
+                .map(path)
+                .collect()
+        }
+        InfillPattern::Concentric => concentric_loops(area, pitch)
+            .into_iter()
+            .map(path)
+            .collect(),
+        InfillPattern::Rectilinear
+        | InfillPattern::Grid
+        | InfillPattern::Monotonic
+        | InfillPattern::ZigZag => straight_lines(area, settings, layer.index, role, pitch),
+    }
+}
+
+/// Loops stepping inwards from an area's outline `pitch` apart, outermost
+/// first, each closed by repeating its first point.
+fn concentric_loops(area: &[ExPolygon], pitch: i64) -> Vec<Vec<Point2>> {
+    let mut loops = Vec::new();
+    let mut current = area.to_vec();
+    while !current.is_empty() {
+        for polygon in current
+            .iter()
+            .flat_map(|region| std::iter::once(&region.contour).chain(&region.holes))
+        {
+            let mut points = polygon.points().to_vec();
+            if let Some(&first) = points.first() {
+                points.push(first);
+            }
+            loops.push(points);
+        }
+        current = offset(&current, Coord::from_units(-pitch), OffsetJoin::Miter);
+    }
+    loops
+}
+
+/// Straight-line patterns: rectilinear, grid, monotonic and zig-zag.
+fn straight_lines(
+    area: &[ExPolygon],
+    settings: &InfillSettings,
+    layer_index: usize,
+    role: InfillRole,
+    pitch: i64,
+) -> Vec<ExtrusionPath> {
     let solid = settings.density >= 1.0;
     let turn = if settings.alternate && layer_index % 2 == 1 {
         FRAC_PI_2
@@ -208,16 +300,11 @@ pub fn fill_lines(
     };
     let angle = settings.angle_deg.to_radians() + turn;
     // Grids lay two sets of lines, each half as dense.
-    let (angles, sets): (&[f64], f64) = match settings.pattern {
-        InfillPattern::Rectilinear | InfillPattern::Monotonic | InfillPattern::ZigZag => {
-            (&[angle], 1.0)
-        }
-        InfillPattern::Grid => (&[angle, angle + FRAC_PI_2], 2.0),
+    let (angles, spacing): (&[f64], i64) = if settings.pattern == InfillPattern::Grid {
+        (&[angle, angle + FRAC_PI_2], pitch.saturating_mul(2))
+    } else {
+        (&[angle], pitch)
     };
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-    let spacing = ((settings.flow.spacing().units() as f64 * sets / settings.density.min(1.0))
-        .round() as i64)
-        .max(1);
     let monotonic = settings.pattern == InfillPattern::Monotonic;
     let mut paths = Vec::new();
     for &angle in angles {
@@ -254,7 +341,7 @@ pub fn fill_lines(
 /// * `infill_area` - The area inside the walls.
 /// * `surfaces` - The surfaces of each setting region.
 /// * `fills` - The infill settings of each region, in the same order.
-/// * `layer_index` - The layer, counted from 0.
+/// * `layer` - Which layer.
 ///
 /// # Returns
 ///
@@ -265,7 +352,7 @@ pub fn fill_surfaces(
     infill_area: &[ExPolygon],
     surfaces: &[LayerSurfaces],
     fills: &[SurfaceFill],
-    layer_index: usize,
+    layer: LayerPlace,
 ) -> Vec<ExtrusionPath> {
     if infill_area.is_empty() {
         return Vec::new();
@@ -313,7 +400,7 @@ pub fn fill_surfaces(
             reaches.len() - 1
         };
         let area = intersection(surface, &reaches[index].1);
-        paths.extend(fill_lines(&area, &settings, layer_index, role));
+        paths.extend(fill_lines(&area, &settings, layer, role));
     }
     paths
 }
@@ -346,24 +433,31 @@ fn surface_jobs<'a>(
 ///   `[layer][region]`.
 /// * `fills` - The infill settings of each region on each layer,
 ///   `[layer][region]`.
+/// * `layers` - The layers, bottom up.
 ///
 /// # Returns
 ///
 /// The infill lines of each layer, as [`fill_surfaces`] gives them. The
-/// result stops at the shortest of the three inputs.
+/// result stops at the shortest of the inputs.
 #[must_use]
 pub fn generate_layer_infill(
     walls: &[Walls],
     surfaces: &[Vec<LayerSurfaces>],
     fills: &[Vec<SurfaceFill>],
+    layers: &[Layer],
 ) -> Vec<Vec<ExtrusionPath>> {
     walls
         .par_iter()
         .zip(surfaces)
         .zip(fills)
+        .zip(layers)
         .enumerate()
-        .map(|(index, ((walls, surfaces), fills))| {
-            fill_surfaces(&walls.infill_area, surfaces, fills, index)
+        .map(|(index, (((walls, surfaces), fills), layer))| {
+            let place = LayerPlace {
+                index,
+                z: layer.top,
+            };
+            fill_surfaces(&walls.infill_area, surfaces, fills, place)
         })
         .collect()
 }
@@ -775,6 +869,14 @@ mod tests {
         }
     }
 
+    /// Layer `index` at the bed.
+    fn at(index: usize) -> LayerPlace {
+        LayerPlace {
+            index,
+            z: Coord::default(),
+        }
+    }
+
     fn total_length(paths: &[ExtrusionPath]) -> f64 {
         paths.iter().map(ExtrusionPath::length_mm).sum()
     }
@@ -797,7 +899,7 @@ mod tests {
         let square = rectangle(0.0, 0.0, 10.0, 10.0);
         let solid = settings(InfillPattern::Monotonic, 1.0, 0.0);
 
-        let lines = fill_lines(&square, &solid, 0, InfillRole::Top);
+        let lines = fill_lines(&square, &solid, at(0), InfillRole::Top);
 
         let heights = line_heights(&lines);
         let spacing = solid.flow.spacing().to_mm();
@@ -821,8 +923,8 @@ mod tests {
         let sparse = settings(InfillPattern::Rectilinear, 0.2, 0.0);
         let shifted = rectangle(0.3, 0.3, 20.3, 20.3);
 
-        let lines = fill_lines(&square, &sparse, 0, InfillRole::Sparse);
-        let other = fill_lines(&shifted, &sparse, 2, InfillRole::Sparse);
+        let lines = fill_lines(&square, &sparse, at(0), InfillRole::Sparse);
+        let other = fill_lines(&shifted, &sparse, at(2), InfillRole::Sparse);
 
         // Line spacing is the flow's spacing over the density.
         let pitch = sparse.flow.spacing().to_mm() / 0.2;
@@ -850,8 +952,8 @@ mod tests {
         let mut diagonal = settings(InfillPattern::Rectilinear, 1.0, 45.0);
         diagonal.alternate = true;
 
-        let even = fill_lines(&square, &diagonal, 0, InfillRole::InternalSolid);
-        let odd = fill_lines(&square, &diagonal, 1, InfillRole::InternalSolid);
+        let even = fill_lines(&square, &diagonal, at(0), InfillRole::InternalSolid);
+        let odd = fill_lines(&square, &diagonal, at(1), InfillRole::InternalSolid);
 
         let direction = |path: &ExtrusionPath| {
             let (dx, dy) = (
@@ -891,7 +993,7 @@ mod tests {
         ]));
         let grid = settings(InfillPattern::Grid, 0.3, 0.0);
 
-        let lines = fill_lines(&ring, &grid, 0, InfillRole::Sparse);
+        let lines = fill_lines(&ring, &grid, at(0), InfillRole::Sparse);
 
         let horizontal = lines
             .iter()
@@ -923,7 +1025,7 @@ mod tests {
             fill_lines(
                 &square,
                 &settings(InfillPattern::Grid, 0.0, 0.0),
-                0,
+                at(0),
                 InfillRole::Sparse
             ),
             Vec::<ExtrusionPath>::new()
@@ -932,7 +1034,7 @@ mod tests {
             fill_lines(
                 &[],
                 &settings(InfillPattern::Grid, 0.5, 0.0),
-                0,
+                at(0),
                 InfillRole::Sparse
             ),
             Vec::<ExtrusionPath>::new()
@@ -958,7 +1060,7 @@ mod tests {
             top,
         };
 
-        let lines = fill_surfaces(&infill_area, &[surfaces], &[fill], 0);
+        let lines = fill_surfaces(&infill_area, &[surfaces], &[fill], at(0));
 
         let first_top = lines
             .iter()
@@ -995,8 +1097,8 @@ mod tests {
         let zigzag = settings(InfillPattern::ZigZag, 0.2, 0.0);
         let rectilinear = settings(InfillPattern::Rectilinear, 0.2, 0.0);
 
-        let joined = fill_lines(&square, &zigzag, 0, InfillRole::Sparse);
-        let separate = fill_lines(&square, &rectilinear, 0, InfillRole::Sparse);
+        let joined = fill_lines(&square, &zigzag, at(0), InfillRole::Sparse);
+        let separate = fill_lines(&square, &rectilinear, at(0), InfillRole::Sparse);
 
         // One continuous path: the same lines, plus a link of one pitch up
         // the side between each pair.
@@ -1026,8 +1128,8 @@ mod tests {
         let zigzag = settings(InfillPattern::ZigZag, 0.25, 30.0);
         let rectilinear = settings(InfillPattern::Rectilinear, 0.25, 30.0);
 
-        let joined = fill_lines(&area, &zigzag, 0, InfillRole::Sparse);
-        let lines = fill_lines(&area, &rectilinear, 0, InfillRole::Sparse);
+        let joined = fill_lines(&area, &zigzag, at(0), InfillRole::Sparse);
+        let lines = fill_lines(&area, &rectilinear, at(0), InfillRole::Sparse);
 
         // Joining only adds links: every line is still drawn.
         assert!(joined.len() < lines.len());
@@ -1065,7 +1167,7 @@ mod tests {
             top: sparse,
         };
 
-        let lines = fill_surfaces(&infill_area, &[surfaces], &[fill], 0);
+        let lines = fill_surfaces(&infill_area, &[surfaces], &[fill], at(0));
 
         assert_ne!(lines, []);
         let rightmost = lines
@@ -1077,14 +1179,72 @@ mod tests {
     }
 
     #[test]
+    fn gyroid_covers_the_density_and_changes_with_height() {
+        let square = rectangle(0.0, 0.0, 40.0, 40.0);
+        let gyroid = settings(InfillPattern::Gyroid, 0.15, 0.0);
+        let spacing = gyroid.flow.spacing().to_mm();
+
+        // Over a period of heights the curves cover the density on
+        // average, and every layer stays close to it.
+        let period = spacing / 0.15 * GYROID_PERIOD_PER_PITCH;
+        let coverages: Vec<f64> = (0..20)
+            .map(|step| {
+                let z = Coord::from_mm(period * f64::from(step) / 20.0).expect("in range");
+                let lines = fill_lines(
+                    &square,
+                    &gyroid,
+                    LayerPlace { index: 0, z },
+                    InfillRole::Sparse,
+                );
+                total_length(&lines) * spacing / 1600.0
+            })
+            .collect();
+
+        let mean = coverages.iter().sum::<f64>() / 20.0;
+        assert!((mean - 0.15).abs() < 0.015, "{coverages:?}");
+        assert!(
+            coverages
+                .iter()
+                .all(|coverage| (coverage - 0.15).abs() < 0.04)
+        );
+        assert!((coverages[0] - coverages[5]).abs() > 1e-6);
+        // Every piece stays inside the square.
+        let lines = fill_lines(&square, &gyroid, at(3), InfillRole::Sparse);
+        for point in lines.iter().flat_map(|path| &path.points) {
+            let (x, y) = (point.x.to_mm(), point.y.to_mm());
+            assert!((-1e-6..=40.0 + 1e-6).contains(&x) && (-1e-6..=40.0 + 1e-6).contains(&y));
+        }
+    }
+
+    #[test]
+    fn concentric_loops_step_inwards() {
+        let square = rectangle(0.0, 0.0, 10.0, 10.0);
+        let concentric = settings(InfillPattern::Concentric, 1.0, 0.0);
+        let spacing = concentric.flow.spacing().to_mm();
+
+        let loops = fill_lines(&square, &concentric, at(0), InfillRole::Top);
+
+        // Closed loops, outermost first, each a spacing inside the last.
+        let count = f64::from(u32::try_from(loops.len()).expect("few loops"));
+        assert!((count - (5.0 / spacing).ceil()).abs() < 1e-9);
+        for (index, path) in loops.iter().enumerate() {
+            assert_eq!(path.points.first(), path.points.last());
+            let side = 10.0 - 2.0 * spacing * f64::from(u32::try_from(index).expect("few"));
+            assert!((path.length_mm() - 4.0 * side).abs() < 1e-4);
+        }
+    }
+
+    #[test]
     fn patterns_parse_by_name() {
         assert_eq!("rectilinear".parse(), Ok(InfillPattern::Rectilinear));
         assert_eq!(" grid".parse(), Ok(InfillPattern::Grid));
         assert_eq!("zig-zag".parse(), Ok(InfillPattern::ZigZag));
+        assert_eq!("gyroid".parse(), Ok(InfillPattern::Gyroid));
+        assert_eq!("concentric".parse(), Ok(InfillPattern::Concentric));
         assert_eq!(
-            "gyroid".parse::<InfillPattern>(),
+            "honeycomb".parse::<InfillPattern>(),
             Err(PathError::UnknownInfillPattern {
-                name: "gyroid".to_owned()
+                name: "honeycomb".to_owned()
             })
         );
     }

@@ -22,7 +22,8 @@ mod slice;
 pub use coord::{Coord, MAX_ABS_MM, Point2, UNITS_PER_MM};
 pub use error::CoreError;
 pub use expolygon::{
-    ExPolygon, OffsetJoin, Polygon, difference, intersection, offset, union, union_each,
+    ExPolygon, OffsetJoin, Polygon, clip_polylines, difference, intersection, offset, union,
+    union_each,
 };
 /// Re-exported so every crate uses the same `glam` version as the mesh API.
 pub use glam;
