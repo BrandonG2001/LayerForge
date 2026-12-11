@@ -8,6 +8,20 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Avoid crossing walls (`GcodeSettings::avoid_crossing_walls`):
+  - **Routing:** a travel that would leave the part and come back in, or
+    cross a hole, goes along the outer wall it would cross, the shorter
+    way round.
+  - **Detour limit:** within `max_travel_detour_distance`, in mm or in
+    percent of the travel; zero leaves it unlimited.
+  - **Settings read:** turned on by `reduce_crossing_wall`.
+- Reduced infill retraction (`reduce_infill_retraction`): travel from
+  infill to infill that stays inside the area within the innermost walls
+  no longer retracts.
+- `PlannedLayer` carries the layer's outer walls and infill areas for
+  these, and `LayerContent::outer_walls` and `LayerContent::infill_areas`
+  gather them.
+
 - Thumbnails:
   - **Rendering:** a small software renderer draws the plate's printed
     parts. It uses an orthographic three-quarter view, shading in

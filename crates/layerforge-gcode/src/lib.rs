@@ -12,6 +12,7 @@
 //! thumbnails.
 
 mod arc;
+mod avoid;
 mod cooling;
 mod error;
 mod motion;
@@ -22,6 +23,7 @@ mod thumbnail;
 mod travel;
 mod writer;
 
+pub use avoid::DetourLimit;
 pub use cooling::CoolingSettings;
 pub use error::GcodeError;
 pub use motion::{MachineLimits, MotionSettings};

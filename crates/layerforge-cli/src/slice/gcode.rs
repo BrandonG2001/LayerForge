@@ -11,10 +11,10 @@ use layerforge_core::{
     Coord, Layer, Model, PartKind, Point2, SettingValue, Settings, TriangleMesh,
 };
 use layerforge_gcode::{
-    CoolingSettings, Extrusion, Flavor, GcodeSettings, GcodeSummary, GcodeTemplates, LayerContent,
-    MachineLimits, MotionSettings, ObjectLayer, PerFeature, PlannedLayer, RetractionSettings,
-    Temperatures, Thumbnail, ThumbnailFormat, WallOrder, ZHop, fill_template, placeholders,
-    plan_layer, render_thumbnail, write_gcode,
+    CoolingSettings, DetourLimit, Extrusion, Flavor, GcodeSettings, GcodeSummary, GcodeTemplates,
+    LayerContent, MachineLimits, MotionSettings, ObjectLayer, PerFeature, PlannedLayer,
+    RetractionSettings, Temperatures, Thumbnail, ThumbnailFormat, WallOrder, ZHop, fill_template,
+    placeholders, plan_layer, render_thumbnail, write_gcode,
 };
 
 /// Everything printed at one height, and how thick that layer is.
@@ -81,6 +81,9 @@ pub fn write_plate_gcode(
             });
         }
     }
+    // Boundaries are only gathered for the features that use them.
+    let avoid_crossing = avoid_crossing_walls(settings).is_some();
+    let reduce_infill = flag(settings, "reduce_infill_retraction");
     // Each layer starts where the one below ended, so they are planned in
     // turn; the writing below runs in parallel.
     let mut at = Point2::default();
@@ -93,12 +96,50 @@ pub fn write_plate_gcode(
                 z: Coord::from_units(top),
                 height: level.height,
                 extrusions,
+                outer_walls: if avoid_crossing {
+                    level.content.outer_walls()
+                } else {
+                    Vec::new()
+                },
+                infill_areas: if reduce_infill {
+                    level.content.infill_areas()
+                } else {
+                    Vec::new()
+                },
             }
         })
         .collect();
     let mut gcode = gcode_settings(settings, layers.len());
     gcode.thumbnails = thumbnails(model)?;
     Ok(write_gcode(out, &layers, &gcode)?)
+}
+
+/// Whether a 0/1 setting is on.
+fn flag(settings: &Settings, key: &str) -> bool {
+    number::<u8>(settings, key).is_some_and(|value| value != 0)
+}
+
+/// How far travel may detour round walls when `reduce_crossing_wall` is
+/// on: `max_travel_detour_distance` in mm, or in percent of the travel;
+/// zero leaves it unlimited.
+fn avoid_crossing_walls(settings: &Settings) -> Option<DetourLimit> {
+    if !flag(settings, "reduce_crossing_wall") {
+        return None;
+    }
+    let limit = settings
+        .first("max_travel_detour_distance")
+        .map(str::trim)
+        .and_then(|value| {
+            percent(value)
+                .map(|share| DetourLimit::Share(share / 100.0))
+                .or_else(|| value.parse().ok().map(DetourLimit::Length))
+        })
+        .filter(|limit| match *limit {
+            DetourLimit::Length(value) | DetourLimit::Share(value) => value > 0.0,
+            DetourLimit::Unlimited => false,
+        })
+        .unwrap_or(DetourLimit::Unlimited);
+    Some(limit)
 }
 
 /// Filament colour of the thumbnails when the project names none.
@@ -249,12 +290,6 @@ pub fn gcode_notes(settings: &Settings) -> Vec<String> {
             "retract_lift_enforce is not supported yet; lifting over all surfaces".to_owned(),
         );
     }
-    if number::<u8>(settings, "reduce_infill_retraction").is_some_and(|value| value != 0) {
-        notes.push(
-            "reduce_infill_retraction is not supported yet; retracting on every long travel"
-                .to_owned(),
-        );
-    }
     if number::<u8>(settings, "use_firmware_retraction").is_some_and(|value| value != 0) {
         notes.push(
             "use_firmware_retraction is not supported yet; retracting with E moves".to_owned(),
@@ -329,6 +364,7 @@ fn gcode_settings(settings: &Settings, layer_count: usize) -> GcodeSettings {
             .map(|_| read("resolution", DEFAULT_RESOLUTION)),
         // Drawn from the model by `thumbnails`.
         thumbnails: Vec::new(),
+        avoid_crossing_walls: avoid_crossing_walls(settings),
         flavor: match settings.first("gcode_flavor").map(str::trim) {
             Some("klipper") => Flavor::Klipper,
             _ => Flavor::Marlin,
@@ -603,6 +639,10 @@ fn retraction_settings(settings: &Settings, travel_speed: f64) -> RetractionSett
             .and_then(percent)
             .map_or(defaults.retract_before_wipe, |share| share / 100.0),
         wipe_speed: wipe_speed.unwrap_or(defaults.wipe_speed),
+        reduce_infill_retraction: flag(
+            "reduce_infill_retraction",
+            defaults.reduce_infill_retraction,
+        ),
     }
 }
 
@@ -700,6 +740,40 @@ mod tests {
         assert_eq!(gcode.arc_tolerance, Some(0.02));
         assert_eq!(gcode_settings(&Settings::default(), 1).arc_tolerance, None);
         assert_eq!(gcode_notes(&settings), Vec::<String>::new());
+    }
+
+    #[test]
+    fn avoiding_walls_follows_the_detour_limit() {
+        let with = |pairs: &[(&str, &str)]| {
+            let mut settings = Settings::default();
+            for &(key, value) in pairs {
+                settings.insert(key, SettingValue::Single(value.into()));
+            }
+            avoid_crossing_walls(&settings)
+        };
+
+        assert_eq!(with(&[]), None);
+        assert_eq!(
+            with(&[
+                ("reduce_crossing_wall", "1"),
+                ("max_travel_detour_distance", "0")
+            ]),
+            Some(DetourLimit::Unlimited)
+        );
+        assert_eq!(
+            with(&[
+                ("reduce_crossing_wall", "1"),
+                ("max_travel_detour_distance", "50%")
+            ]),
+            Some(DetourLimit::Share(0.5))
+        );
+        assert_eq!(
+            with(&[
+                ("reduce_crossing_wall", "1"),
+                ("max_travel_detour_distance", "12")
+            ]),
+            Some(DetourLimit::Length(12.0))
+        );
     }
 
     #[test]

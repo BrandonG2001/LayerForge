@@ -54,6 +54,9 @@ pub struct RetractionSettings {
     pub retract_before_wipe: f64,
     /// How fast to wipe.
     pub wipe_speed: f64,
+    /// Leave out retracting on travels from infill to infill that stay
+    /// inside the infill area, where oozing does not show.
+    pub reduce_infill_retraction: bool,
 }
 
 impl Default for RetractionSettings {
@@ -78,6 +81,7 @@ impl Default for RetractionSettings {
             wipe_distance: 1.0,
             retract_before_wipe: 0.7,
             wipe_speed: 240.0,
+            reduce_infill_retraction: false,
         }
     }
 }
