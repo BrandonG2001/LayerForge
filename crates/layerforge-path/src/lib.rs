@@ -62,7 +62,7 @@ pub use infill::{
 pub use ironing::{IroningSettings, IroningType};
 pub use medial::VariableWidthLine;
 pub use seams::{SeamPosition, SeamSettings, place_layer_seams};
-pub use support::{SupportFill, SupportLayer, SupportSettings, generate_supports};
+pub use support::{SupportFill, SupportLayer, SupportSettings, SupportVolumes, generate_supports};
 pub use walls::{
     ThinSettings, WallGenerator, WallLine, WallLoop, WallSettings, Walls, generate_layer_walls,
     generate_walls,

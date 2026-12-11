@@ -36,4 +36,5 @@ pub use regions::{
 pub use repair::RepairReport;
 pub use slice::{
     AdaptiveLayerSettings, Layer, adaptive_layers, fixed_layers, slice_mesh, slice_object,
+    slice_parts,
 };

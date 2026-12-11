@@ -8,17 +8,17 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use layerforge_core::{
-    AdaptiveLayerSettings, Coord, ExPolygon, Layer, LayerSurfaces, Model, ModelObject, Point2,
-    Polygon, Settings, ShellSettings, SlicedObject, adaptive_layers, classify_regions,
-    fixed_layers, slice_object_regions,
+    AdaptiveLayerSettings, Coord, ExPolygon, Layer, LayerSurfaces, Model, ModelObject, PartKind,
+    Point2, Polygon, Settings, ShellSettings, SlicedObject, adaptive_layers, classify_regions,
+    fixed_layers, slice_object_regions, slice_parts,
 };
 use layerforge_path::{
     BridgeFill, Brim, BrimSettings, BrimType, ExtrusionPath, Flow, FuzzySkinSettings,
     InfillPattern, InfillRole, InfillSettings, IroningSettings, PathError, RaftSettings,
-    SeamSettings, SupportFill, SupportLayer, SupportSettings, SurfaceFill, ThinSettings,
-    VariableWidthLine, WallGenerator, WallLoop, WallSettings, Walls, apply_fuzzy_skin,
-    generate_layer_infill, generate_layer_walls, generate_raft, generate_supports,
-    place_layer_seams, plate_brims, skirt_loops,
+    SeamSettings, SupportFill, SupportLayer, SupportSettings, SupportVolumes, SurfaceFill,
+    ThinSettings, VariableWidthLine, WallGenerator, WallLoop, WallSettings, Walls,
+    apply_fuzzy_skin, generate_layer_infill, generate_layer_walls, generate_raft,
+    generate_supports, place_layer_seams, plate_brims, skirt_loops,
 };
 
 /// Layer heights used when neither the command line nor the project sets
@@ -157,6 +157,7 @@ fn slice_object(model: &Model, object: &ModelObject, args: &SliceArgs) -> Result
         Coord::from_mm(number(&object_settings, "resolution").unwrap_or(DEFAULT_RESOLUTION))?;
     let sliced = slice_object_regions(object, &layers, resolution)
         .with_context(|| format!("could not slice {}", object.name))?;
+    let volumes = support_volumes(object, &object_settings, &layers, resolution)?;
     // Sliced where the object is; printed on top of the raft.
     if let Some(plan) = &raft {
         let lift = plan.layers.last().map_or(0, |layer| layer.top.units()) + plan.contact.units();
@@ -205,7 +206,13 @@ fn slice_object(model: &Model, object: &ModelObject, args: &SliceArgs) -> Result
         })
         .collect::<Result<Vec<_>>>()?;
     let infill = generate_layer_infill(&walls, &surfaces, &fills, &layers);
-    let supports = object_supports(&object_settings, &layers, sliced.outline(), on_bed)?;
+    let supports = object_supports(
+        &object_settings,
+        &layers,
+        sliced.outline(),
+        on_bed,
+        &volumes,
+    )?;
     let mut notes: Vec<String> = region_settings
         .iter()
         .flat_map(|settings| {
@@ -250,6 +257,7 @@ fn object_supports(
     layers: &[Layer],
     outline: &[Vec<ExPolygon>],
     on_bed: impl Fn(usize) -> bool,
+    volumes: &SupportVolumes,
 ) -> Result<Vec<SupportLayer>> {
     let Some(support) = support_settings(settings)? else {
         return Ok(Vec::new());
@@ -262,7 +270,33 @@ fn object_supports(
             Ok(Flow::new(width, layer.height())?)
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(generate_supports(layers, outline, &support, &flows)?)
+    Ok(generate_supports(
+        layers, outline, &support, &flows, volumes,
+    )?)
+}
+
+/// An object's support blockers and enforcers, sliced on its layers, when
+/// supports are on and it has any.
+fn support_volumes(
+    object: &ModelObject,
+    settings: &Settings,
+    layers: &[Layer],
+    resolution: Coord,
+) -> Result<SupportVolumes> {
+    if !supports_wanted(settings) {
+        return Ok(SupportVolumes::default());
+    }
+    let slice = |kind| -> Result<Vec<Vec<ExPolygon>>> {
+        if object.parts.iter().any(|part| part.kind == kind) {
+            Ok(slice_parts(object, layers, kind, resolution)?)
+        } else {
+            Ok(Vec::new())
+        }
+    };
+    Ok(SupportVolumes {
+        blockers: slice(PartKind::SupportBlocker)?,
+        enforcers: slice(PartKind::SupportEnforcer)?,
+    })
 }
 
 /// The raft under one object, carrying its first layer and the supports
@@ -774,13 +808,10 @@ fn max_overhang_angle(settings: &Settings) -> f64 {
     90.0 - threshold
 }
 
-/// Whether `enable_support` is on and `support_type` places supports
-/// automatically.
+/// Whether `enable_support` is on. With a manual `support_type` only
+/// support enforcers place supports.
 fn supports_wanted(settings: &Settings) -> bool {
     number::<u8>(settings, "enable_support").is_some_and(|value| value != 0)
-        && settings
-            .first("support_type")
-            .is_none_or(|kind| kind.trim().ends_with("(auto)"))
 }
 
 /// A support pattern this slicer can draw, by name, and whether its lines
@@ -834,6 +865,9 @@ fn support_config(settings: &Settings) -> Result<SupportSettings> {
             usize::try_from(count).unwrap_or(top_interface_layers)
         });
     Ok(SupportSettings {
+        automatic: !settings
+            .first("support_type")
+            .is_some_and(|kind| kind.trim().ends_with("(manual)")),
         max_overhang_angle_deg: max_overhang_angle(settings),
         top_z_distance: length("support_top_z_distance", defaults.top_z_distance)?,
         bottom_z_distance: length("support_bottom_z_distance", defaults.bottom_z_distance)?,
@@ -866,13 +900,6 @@ fn support_notes(settings: &Settings) -> Vec<String> {
     }
     let kind = settings.first("support_type").map_or("", str::trim);
     let mut notes = Vec::new();
-    if kind.ends_with("(manual)") {
-        notes.push(format!(
-            "support_type {kind:?} needs support enforcers, which are not supported yet; \
-             no supports"
-        ));
-        return notes;
-    }
     if kind.starts_with("tree") {
         notes.push(format!(
             "support_type {kind:?} is not supported yet; using normal supports"
@@ -2003,14 +2030,16 @@ mod tests {
             "support_type",
             SettingValue::Single("normal(manual)".into()),
         );
-        assert_eq!(support_settings(&settings).expect("valid"), None);
-        assert_eq!(support_notes(&settings).len(), 1);
+        let manual = support_settings(&settings)
+            .expect("valid")
+            .expect("supports on");
+        assert!(!manual.automatic);
+        assert_eq!(support_notes(&settings), Vec::<String>::new());
     }
 
-    #[test]
-    fn an_upside_down_tetrahedron_gets_supports() {
-        // The 6 mm tetrahedron flipped point down: its sloping face leans
-        // 54.7 degrees from horizontal, under a 60 degree threshold.
+    /// The 6 mm tetrahedron flipped point down: its sloping face leans
+    /// 54.7 degrees from horizontal. Supports are on, with `settings`.
+    fn upside_down_tetrahedron(settings: &[(&str, &str)]) -> Model {
         let vertices = vec![
             Vec3::new(0.0, 0.0, 6.0),
             Vec3::new(6.0, 0.0, 6.0),
@@ -2025,11 +2054,103 @@ mod tests {
             )],
             ..Model::default()
         };
-        for (key, value) in [("enable_support", "1"), ("support_threshold_angle", "60")] {
+        for &(key, value) in [("enable_support", "1")].iter().chain(settings) {
             model
                 .settings
                 .insert(key, SettingValue::Single(value.into()));
         }
+        model
+    }
+
+    /// A box part of the given kind from `min` to `max`.
+    fn box_part(kind: PartKind, min: Vec3, max: Vec3) -> layerforge_core::ObjectPart {
+        let corner = |x: bool, y: bool, z: bool| {
+            Vec3::new(
+                if x { max.x } else { min.x },
+                if y { max.y } else { min.y },
+                if z { max.z } else { min.z },
+            )
+        };
+        let vertices = [false, true]
+            .iter()
+            .flat_map(|&z| {
+                [(false, false), (true, false), (true, true), (false, true)]
+                    .map(|(x, y)| corner(x, y, z))
+            })
+            .collect();
+        // The cube's faces, wound anticlockwise seen from outside.
+        let triangles = vec![
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [1, 2, 6],
+            [1, 6, 5],
+            [2, 3, 7],
+            [2, 7, 6],
+            [3, 0, 4],
+            [3, 4, 7],
+        ];
+        layerforge_core::ObjectPart {
+            name: format!("{kind:?}"),
+            kind,
+            mesh: layerforge_core::TriangleMesh::new(vertices, triangles).expect("valid box"),
+            settings: Settings::default(),
+        }
+    }
+
+    /// Total support area over every layer of the first object.
+    fn support_area(plate: &SlicedPlate) -> f64 {
+        plate.objects[0]
+            .supports
+            .iter()
+            .map(|layer| area(&layer.base) + area(&layer.interface))
+            .sum()
+    }
+
+    #[test]
+    fn blockers_and_enforcers_steer_the_supports() {
+        // Automatic support under the whole slope, then none under a
+        // blocker over the whole object.
+        let auto = upside_down_tetrahedron(&[("support_threshold_angle", "60")]);
+        let everywhere = support_area(&slice_model(&auto, &args()).expect("valid"));
+        assert!(everywhere > 0.0);
+        let mut blocked = auto.clone();
+        blocked.objects[0].parts.push(box_part(
+            PartKind::SupportBlocker,
+            Vec3::splat(-1.0),
+            Vec3::splat(7.0),
+        ));
+        assert!(support_area(&slice_model(&blocked, &args()).expect("valid")) <= 0.0);
+
+        // Manual: nothing at Creality's 30 degrees without enforcers, and
+        // support only under the enforcer with one over the half x < 3.
+        let mut manual = upside_down_tetrahedron(&[("support_type", "normal(manual)")]);
+        assert!(support_area(&slice_model(&manual, &args()).expect("valid")) <= 0.0);
+        manual.objects[0].parts.push(box_part(
+            PartKind::SupportEnforcer,
+            Vec3::new(-1.0, -1.0, -1.0),
+            Vec3::new(3.0, 7.0, 7.0),
+        ));
+        let enforced = slice_model(&manual, &args()).expect("valid");
+        let half = support_area(&enforced);
+        assert!(half > 0.0 && half < everywhere, "{half} {everywhere}");
+        let reach = enforced.objects[0]
+            .supports
+            .iter()
+            .flat_map(|layer| layer.base.iter().chain(&layer.interface))
+            .flat_map(|region| region.contour.points())
+            .map(|point| point.x.to_mm())
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(reach <= 3.0 + 1e-6, "{reach}");
+    }
+
+    #[test]
+    fn an_upside_down_tetrahedron_gets_supports() {
+        // Under a 60 degree threshold.
+        let model = upside_down_tetrahedron(&[("support_threshold_angle", "60")]);
 
         let slices = slice_model(&model, &args()).expect("slices");
 
