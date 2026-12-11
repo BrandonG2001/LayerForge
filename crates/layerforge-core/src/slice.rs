@@ -394,8 +394,27 @@ pub fn slice_object(
         .collect())
 }
 
-/// Union of the slices of every part of one kind, per layer.
-fn slice_parts(
+/// Slice every part of one kind of an object, such as its support
+/// blockers, and combine them per layer, in parallel.
+///
+/// # Arguments
+///
+/// * `object` - The object, in plate coordinates.
+/// * `layers` - Layers from the bottom up.
+/// * `kind` - Which parts to slice.
+/// * `resolution` - Largest distance outlines may move when simplified, as
+///   for [`slice_mesh`].
+///
+/// # Returns
+///
+/// The union of the parts' slices on each layer, in layer order; empty
+/// layers when the object has no such parts.
+///
+/// # Errors
+///
+/// Returns [`CoreError::CoordinateOutOfRange`] if a part lies outside the
+/// supported coordinate range.
+pub fn slice_parts(
     object: &ModelObject,
     layers: &[Layer],
     kind: PartKind,

@@ -7,6 +7,9 @@
 //! it; from there a column is carried straight down, layer by layer, and
 //! stops where the part (widened by the side gap, and raised by the bottom
 //! gap) is in the way.
+//!
+//! Support blockers take away the overhangs inside them; support enforcers
+//! add every unsupported area inside them, however gentle its slope.
 
 use layerforge_core::{
     Coord, ExPolygon, Layer, OffsetJoin, difference, intersection, offset, overhang_areas,
@@ -54,6 +57,8 @@ impl SupportFill {
 /// Where supports go and how they are filled.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SupportSettings {
+    /// Find overhangs by their angle. Off, only enforcers place support.
+    pub automatic: bool,
     /// Steepest overhang, in degrees from vertical, that prints without
     /// support, as for [`layerforge_core::overhang_areas`].
     pub max_overhang_angle_deg: f64,
@@ -87,6 +92,7 @@ impl Default for SupportSettings {
     fn default() -> Self {
         let mm = |units| Coord::from_units(units);
         Self {
+            automatic: true,
             max_overhang_angle_deg: 60.0,
             top_z_distance: mm(200_000),
             bottom_z_distance: mm(200_000),
@@ -109,6 +115,18 @@ impl Default for SupportSettings {
             },
         }
     }
+}
+
+/// Volumes that change where supports go: each object's support blockers
+/// and enforcers, sliced on its layers.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SupportVolumes {
+    /// On each layer, where overhangs get no support. Missing layers have
+    /// none.
+    pub blockers: Vec<Vec<ExPolygon>>,
+    /// On each layer, where everything unsupported gets support. Missing
+    /// layers have none.
+    pub enforcers: Vec<Vec<ExPolygon>>,
 }
 
 /// The support printed on one layer.
@@ -141,6 +159,7 @@ pub struct SupportLayer {
 /// * `outline` - The object's area on each layer.
 /// * `settings` - Where supports go and how they are filled.
 /// * `flows` - The support line's flow on each layer.
+/// * `volumes` - Support blockers and enforcers; the default has none.
 ///
 /// # Returns
 ///
@@ -156,7 +175,7 @@ pub struct SupportLayer {
 ///
 /// ```
 /// use layerforge_core::{Coord, Point2, Polygon, fixed_layers, union};
-/// use layerforge_path::{Flow, SupportSettings, generate_supports};
+/// use layerforge_path::{Flow, SupportSettings, SupportVolumes, generate_supports};
 ///
 /// let mm = |value| Coord::from_mm(value).expect("in range");
 /// let rectangle = |x0: f64, x1: f64| {
@@ -171,7 +190,8 @@ pub struct SupportLayer {
 /// outline.extend(vec![rectangle(0.0, 10.0); 2]);
 /// let flows = vec![Flow::new(mm(0.4), mm(0.2))?; layers.len()];
 ///
-/// let support = generate_supports(&layers, &outline, &SupportSettings::default(), &flows)?;
+/// let settings = SupportSettings::default();
+/// let support = generate_supports(&layers, &outline, &settings, &flows, &SupportVolumes::default())?;
 ///
 /// // Columns stand on the bed either side of the wall, up to a 0.2 mm gap
 /// // under the shelf.
@@ -185,6 +205,7 @@ pub fn generate_supports(
     outline: &[Vec<ExPolygon>],
     settings: &SupportSettings,
     flows: &[Flow],
+    volumes: &SupportVolumes,
 ) -> Result<Vec<SupportLayer>, PathError> {
     let count = layers.len().min(outline.len()).min(flows.len());
     let (layers, outline, flows) = (&layers[..count], &outline[..count], &flows[..count]);
@@ -196,7 +217,7 @@ pub fn generate_supports(
             layers[..index].partition_point(|layer| layer.slice_z().units() <= limit)
         })
         .collect();
-    let mut contacts = contacts(layers, outline, settings)?;
+    let mut contacts = contacts(layers, outline, settings, volumes)?;
     // A new column must not start on the part.
     contacts
         .par_iter_mut()
@@ -236,32 +257,51 @@ pub fn generate_supports(
 }
 
 /// The contact areas each layer's support column starts from, indexed by
-/// the layer the column's top is on: around every overhang, the part of
-/// its layer not over the layer below, grown by the expansion and placed on
-/// the highest layer that leaves the top gap under it.
+/// the layer the column's top is on: around every overhang outside the
+/// blockers, and inside the enforcers, the part of its layer not over the
+/// layer below, grown by the expansion and placed on the highest layer
+/// that leaves the top gap under it.
 fn contacts(
     layers: &[Layer],
     outline: &[Vec<ExPolygon>],
     settings: &SupportSettings,
+    volumes: &SupportVolumes,
 ) -> Result<Vec<Vec<ExPolygon>>, PathError> {
     let angle = settings.max_overhang_angle_deg;
-    let overhangs = overhang_areas(layers, outline, angle)?;
+    let overhangs = if settings.automatic {
+        overhang_areas(layers, outline, angle)?
+    } else {
+        vec![Vec::new(); outline.len()]
+    };
     let tan = angle.to_radians().tan();
     let found: Vec<Vec<ExPolygon>> = overhangs
         .par_iter()
         .enumerate()
         .map(|(index, overhang)| {
+            let enforcer = on_layer(&volumes.enforcers, index);
             // Only layers over another one have overhangs.
-            if overhang.is_empty() || index == 0 {
+            if index == 0 || (overhang.is_empty() && enforcer.is_empty()) {
                 return Vec::new();
             }
-            // The overhang starts `reach` out from the layer below; growing
-            // it as far takes in the rest of the layer's new part there.
-            #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-            let reach = (layers[index].height().units() as f64 * tan).round() as i64;
-            let near = offset(overhang, Coord::from_units(reach), OffsetJoin::Miter);
             let unsupported = difference(&outline[index], &outline[index - 1]);
-            let contact = intersection(&unsupported, &near);
+            let mut contact = if overhang.is_empty() {
+                Vec::new()
+            } else {
+                // The overhang starts `reach` out from the layer below;
+                // growing it as far takes in the rest of the layer's new
+                // part there.
+                #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+                let reach = (layers[index].height().units() as f64 * tan).round() as i64;
+                let near = offset(overhang, Coord::from_units(reach), OffsetJoin::Miter);
+                let found = intersection(&unsupported, &near);
+                match on_layer(&volumes.blockers, index) {
+                    [] => found,
+                    blocker => difference(&found, blocker),
+                }
+            };
+            if !enforcer.is_empty() {
+                contact = union_regions(&contact, &intersection(&unsupported, enforcer));
+            }
             widen(&contact, settings.expansion)
         })
         .collect();
@@ -292,6 +332,11 @@ fn contacts(
             });
     }
     Ok(by_top)
+}
+
+/// A volume's regions on one layer; none past its last layer.
+fn on_layer(regions: &[Vec<ExPolygon>], index: usize) -> &[ExPolygon] {
+    regions.get(index).map_or(&[], Vec::as_slice)
 }
 
 /// The highest layer under layer `index` whose top leaves a gap of about
@@ -471,7 +516,13 @@ mod tests {
         let height = mm(0.2 * outline.len() as f64);
         let layers = fixed_layers(height, mm(0.2), mm(0.2)).expect("valid heights");
         let flows = vec![Flow::new(mm(0.4), mm(0.2)).expect("valid"); layers.len()];
-        generate_supports(&layers, outline, settings, &flows)
+        generate_supports(
+            &layers,
+            outline,
+            settings,
+            &flows,
+            &SupportVolumes::default(),
+        )
     }
 
     /// A 2 mm wide wall five layers tall carrying a 10 mm shelf two layers
@@ -622,6 +673,84 @@ mod tests {
         let support = support_for(&shelf_on_a_wall(), &settings).expect("valid");
 
         assert_ne!(support[4].interface, []);
+    }
+
+    /// Volumes covering the given x range on every layer of the shelf.
+    fn volume(x0: f64, x1: f64) -> Vec<Vec<ExPolygon>> {
+        vec![rectangle(x0, x1); shelf_on_a_wall().len()]
+    }
+
+    /// Supports for the shelf on a wall with some volumes.
+    fn shelf_support(settings: &SupportSettings, volumes: &SupportVolumes) -> Vec<SupportLayer> {
+        let outline = shelf_on_a_wall();
+        let layers = fixed_layers(mm(1.4), mm(0.2), mm(0.2)).expect("valid heights");
+        let flows = vec![Flow::new(mm(0.4), mm(0.2)).expect("valid"); layers.len()];
+        generate_supports(&layers, &outline, settings, &flows, volumes).expect("valid")
+    }
+
+    fn whole(layer: &SupportLayer) -> f64 {
+        area(&layer.base) + area(&layer.interface)
+    }
+
+    #[test]
+    fn blockers_take_away_the_overhangs_inside_them() {
+        // Over the whole left side and the wall.
+        let volumes = SupportVolumes {
+            blockers: volume(-1.0, 5.0),
+            enforcers: Vec::new(),
+        };
+
+        let support = shelf_support(&SupportSettings::default(), &volumes);
+
+        // Only the right side, 6.35 to 10 mm, keeps its column.
+        assert!(
+            (whole(&support[0]) - 36.5).abs() < 0.02,
+            "{}",
+            whole(&support[0])
+        );
+    }
+
+    #[test]
+    fn enforcers_support_what_is_inside_them_whatever_the_angle() {
+        // A 60 degree limit is never reached when nothing may overhang
+        // less than vertical, so only the enforced left side is supported.
+        let settings = SupportSettings {
+            automatic: false,
+            ..SupportSettings::default()
+        };
+        let volumes = SupportVolumes {
+            blockers: Vec::new(),
+            enforcers: volume(-1.0, 3.0),
+        };
+
+        let support = shelf_support(&settings, &volumes);
+
+        // 0 to 3 mm of the shelf's left side, all clear of the wall.
+        assert!(
+            (whole(&support[0]) - 30.0).abs() < 0.02,
+            "{}",
+            whole(&support[0])
+        );
+        assert_eq!(
+            shelf_support(&settings, &SupportVolumes::default())[0].paths,
+            []
+        );
+    }
+
+    #[test]
+    fn enforcers_reach_slopes_too_steep_for_automatic_support() {
+        let volumes = SupportVolumes {
+            blockers: Vec::new(),
+            enforcers: vec![rectangle(0.0, 20.0); 20],
+        };
+        let layers = fixed_layers(mm(4.0), mm(0.2), mm(0.2)).expect("valid heights");
+        let flows = vec![Flow::new(mm(0.4), mm(0.2)).expect("valid"); layers.len()];
+        let settings = SupportSettings::default();
+
+        let support =
+            generate_supports(&layers, &slope(0.3), &settings, &flows, &volumes).expect("valid");
+
+        assert_ne!(support[0].paths, []);
     }
 
     #[test]

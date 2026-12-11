@@ -8,6 +8,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Support blockers and enforcers (`SupportVolumes`, `slice_parts`):
+  overhangs inside a blocker get no support, and everything unsupported
+  inside an enforcer does, however gentle its slope.
+  `SupportSettings::automatic` turns angle-based overhangs off, so only
+  enforcers place support. The `slice` command slices each object's
+  blocker and enforcer parts and follows Creality's manual support types
+  instead of noting them. `generate_supports` takes the volumes as a fifth
+  argument.
+
 - Rafts (`generate_raft`, `RaftSettings`): layers of support material
   under an object and its supports, grown past them, with a wider first
   layer at its own density, base lines crossing on alternate layers and
