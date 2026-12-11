@@ -8,6 +8,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Ironing: `IroningSettings` (type, pattern, flow, spacing, direction) on
+  each region's `SurfaceFill` adds a last pass over top surfaces (every
+  top, only the topmost layer, or every solid surface) with lines at the
+  ironing spacing and `flow_ratio` set to the ironing flow. A missing
+  direction follows the ironed surface's lines. `layerforge slice` reads
+  `ironing_type`, `ironing_pattern`, `ironing_flow`, `ironing_spacing`
+  and `ironing_angle`, reports ironing length and draws it in the SVG.
+- `ExtrusionPath::flow_ratio`, `InfillRole::Ironing`, `LayerPlace::last`.
 - Honeycomb infill: hexagonal cells drawn as pairs of wavy lines that meet
   side by side along the cells' upright walls, with the cell size that
   gives the density (side = 1.54 line pitches).

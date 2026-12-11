@@ -8,13 +8,14 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use layerforge_core::{
-    AdaptiveLayerSettings, Coord, ExPolygon, Layer, LayerSurfaces, Model, ModelObject, Polygon,
-    Settings, ShellSettings, SlicedObject, adaptive_layers, classify_regions, fixed_layers,
-    slice_object_regions,
+    AdaptiveLayerSettings, Coord, ExPolygon, Layer, LayerSurfaces, Model, ModelObject, Point2,
+    Polygon, Settings, ShellSettings, SlicedObject, adaptive_layers, classify_regions,
+    fixed_layers, slice_object_regions,
 };
 use layerforge_path::{
-    ExtrusionPath, Flow, InfillPattern, InfillSettings, SeamSettings, SurfaceFill, WallLoop,
-    WallSettings, Walls, generate_layer_infill, generate_layer_walls, place_layer_seams,
+    ExtrusionPath, Flow, InfillPattern, InfillRole, InfillSettings, IroningSettings, SeamSettings,
+    SurfaceFill, WallLoop, WallSettings, Walls, generate_layer_infill, generate_layer_walls,
+    place_layer_seams,
 };
 
 /// Layer heights used when neither the command line nor the project sets
@@ -44,12 +45,17 @@ const DEFAULT_SPARSE_DENSITY: f64 = 0.15;
 const DEFAULT_INFILL_ANGLE: f64 = 45.0;
 const DEFAULT_SPARSE_WALL_OVERLAP: f64 = 0.3;
 const DEFAULT_SOLID_WALL_OVERLAP: f64 = 0.25;
+/// Ironing used when the settings do not give it: flow as a fraction of
+/// the surface's, and line spacing in mm.
+const DEFAULT_IRONING_FLOW: f64 = 0.15;
+const DEFAULT_IRONING_SPACING: f64 = 0.1;
 /// Settings that name an infill pattern.
-const PATTERN_KEYS: [&str; 4] = [
+const PATTERN_KEYS: [&str; 5] = [
     "sparse_infill_pattern",
     "internal_solid_infill_pattern",
     "bottom_surface_pattern",
     "top_surface_pattern",
+    "ironing_pattern",
 ];
 
 /// Options of `layerforge slice`. Doc comments become `--help` text.
@@ -329,6 +335,28 @@ fn surface_fill(settings: &Settings, layer: &Layer, first_layer: bool) -> Result
         )?,
         bottom: solid("bottom_surface_pattern", "internal_solid_infill_line_width")?,
         top: solid("top_surface_pattern", "top_surface_line_width")?,
+        ironing: ironing_settings(settings)?,
+    })
+}
+
+/// Ironing from `ironing_type`, `ironing_pattern`, `ironing_flow`,
+/// `ironing_spacing` and `ironing_angle` (negative: follow the surface).
+fn ironing_settings(settings: &Settings) -> Result<IroningSettings> {
+    let kind = settings
+        .first("ironing_type")
+        .map(str::parse)
+        .transpose()?
+        .unwrap_or_default();
+    let (pattern, _) = fill_pattern(settings, "ironing_pattern", InfillPattern::Rectilinear);
+    let angle: f64 = number(settings, "ironing_angle").unwrap_or(-1.0);
+    Ok(IroningSettings {
+        kind,
+        pattern,
+        flow_ratio: fraction(settings, "ironing_flow").unwrap_or(DEFAULT_IRONING_FLOW),
+        spacing: Coord::from_mm(
+            number(settings, "ironing_spacing").unwrap_or(DEFAULT_IRONING_SPACING),
+        )?,
+        angle_deg: (angle >= 0.0).then_some(angle),
     })
 }
 
@@ -444,17 +472,25 @@ pub fn describe_slices(slices: &[ObjectSlices]) -> String {
             text,
             "  Area inside the walls over all layers: {infill_area:.1} mm^2"
         );
-        let (line_count, line_length) = object
-            .infill
-            .iter()
-            .flatten()
-            .fold((0, 0.0), |(count, length), line| {
-                (count + 1, length + line.length_mm())
-            });
+        let (line_count, line_length, ironing_length) =
+            object
+                .infill
+                .iter()
+                .flatten()
+                .fold((0, 0.0, 0.0), |(count, length, ironing), line| {
+                    if line.role == InfillRole::Ironing {
+                        (count, length, ironing + line.length_mm())
+                    } else {
+                        (count + 1, length + line.length_mm(), ironing)
+                    }
+                });
         let _ = writeln!(
             text,
             "  Infill: {line_count} lines, {line_length:.1} mm of line"
         );
+        if ironing_length > 0.0 {
+            let _ = writeln!(text, "  Ironing: {ironing_length:.1} mm of line");
+        }
         for note in &object.notes {
             let _ = writeln!(text, "  Note: {note}");
         }
@@ -582,20 +618,18 @@ pub fn layer_svg(slices: &[ObjectSlices], z_mm: Option<f64>) -> Result<String> {
     Ok(svg)
 }
 
-/// Append infill lines to an SVG, drawn as wide as their beads.
+/// Append infill lines to an SVG, drawn as wide as their beads, and
+/// ironing as thin lines over them.
 fn push_infill(svg: &mut String, lines: &[&ExtrusionPath]) {
     let mut lines_by_width: BTreeMap<i64, String> = BTreeMap::new();
+    let mut ironing = String::new();
     for line in lines {
-        let paths = lines_by_width.entry(line.flow.width().units()).or_default();
-        for (index, point) in line.points.iter().enumerate() {
-            let command = if index == 0 { 'M' } else { 'L' };
-            let _ = write!(
-                paths,
-                "{command}{:.4} {:.4} ",
-                point.x.to_mm(),
-                point.y.to_mm()
-            );
+        if line.role == InfillRole::Ironing {
+            push_polyline(&mut ironing, &line.points);
+            continue;
         }
+        let paths = lines_by_width.entry(line.flow.width().units()).or_default();
+        push_polyline(paths, &line.points);
     }
     for (width, paths) in lines_by_width {
         let _ = writeln!(
@@ -606,6 +640,16 @@ fn push_infill(svg: &mut String, lines: &[&ExtrusionPath]) {
             ),
             Coord::from_units(width).to_mm(),
             paths
+        );
+    }
+    if !ironing.is_empty() {
+        let _ = writeln!(
+            svg,
+            concat!(
+                r##"<path class="ironing" fill="none" stroke="#fdcb6e" stroke-opacity="0.6" "##,
+                r#"stroke-width="0.03" d="{}"/>"#
+            ),
+            ironing
         );
     }
 }
@@ -711,9 +755,9 @@ fn area(regions: &[ExPolygon]) -> f64 {
         .fold(0.0, |total, area| total + area)
 }
 
-/// Append one closed polygon as SVG path commands.
-fn push_path(svg: &mut String, polygon: &Polygon) {
-    for (index, point) in polygon.points().iter().enumerate() {
+/// Append an open line as SVG path commands.
+fn push_polyline(svg: &mut String, points: &[Point2]) {
+    for (index, point) in points.iter().enumerate() {
         let command = if index == 0 { 'M' } else { 'L' };
         let _ = write!(
             svg,
@@ -722,6 +766,11 @@ fn push_path(svg: &mut String, polygon: &Polygon) {
             point.y.to_mm()
         );
     }
+}
+
+/// Append one closed polygon as SVG path commands.
+fn push_path(svg: &mut String, polygon: &Polygon) {
+    push_polyline(svg, polygon.points());
     svg.push('Z');
 }
 
@@ -729,10 +778,10 @@ fn push_path(svg: &mut String, polygon: &Polygon) {
 mod tests {
     use layerforge_core::SettingValue;
     use layerforge_core::glam::Vec3;
-    use layerforge_path::InfillRole;
+    use layerforge_path::IroningType;
 
     use super::*;
-    use crate::tests::tetrahedron_model;
+    use crate::tests::{cube_model, tetrahedron_model};
 
     fn args() -> SliceArgs {
         SliceArgs {
@@ -1007,6 +1056,34 @@ mod tests {
         assert!(fill.internal_solid.alternate);
         assert!((fill.bottom.wall_overlap - 0.1).abs() < 1e-12);
         assert_eq!(unsupported_patterns(&settings), Vec::<String>::new());
+    }
+
+    #[test]
+    fn ironing_follows_the_settings() {
+        let mut model = cube_model();
+        for (key, value) in [
+            ("ironing_type", "top"),
+            ("ironing_flow", "12%"),
+            ("ironing_spacing", "0.15"),
+            ("ironing_angle", "-1"),
+        ] {
+            model
+                .settings
+                .insert(key, SettingValue::Single(value.into()));
+        }
+
+        let ironing = ironing_settings(&model.settings).expect("valid");
+        let slices = slice_model(&model, &args()).expect("valid");
+
+        assert_eq!(ironing.kind, IroningType::Top);
+        assert!((ironing.flow_ratio - 0.12).abs() < 1e-12);
+        assert_eq!(ironing.spacing, Coord::from_mm(0.15).expect("in range"));
+        assert_eq!(ironing.angle_deg, None);
+        assert!(describe_slices(&slices).contains("  Ironing: "));
+        model
+            .settings
+            .insert("ironing_type", SettingValue::Single("everywhere".into()));
+        assert!(slice_model(&model, &args()).is_err());
     }
 
     #[test]

@@ -301,6 +301,36 @@ mod tests {
         model(tetrahedron(&CLOSED))
     }
 
+    /// A one-object model holding a closed 10 mm cube named `cube`.
+    pub(crate) fn cube_model() -> Model {
+        let size = 10.0;
+        let vertices: Vec<Vec3> = [0.0, size]
+            .iter()
+            .flat_map(|&z| {
+                [(0.0, 0.0), (size, 0.0), (size, size), (0.0, size)]
+                    .map(|(x, y)| Vec3::new(x, y, z))
+            })
+            .collect();
+        // Two triangles per face, wound anticlockwise seen from outside.
+        let triangles = vec![
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [1, 2, 6],
+            [1, 6, 5],
+            [2, 3, 7],
+            [2, 7, 6],
+            [3, 0, 4],
+            [3, 4, 7],
+        ];
+        let mut cube = model(TriangleMesh::new(vertices, triangles).expect("valid cube"));
+        cube.objects[0].name = "cube".into();
+        cube
+    }
+
     fn model(mesh: TriangleMesh) -> Model {
         Model {
             objects: vec![ModelObject::from_mesh("tet", mesh)],

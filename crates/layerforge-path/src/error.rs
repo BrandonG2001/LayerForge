@@ -28,4 +28,11 @@ pub enum PathError {
         /// The rejected name.
         name: String,
     },
+    /// An ironing type name that is not one of `no ironing` (or `none`),
+    /// `top`, `topmost` and `solid`.
+    #[error("unknown ironing type {name:?}")]
+    UnknownIroningType {
+        /// The rejected name.
+        name: String,
+    },
 }

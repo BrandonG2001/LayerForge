@@ -8,6 +8,7 @@ mod flow;
 mod gyroid;
 mod honeycomb;
 mod infill;
+mod ironing;
 mod seams;
 mod walls;
 
@@ -17,5 +18,6 @@ pub use infill::{
     ExtrusionPath, InfillPattern, InfillRole, InfillSettings, LayerPlace, SurfaceFill, fill_lines,
     fill_surfaces, generate_layer_infill,
 };
+pub use ironing::{IroningSettings, IroningType};
 pub use seams::{SeamPosition, SeamSettings, place_layer_seams};
 pub use walls::{WallLoop, WallSettings, Walls, generate_layer_walls, generate_walls};
