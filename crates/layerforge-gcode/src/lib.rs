@@ -17,6 +17,7 @@ mod cooling;
 mod error;
 mod motion;
 mod order;
+mod overhang;
 mod plan;
 mod scarf;
 mod template;

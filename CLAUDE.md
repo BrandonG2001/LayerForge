@@ -54,6 +54,7 @@ shared doc: https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt. Tick items there 
       accel-to-decel, auxiliary fan, scarf flow ratio, Marlin machine limits
 - [x] Noted slicing settings: auto brim, inner-outer-inner walls, gap fill on
       top/bottom only, thick bridges
-- [ ] Overhanging walls: find them and give them the overhang fan
+- [x] Overhanging walls: find them and give them the overhang fan
+- [ ] Overhang speeds (`enable_overhang_speed`, by how far a wall hangs out)
 - [ ] Remaining infill patterns (Hilbert curve, Archimedean chords, octagram
       spiral and the rest Creality offers)

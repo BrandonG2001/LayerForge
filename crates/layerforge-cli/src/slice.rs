@@ -2104,6 +2104,29 @@ mod tests {
         assert!(text.contains("; png begin 32*32 "));
     }
 
+    #[test]
+    fn overhanging_walls_get_the_overhang_fan() {
+        let gcode = |threshold: &str| {
+            let model = upside_down_tetrahedron(&[
+                ("enable_support", "0"),
+                ("overhang_fan_threshold", threshold),
+                ("overhang_fan_speed", "80"),
+            ]);
+            let slices = slice_model(&model, &args()).expect("valid");
+            let mut out = Vec::new();
+            write_plate_gcode(&slices, &model, &mut out).expect("writes");
+            String::from_utf8(out).expect("ASCII")
+        };
+
+        // Each layer steps out about 0.14 mm: any overhang at all counts
+        // at 0%, but not even half of the outer wall hangs out.
+        let any = gcode("0%");
+        let most = gcode("50%");
+
+        assert!(any.contains(";TYPE:Overhang wall\nM106 S204\n"), "{any}");
+        assert!(!most.contains(";TYPE:Overhang wall"));
+    }
+
     /// The 6 mm tetrahedron flipped point down: its sloping face leans
     /// 54.7 degrees from horizontal. Supports are on, with `settings`.
     fn upside_down_tetrahedron(settings: &[(&str, &str)]) -> Model {

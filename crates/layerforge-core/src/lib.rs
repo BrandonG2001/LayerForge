@@ -32,6 +32,7 @@ pub use model::{Model, ModelObject, ObjectPart, PartKind, Plate, SettingValue, S
 pub use overrides::{SlicedObject, slice_object_regions};
 pub use regions::{
     LayerSurfaces, ShellSettings, classify_layers, classify_regions, overhang_areas,
+    unsupported_areas,
 };
 pub use repair::RepairReport;
 pub use slice::{

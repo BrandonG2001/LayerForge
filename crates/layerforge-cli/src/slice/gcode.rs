@@ -5,10 +5,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
-use super::{DEFAULT_RESOLUTION, SlicedPlate, number};
+use super::{DEFAULT_RESOLUTION, ObjectSlices, SlicedPlate, line_width, number};
 use anyhow::Result;
 use layerforge_core::{
-    Coord, Layer, Model, PartKind, Point2, SettingValue, Settings, TriangleMesh,
+    Coord, ExPolygon, Layer, Model, PartKind, Point2, SettingValue, Settings, TriangleMesh,
+    unsupported_areas,
 };
 use layerforge_gcode::{
     CoolingSettings, DetourLimit, Extrusion, Flavor, GcodeSettings, GcodeSummary, GcodeTemplates,
@@ -16,6 +17,11 @@ use layerforge_gcode::{
     RetractionMethod, RetractionSettings, ScarfSettings, Temperatures, Thumbnail, ThumbnailFormat,
     WallOrder, ZHop, fill_template, placeholders, plan_layer, render_thumbnail, write_gcode,
 };
+
+/// Share of an outer wall's width, in percent, that may hang past the
+/// layer below before the overhang fan comes on, when the project does
+/// not say.
+const DEFAULT_OVERHANG_FAN_THRESHOLD: f64 = 50.0;
 
 /// Everything printed at one height, and how thick that layer is.
 struct Level<'a> {
@@ -43,7 +49,8 @@ struct Level<'a> {
 ///
 /// # Errors
 ///
-/// Returns an error if drawing a thumbnail or writing fails.
+/// Returns an error if drawing a thumbnail or writing fails, or a line
+/// width is out of range.
 pub fn write_plate_gcode(
     plate: &SlicedPlate,
     model: &Model,
@@ -54,7 +61,12 @@ pub fn write_plate_gcode(
     for (layer, loops) in &plate.skirt {
         level(&mut levels, layer).adhesion.push(loops);
     }
-    for object in &plate.objects {
+    let unsupported = plate
+        .objects
+        .iter()
+        .map(overhang_fan_areas)
+        .collect::<Result<Vec<_>>>()?;
+    for (object_index, object) in plate.objects.iter().enumerate() {
         for (layer, raft) in &object.raft {
             level(&mut levels, layer).adhesion.push(&raft.paths);
         }
@@ -63,6 +75,7 @@ pub fn write_plate_gcode(
         }
         let wall_order = wall_order(&object.settings);
         let scarf = scarf_settings(&object.settings);
+        let unsupported = &unsupported[object_index];
         for (index, ((layer, walls), infill)) in object
             .layers
             .iter()
@@ -80,6 +93,7 @@ pub fn write_plate_gcode(
                 height: layer.height(),
                 wall_order,
                 scarf,
+                unsupported: unsupported.get(index).map_or(&[], Vec::as_slice),
             });
         }
     }
@@ -153,6 +167,29 @@ fn scarf_settings(settings: &Settings) -> Option<ScarfSettings> {
             .then(|| number(settings, "scarf_angle_threshold").unwrap_or(155.0)),
         flow_ratio: number(settings, "scarf_joint_flow_ratio").unwrap_or(defaults.flow_ratio),
     })
+}
+
+/// Where each layer of `object` overhangs enough for the overhang fan,
+/// when `enable_overhang_bridge_fan` is on: where more than
+/// `overhang_fan_threshold` (in percent, [`DEFAULT_OVERHANG_FAN_THRESHOLD`]
+/// when not set) of an outer wall's width would hang past the layer
+/// below. Empty when the fan is off.
+fn overhang_fan_areas(object: &ObjectSlices) -> Result<Vec<Vec<ExPolygon>>> {
+    let settings = &object.settings;
+    if number::<u8>(settings, "enable_overhang_bridge_fan").is_some_and(|value| value == 0) {
+        return Ok(Vec::new());
+    }
+    let threshold = settings
+        .first("overhang_fan_threshold")
+        .and_then(percent)
+        .unwrap_or(DEFAULT_OVERHANG_FAN_THRESHOLD)
+        / 100.0;
+    let width = line_width(settings, "outer_wall_line_width", false)?.to_mm();
+    // A wall's centre more than this past the layer below leaves more
+    // than `threshold` of its width hanging.
+    let reach = Coord::from_mm((threshold - 0.5) * width)?;
+    let reach = vec![reach; object.layers.len()];
+    Ok(unsupported_areas(object.sliced.outline(), &reach))
 }
 
 /// Whether a 0/1 setting is on.
@@ -283,18 +320,18 @@ fn wall_order(settings: &Settings) -> WallOrder {
 /// One line per setting, and one for what is not written yet.
 pub fn gcode_notes(settings: &Settings) -> Vec<String> {
     let mut notes = Vec::new();
-    cooling_notes(settings, &mut notes);
+    overhang_notes(settings, &mut notes);
     template_notes(settings, &mut notes);
     motion_notes(settings, &mut notes);
     scarf_notes(settings, &mut notes);
     notes
 }
 
-/// Notes on the fans and slowing down.
-fn cooling_notes(settings: &Settings, notes: &mut Vec<String>) {
-    if number::<u8>(settings, "enable_overhang_bridge_fan").is_none_or(|value| value != 0) {
+/// Notes on overhanging walls.
+fn overhang_notes(settings: &Settings, notes: &mut Vec<String>) {
+    if flag(settings, "enable_overhang_speed") {
         notes.push(
-            "overhang_fan_speed is used on bridges only; overhanging walls are not found yet"
+            "overhang speeds are not supported yet; overhanging walls print at wall speed"
                 .to_owned(),
         );
     }
@@ -424,8 +461,8 @@ fn flavor(settings: &Settings) -> Flavor {
 
 /// The part-cooling fan and slowing down from Creality's cooling
 /// settings: fan speeds by layer time, the layers with it off, the layer
-/// it is full by, bridges' fan (`overhang_fan_speed` when
-/// `enable_overhang_bridge_fan` is on), support interfaces' fan (none when
+/// it is full by, bridges' and overhanging walls' fan
+/// (`overhang_fan_speed` when `enable_overhang_bridge_fan` is on), support interfaces' fan (none when
 /// negative), slowing layers to `slow_down_layer_time`, and the auxiliary
 /// fan's `additional_cooling_fan_speed` when `auxiliary_fan` is on.
 fn cooling_settings(settings: &Settings) -> CoolingSettings {
@@ -433,17 +470,16 @@ fn cooling_settings(settings: &Settings) -> CoolingSettings {
     let read = |key, default: f64| number(settings, key).unwrap_or(default);
     let flag = |key, default: bool| number::<u8>(settings, key).map_or(default, |value| value != 0);
     let count = |key, default: usize| number(settings, key).unwrap_or(default);
+    let overhang_fan =
+        flag("enable_overhang_bridge_fan", true).then(|| read("overhang_fan_speed", 100.0));
     CoolingSettings {
         fan_min_speed: read("fan_min_speed", defaults.fan_min_speed),
         fan_max_speed: read("fan_max_speed", defaults.fan_max_speed),
         fan_layer_time: read("fan_cooling_layer_time", defaults.fan_layer_time),
         fan_off_layers: count("close_fan_the_first_x_layers", defaults.fan_off_layers),
         full_fan_layer: count("full_fan_speed_layer", defaults.full_fan_layer),
-        bridge_fan_speed: if flag("enable_overhang_bridge_fan", true) {
-            Some(read("overhang_fan_speed", 100.0))
-        } else {
-            None
-        },
+        bridge_fan_speed: overhang_fan,
+        overhang_fan_speed: overhang_fan,
         support_interface_fan_speed: number(settings, "support_material_interface_fan_speed")
             .filter(|&speed: &f64| speed >= 0.0),
         slow_down: flag("slow_down_for_layer_cooling", defaults.slow_down),

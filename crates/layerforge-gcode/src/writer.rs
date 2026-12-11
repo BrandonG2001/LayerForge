@@ -367,6 +367,7 @@ impl GcodeSummary {
 ///     lowered: Vec::new(),
 ///     feature: Feature::Skirt,
 ///     flow_ratio: 1.0,
+///     overhang: false,
 /// };
 /// let layers = [PlannedLayer {
 ///     z: mm(0.2),
@@ -424,11 +425,7 @@ pub fn write_gcode<W: Write>(
             if let Some(last) = layer.extrusions.last() {
                 line = Some(last);
                 z = layer.z.to_mm();
-                fan = Some(
-                    settings
-                        .cooling
-                        .feature_fan(last.feature, cooling.fan, number),
-                );
+                fan = Some(settings.cooling.feature_fan(last, cooling.fan, number));
                 commanded = settings.motion.commanded(Some(last.feature), number == 0);
             } else {
                 fan = Some(cooling.fan);
@@ -658,18 +655,19 @@ fn format_layer(
         }
     }
     let mut previous = entry.line;
-    let mut feature = None;
+    let mut label = None;
     for line in &layer.extrusions {
         // The layer's first line moves the nozzle to the layer's height.
-        head.travel(previous, line, feature.is_none());
-        if feature != Some(line.feature) {
-            feature = Some(line.feature);
-            let _ = writeln!(head.text, ";TYPE:{}", line.feature.label());
-            head.set_fan(
-                settings
-                    .cooling
-                    .feature_fan(line.feature, layer_fan, number),
-            );
+        head.travel(previous, line, label.is_none());
+        let line_label = if line.overhang {
+            "Overhang wall"
+        } else {
+            line.feature.label()
+        };
+        if label != Some(line_label) {
+            label = Some(line_label);
+            let _ = writeln!(head.text, ";TYPE:{line_label}");
+            head.set_fan(settings.cooling.feature_fan(line, layer_fan, number));
         }
         head.extrude(line);
         previous = Some(line);
@@ -1114,6 +1112,7 @@ mod tests {
             lowered: Vec::new(),
             feature,
             flow_ratio: 1.0,
+            overhang: false,
         }
     }
 
@@ -1375,6 +1374,49 @@ mod tests {
         // Slowed to the 10 mm/s floor: 10 mm in at most 1 s is far too
         // quick for the 5 seconds a layer takes.
         assert!(second.contains("E0.29691 F600"), "{second}");
+    }
+
+    #[test]
+    fn overhanging_walls_are_labelled_and_get_the_overhang_fan() {
+        let wall = |overhang| Extrusion {
+            overhang,
+            ..line(vec![at(0.0, 0.0), at(10.0, 0.0)], Feature::OuterWall)
+        };
+        let layers = [
+            layer(0.2, vec![wall(false)]),
+            layer(0.4, vec![wall(false), wall(true), wall(false)]),
+        ];
+        let settings = GcodeSettings {
+            cooling: CoolingSettings {
+                fan_min_speed: 40.0,
+                fan_max_speed: 40.0,
+                overhang_fan_speed: Some(100.0),
+                ..CoolingSettings::default()
+            },
+            ..GcodeSettings::default()
+        };
+
+        let (text, _) = with(&layers, &settings);
+
+        let second = &text[text.rfind(";LAYER_CHANGE").expect("two layers")..];
+        assert!(
+            second.contains(
+                ";TYPE:Overhang wall
+M106 S255
+"
+            ),
+            "{second}"
+        );
+        // Back to the layer's fan after it.
+        let after = &second[second.find(";TYPE:Overhang wall").expect("labelled")..];
+        assert!(
+            after.contains(
+                ";TYPE:Outer wall
+M106 S102
+"
+            ),
+            "{after}"
+        );
     }
 
     /// A skirt on the first layer and two outer walls on the second, with
