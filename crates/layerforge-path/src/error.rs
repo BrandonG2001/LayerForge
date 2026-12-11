@@ -21,4 +21,11 @@ pub enum PathError {
         /// The rejected name.
         name: String,
     },
+    /// An infill pattern name that is not one of `rectilinear`, `grid`
+    /// and `monotonic`.
+    #[error("unknown infill pattern {name:?}")]
+    UnknownInfillPattern {
+        /// The rejected name.
+        name: String,
+    },
 }

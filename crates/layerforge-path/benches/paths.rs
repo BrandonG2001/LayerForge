@@ -1,14 +1,14 @@
-//! Wall generation and seam placement over 550 layers of a wavy ring of
-//! 2,000 points per outline, layers in parallel.
+//! Wall generation, seam placement and infill over 550 layers of a wavy
+//! ring of 2,000 points per outline, layers in parallel.
 
 use std::f64::consts::TAU;
 use std::hint::black_box;
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
-use layerforge_core::{Coord, ExPolygon, Point2, Polygon, union};
+use layerforge_core::{Coord, ExPolygon, LayerSurfaces, Point2, Polygon, union};
 use layerforge_path::{
-    Flow, SeamPosition, SeamSettings, WallSettings, generate_layer_walls, generate_walls,
-    place_layer_seams,
+    Flow, InfillPattern, InfillSettings, SeamPosition, SeamSettings, SurfaceFill, WallSettings,
+    generate_layer_infill, generate_layer_walls, generate_walls, place_layer_seams,
 };
 
 const LAYERS: usize = 550;
@@ -33,7 +33,7 @@ fn wavy_ring(layer: usize) -> Vec<ExPolygon> {
     union(&[circle(40.0, false), circle(30.0, true)])
 }
 
-fn bench_walls(criterion: &mut Criterion) {
+fn bench_paths(criterion: &mut Criterion) {
     let layers: Vec<Vec<ExPolygon>> = (0..LAYERS).map(wavy_ring).collect();
     let mm = |value| Coord::from_mm(value).expect("in range");
     let settings = WallSettings {
@@ -44,7 +44,7 @@ fn bench_walls(criterion: &mut Criterion) {
     // Timing walls that silently came out empty would be meaningless.
     assert_eq!(generate_walls(&layers[0], &settings).loops.len(), 6);
 
-    let mut group = criterion.benchmark_group("walls");
+    let mut group = criterion.benchmark_group("paths");
     group.sample_size(10);
     let per_layer = vec![settings; LAYERS];
     group.bench_function("three_walls_550_layers", |bencher| {
@@ -67,8 +67,47 @@ fn bench_walls(criterion: &mut Criterion) {
             );
         });
     }
+    // Infill inside the walls: sparse on every layer, then solid on every
+    // layer as the worst case.
+    let lines = |pattern, density| InfillSettings {
+        pattern,
+        density,
+        angle_deg: 45.0,
+        alternate: true,
+        flow: settings.inner,
+        wall_overlap: 0.25,
+    };
+    let fill = SurfaceFill {
+        sparse: lines(InfillPattern::Grid, 0.15),
+        internal_solid: lines(InfillPattern::Monotonic, 1.0),
+        bottom: lines(InfillPattern::Monotonic, 1.0),
+        top: lines(InfillPattern::Monotonic, 1.0),
+    };
+    let fills = vec![vec![fill]; LAYERS];
+    for (name, solid) in [
+        ("sparse_grid_infill_550_layers", false),
+        ("solid_infill_550_layers", true),
+    ] {
+        let surfaces: Vec<Vec<LayerSurfaces>> = layers
+            .iter()
+            .map(|area| {
+                let mut surfaces = LayerSurfaces::default();
+                if solid {
+                    surfaces.internal_solid.clone_from(area);
+                } else {
+                    surfaces.sparse.clone_from(area);
+                }
+                vec![surfaces]
+            })
+            .collect();
+        // Timing infill that silently came out empty would be meaningless.
+        assert_ne!(generate_layer_infill(&walls, &surfaces, &fills)[0], []);
+        group.bench_function(name, |bencher| {
+            bencher.iter(|| generate_layer_infill(black_box(&walls), &surfaces, &fills));
+        });
+    }
     group.finish();
 }
 
-criterion_group!(benches, bench_walls);
+criterion_group!(benches, bench_paths);
 criterion_main!(benches);
