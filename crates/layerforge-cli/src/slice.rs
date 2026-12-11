@@ -13,11 +13,11 @@ use layerforge_core::{
     fixed_layers, slice_object_regions,
 };
 use layerforge_path::{
-    BridgeFill, ExtrusionPath, Flow, FuzzySkinSettings, InfillPattern, InfillRole, InfillSettings,
-    IroningSettings, PathError, SeamSettings, SupportFill, SupportLayer, SupportSettings,
-    SurfaceFill, ThinSettings, VariableWidthLine, WallGenerator, WallLoop, WallSettings, Walls,
-    apply_fuzzy_skin, generate_layer_infill, generate_layer_walls, generate_supports,
-    place_layer_seams,
+    BridgeFill, Brim, BrimSettings, BrimType, ExtrusionPath, Flow, FuzzySkinSettings,
+    InfillPattern, InfillRole, InfillSettings, IroningSettings, PathError, SeamSettings,
+    SupportFill, SupportLayer, SupportSettings, SurfaceFill, ThinSettings, VariableWidthLine,
+    WallGenerator, WallLoop, WallSettings, Walls, apply_fuzzy_skin, generate_layer_infill,
+    generate_layer_walls, generate_supports, place_layer_seams, plate_brims, skirt_loops,
 };
 
 /// Layer heights used when neither the command line nor the project sets
@@ -54,6 +54,9 @@ const DEFAULT_SOLID_WALL_OVERLAP: f64 = 0.25;
 /// the surface's, and line spacing in mm.
 const DEFAULT_IRONING_FLOW: f64 = 0.15;
 const DEFAULT_IRONING_SPACING: f64 = 0.1;
+/// Skirt and brim sizes used when the project does not set them, in mm.
+const DEFAULT_SKIRT_DISTANCE: f64 = 2.0;
+const DEFAULT_BRIM_WIDTH: f64 = 5.0;
 /// Settings that name an infill pattern.
 const PATTERN_KEYS: [&str; 5] = [
     "sparse_infill_pattern",
@@ -102,104 +105,261 @@ pub struct ObjectSlices {
     infill: Vec<Vec<ExtrusionPath>>,
     /// Support of each layer; empty when supports are off.
     supports: Vec<SupportLayer>,
+    /// The brim round the first layer.
+    brim: Brim,
+    /// The object's settings, over the project's.
+    settings: Settings,
     /// Settings that could not be followed exactly.
     notes: Vec<String>,
 }
 
-/// Slice every object in the model.
+/// Every object on the plate, and the skirt round them.
+pub struct SlicedPlate {
+    /// Each object, in model order.
+    objects: Vec<ObjectSlices>,
+    /// The skirt's loops on each layer it reaches, bottom up.
+    skirt: Vec<(Layer, Vec<ExtrusionPath>)>,
+}
+
+/// Slice every object in the model, then add brims and the skirt.
 ///
 /// # Errors
 ///
-/// Returns an error for invalid layer heights or geometry outside the
-/// supported coordinate range.
-pub fn slice_model(model: &Model, args: &SliceArgs) -> Result<Vec<ObjectSlices>> {
-    model
+/// Returns an error for invalid layer heights, geometry outside the
+/// supported coordinate range, or an unknown brim type.
+pub fn slice_model(model: &Model, args: &SliceArgs) -> Result<SlicedPlate> {
+    let mut objects = model
         .objects
         .iter()
-        .map(|object| {
-            let object_settings = object.region_settings(&model.settings, &[]);
-            let layers = plan_layers(object, &object_settings, args)?;
-            let resolution = Coord::from_mm(
-                number(&object_settings, "resolution").unwrap_or(DEFAULT_RESOLUTION),
-            )?;
-            let sliced = slice_object_regions(object, &layers, resolution)
-                .with_context(|| format!("could not slice {}", object.name))?;
-            let region_settings: Vec<Settings> = sliced
-                .regions()
+        .map(|object| slice_object(model, object, args))
+        .collect::<Result<Vec<_>>>()?;
+    add_brims(&mut objects)?;
+    let skirt = skirt(&model.settings, &objects)?;
+    Ok(SlicedPlate { objects, skirt })
+}
+
+/// Slice one object: its layers, surfaces, walls, infill and supports.
+fn slice_object(model: &Model, object: &ModelObject, args: &SliceArgs) -> Result<ObjectSlices> {
+    let object_settings = object.region_settings(&model.settings, &[]);
+    let layers = plan_layers(object, &object_settings, args)?;
+    let resolution =
+        Coord::from_mm(number(&object_settings, "resolution").unwrap_or(DEFAULT_RESOLUTION))?;
+    let sliced = slice_object_regions(object, &layers, resolution)
+        .with_context(|| format!("could not slice {}", object.name))?;
+    let region_settings: Vec<Settings> = sliced
+        .regions()
+        .iter()
+        .map(|parts| object.region_settings(&model.settings, parts))
+        .collect();
+    let shells = region_settings
+        .iter()
+        .map(shell_settings)
+        .collect::<Result<Vec<_>>>()?;
+    let overhang_angle = max_overhang_angle(&object_settings);
+    let surfaces = classify_regions(&layers, &sliced, &shells, overhang_angle)?;
+    let region_labels = sliced
+        .regions()
+        .iter()
+        .map(|parts| region_label(object, parts))
+        .collect();
+    // Walls follow the object's outline, so they use its settings;
+    // modifiers do not change them.
+    let wall_settings = layers
+        .iter()
+        .enumerate()
+        .map(|(index, layer)| wall_settings(&object_settings, layer, index == 0))
+        .collect::<Result<Vec<_>>>()?;
+    let mut walls = generate_layer_walls(sliced.outline(), &wall_settings);
+    place_layer_seams(&mut walls, &seam_settings(&object_settings)?);
+    let heights: Vec<Coord> = layers.iter().map(|layer| layer.top).collect();
+    apply_fuzzy_skin(&mut walls, &heights, &fuzzy_settings(&object_settings)?);
+    let fills = layers
+        .iter()
+        .enumerate()
+        .map(|(index, layer)| {
+            region_settings
                 .iter()
-                .map(|parts| object.region_settings(&model.settings, parts))
-                .collect();
-            let shells = region_settings
-                .iter()
-                .map(shell_settings)
-                .collect::<Result<Vec<_>>>()?;
-            let overhang_angle = max_overhang_angle(&object_settings);
-            let surfaces = classify_regions(&layers, &sliced, &shells, overhang_angle)?;
-            let region_labels = sliced
-                .regions()
-                .iter()
-                .map(|parts| region_label(object, parts))
-                .collect();
-            // Walls follow the object's outline, so they use its settings;
-            // modifiers do not change them.
-            let wall_settings = layers
-                .iter()
-                .enumerate()
-                .map(|(index, layer)| wall_settings(&object_settings, layer, index == 0))
-                .collect::<Result<Vec<_>>>()?;
-            let mut walls = generate_layer_walls(sliced.outline(), &wall_settings);
-            place_layer_seams(&mut walls, &seam_settings(&object_settings)?);
-            let heights: Vec<Coord> = layers.iter().map(|layer| layer.top).collect();
-            apply_fuzzy_skin(&mut walls, &heights, &fuzzy_settings(&object_settings)?);
-            let fills = layers
+                .map(|settings| surface_fill(settings, layer, index == 0))
+                .collect::<Result<Vec<_>>>()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let infill = generate_layer_infill(&walls, &surfaces, &fills, &layers);
+    let supports = match support_settings(&object_settings)? {
+        Some(support) => {
+            let flows = layers
                 .iter()
                 .enumerate()
                 .map(|(index, layer)| {
-                    region_settings
-                        .iter()
-                        .map(|settings| surface_fill(settings, layer, index == 0))
-                        .collect::<Result<Vec<_>>>()
+                    let width = line_width(&object_settings, "support_line_width", index == 0)?;
+                    Ok(Flow::new(width, layer.height())?)
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let infill = generate_layer_infill(&walls, &surfaces, &fills, &layers);
-            let supports = match support_settings(&object_settings)? {
-                Some(support) => {
-                    let flows = layers
-                        .iter()
-                        .enumerate()
-                        .map(|(index, layer)| {
-                            let width =
-                                line_width(&object_settings, "support_line_width", index == 0)?;
-                            Ok(Flow::new(width, layer.height())?)
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    generate_supports(&layers, sliced.outline(), &support, &flows)?
-                }
-                None => Vec::new(),
-            };
-            let mut notes: Vec<String> = region_settings
+            generate_supports(&layers, sliced.outline(), &support, &flows)?
+        }
+        None => Vec::new(),
+    };
+    let mut notes: Vec<String> = region_settings
+        .iter()
+        .flat_map(|settings| {
+            let mut notes = unsupported_patterns(settings);
+            notes.extend(wall_notes(settings));
+            notes.extend(bridge_notes(settings));
+            notes
+        })
+        .collect();
+    notes.extend(support_notes(&object_settings));
+    notes.extend(brim_notes(&object_settings));
+    notes.sort_unstable();
+    notes.dedup();
+    Ok(ObjectSlices {
+        name: object.name.clone(),
+        layers,
+        sliced,
+        region_labels,
+        surfaces,
+        walls,
+        infill,
+        supports,
+        brim: Brim::default(),
+        settings: object_settings,
+        notes,
+    })
+}
+
+/// The flow of a plain line on one layer of an object: `line_width`, or
+/// `initial_layer_line_width` on the first layer.
+fn plain_flow(settings: &Settings, layer: &Layer, first_layer: bool) -> Result<Flow> {
+    Ok(Flow::new(
+        line_width(settings, "line_width", first_layer)?,
+        layer.height(),
+    )?)
+}
+
+/// A brim from `brim_type`, `brim_width`, `brim_object_gap`,
+/// `brim_ears_max_angle` and `brim_ears_detection_length`. Creality's
+/// `auto_brim` is not followed yet and gives none.
+fn brim_settings(settings: &Settings) -> Result<BrimSettings> {
+    let defaults = BrimSettings::default();
+    let length = |key, default: Coord| -> Result<Coord> {
+        Ok(number(settings, key)
+            .map(Coord::from_mm)
+            .transpose()?
+            .unwrap_or(default))
+    };
+    let kind = match settings.first("brim_type").map(str::trim) {
+        None | Some("auto_brim") => BrimType::None,
+        Some(name) => name.parse()?,
+    };
+    // A brim of no width, as `auto_brim` projects save, takes the default.
+    let width = length("brim_width", Coord::default())?;
+    Ok(BrimSettings {
+        kind,
+        width: if width.units() > 0 {
+            width
+        } else {
+            Coord::from_mm(DEFAULT_BRIM_WIDTH)?
+        },
+        object_gap: length("brim_object_gap", defaults.object_gap)?,
+        ear_max_angle_deg: number(settings, "brim_ears_max_angle")
+            .unwrap_or(defaults.ear_max_angle_deg),
+        ear_detection_length: length("brim_ears_detection_length", defaults.ear_detection_length)?,
+    })
+}
+
+/// A note when the brim type is not followed exactly.
+fn brim_notes(settings: &Settings) -> Vec<String> {
+    if settings.first("brim_type").map(str::trim) == Some("auto_brim") {
+        vec!["brim_type \"auto_brim\" is not supported yet; no brim".to_owned()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Give every object its brim, each kept clear of the other objects.
+fn add_brims(objects: &mut [ObjectSlices]) -> Result<()> {
+    let footprints: Vec<Vec<ExPolygon>> = objects
+        .iter()
+        .map(|object| object.sliced.outline().first().cloned().unwrap_or_default())
+        .collect();
+    let settings = objects
+        .iter()
+        .map(|object| brim_settings(&object.settings))
+        .collect::<Result<Vec<_>>>()?;
+    let first_layer = Layer {
+        bottom: Coord::default(),
+        top: Coord::from_mm(DEFAULT_LAYER_HEIGHT)?,
+    };
+    let flows = objects
+        .iter()
+        .map(|object| {
+            let layer = object.layers.first().unwrap_or(&first_layer);
+            plain_flow(&object.settings, layer, true)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for (object, brim) in objects
+        .iter_mut()
+        .zip(plate_brims(&footprints, &settings, &flows))
+    {
+        object.brim = brim;
+    }
+    Ok(())
+}
+
+/// The skirt from `skirt_loops`, `skirt_distance`, `skirt_height` (in
+/// layers) and `skirt_type`: round all the objects together (`combined`)
+/// or each on its own (`perobject`). It goes round each object's first
+/// layer, brim and first support layer, on the layers of the tallest
+/// object.
+fn skirt(
+    settings: &Settings,
+    objects: &[ObjectSlices],
+) -> Result<Vec<(Layer, Vec<ExtrusionPath>)>> {
+    let loops: usize = number(settings, "skirt_loops").unwrap_or(0);
+    let Some(tallest) = objects
+        .iter()
+        .map(|object| &object.layers)
+        .max_by_key(|layers| layers.len())
+    else {
+        return Ok(Vec::new());
+    };
+    if loops == 0 {
+        return Ok(Vec::new());
+    }
+    let distance =
+        Coord::from_mm(number(settings, "skirt_distance").unwrap_or(DEFAULT_SKIRT_DISTANCE))?;
+    let height: usize = number(settings, "skirt_height").unwrap_or(1);
+    let footprint = |object: &ObjectSlices| -> Vec<ExPolygon> {
+        let support = object.supports.first();
+        object
+            .sliced
+            .outline()
+            .first()
+            .into_iter()
+            .flatten()
+            .chain(&object.brim.area)
+            .chain(
+                support
+                    .into_iter()
+                    .flat_map(|layer| layer.base.iter().chain(&layer.interface)),
+            )
+            .cloned()
+            .collect()
+    };
+    let groups: Vec<Vec<ExPolygon>> = match settings.first("skirt_type").map(str::trim) {
+        Some("perobject") => objects.iter().map(footprint).collect(),
+        _ => vec![objects.iter().flat_map(footprint).collect()],
+    };
+    tallest
+        .iter()
+        .take(height.max(1))
+        .enumerate()
+        .map(|(index, layer)| {
+            let flow = plain_flow(settings, layer, index == 0)?;
+            let paths = groups
                 .iter()
-                .flat_map(|settings| {
-                    let mut notes = unsupported_patterns(settings);
-                    notes.extend(wall_notes(settings));
-                    notes.extend(bridge_notes(settings));
-                    notes
-                })
+                .flat_map(|group| skirt_loops(group, loops, distance, flow))
                 .collect();
-            notes.extend(support_notes(&object_settings));
-            notes.sort_unstable();
-            notes.dedup();
-            Ok(ObjectSlices {
-                name: object.name.clone(),
-                layers,
-                sliced,
-                region_labels,
-                surfaces,
-                walls,
-                infill,
-                supports,
-                notes,
-            })
+            Ok((*layer, paths))
         })
         .collect()
 }
@@ -684,9 +844,9 @@ fn plan_layers(object: &ModelObject, settings: &Settings, args: &SliceArgs) -> R
 }
 
 /// Summary of each object's layers.
-pub fn describe_slices(slices: &[ObjectSlices]) -> String {
+pub fn describe_slices(plate: &SlicedPlate) -> String {
     let mut text = String::new();
-    for object in slices {
+    for object in &plate.objects {
         let heights = object.layers.iter().map(|layer| layer.height().to_mm());
         let (thinnest, thickest) = heights.fold((f64::INFINITY, 0.0_f64), |(low, high), height| {
             (low.min(height), high.max(height))
@@ -735,6 +895,20 @@ pub fn describe_slices(slices: &[ObjectSlices]) -> String {
                 .sum();
             let _ = writeln!(text, "    {:<15}{total:.1}", kind.name());
         }
+    }
+    if let Some((_, first)) = plate.skirt.first() {
+        let length: f64 = plate
+            .skirt
+            .iter()
+            .flat_map(|(_, loops)| loops)
+            .map(ExtrusionPath::length_mm)
+            .sum();
+        let _ = writeln!(
+            text,
+            "Skirt: {} loops on {} layers, {length:.1} mm of line",
+            first.len(),
+            plate.skirt.len()
+        );
     }
     text
 }
@@ -808,6 +982,11 @@ fn describe_paths(text: &mut String, object: &ObjectSlices) {
             "  Support: {base:.1} mm of line, interface {interface:.1} mm"
         );
     }
+    let brim = &object.brim.loops;
+    if !brim.is_empty() {
+        let length: f64 = brim.iter().map(ExtrusionPath::length_mm).sum();
+        let _ = writeln!(text, "  Brim: {} loops, {length:.1} mm of line", brim.len());
+    }
 }
 
 /// Sum of each layer's height times its area, given by `area_of(layer
@@ -826,7 +1005,8 @@ fn volume(layers: &[Layer], area_of: impl Fn(usize) -> f64) -> f64 {
 /// # Errors
 ///
 /// Returns an error if no object has a layer at that height.
-pub fn layer_svg(slices: &[ObjectSlices], z_mm: Option<f64>) -> Result<String> {
+pub fn layer_svg(plate: &SlicedPlate, z_mm: Option<f64>) -> Result<String> {
+    let slices = &plate.objects;
     let tallest = slices
         .iter()
         .filter_map(|object| object.layers.last())
@@ -860,9 +1040,22 @@ pub fn layer_svg(slices: &[ObjectSlices], z_mm: Option<f64>) -> Result<String> {
     if regions.is_empty() {
         bail!("no object has a layer at {z} mm");
     }
+    let skirt = || {
+        plate
+            .skirt
+            .iter()
+            .filter(|(layer, _)| layer.bottom.to_mm() <= z && z < layer.top.to_mm())
+            .flat_map(|(_, loops)| loops)
+    };
+    // Brims and the skirt reach past the objects; the drawing takes them in.
+    let brims = picked
+        .iter()
+        .filter(|&&(_, index)| index == 0)
+        .flat_map(|(object, _)| &object.brim.loops);
     let points = regions
         .iter()
         .flat_map(|region| region.contour.points())
+        .chain(brims.chain(skirt()).flat_map(|line| &line.points))
         .map(|point| (point.x.to_mm(), point.y.to_mm()));
     let (min_x, min_y, max_x, max_y) = points.fold(
         (
@@ -906,14 +1099,19 @@ pub fn layer_svg(slices: &[ObjectSlices], z_mm: Option<f64>) -> Result<String> {
             );
         }
     }
-    push_layer_paths(&mut svg, &picked);
+    push_layer_paths(&mut svg, &picked, skirt());
     svg.push_str("</g>\n</svg>\n");
     Ok(svg)
 }
 
-/// Append the paths of each picked object's layer to an SVG: infill, gap
-/// fill and walls whose width changes, then walls of one width on top.
-fn push_layer_paths(svg: &mut String, picked: &[(&ObjectSlices, usize)]) {
+/// Append the paths of each picked object's layer to an SVG: skirt, brim,
+/// support and infill, gap fill and walls whose width changes, then walls
+/// of one width on top.
+fn push_layer_paths<'a>(
+    svg: &mut String,
+    picked: &[(&'a ObjectSlices, usize)],
+    skirt: impl Iterator<Item = &'a ExtrusionPath>,
+) {
     let layer_walls = || picked.iter().map(|&(object, index)| &object.walls[index]);
     let (walls, varying): (Vec<&WallLoop>, Vec<&WallLoop>) = layer_walls()
         .flat_map(|walls| &walls.loops)
@@ -942,10 +1140,13 @@ fn push_layer_paths(svg: &mut String, picked: &[(&ObjectSlices, usize)]) {
         .iter()
         .flat_map(|&(object, index)| {
             let support = object.supports.get(index).map(|layer| &layer.paths);
+            let brim = (index == 0).then_some(&object.brim.loops);
             object.infill[index]
                 .iter()
                 .chain(support.into_iter().flatten())
+                .chain(brim.into_iter().flatten())
         })
+        .chain(skirt)
         .collect();
     push_infill(svg, &infill);
     let gap_fill: Vec<&VariableWidthLine> =
@@ -959,7 +1160,7 @@ fn push_layer_paths(svg: &mut String, picked: &[(&ObjectSlices, usize)]) {
     );
 }
 
-/// Append infill and support lines to an SVG, drawn as wide as their
+/// Append infill, support, brim and skirt lines to an SVG, drawn as wide as their
 /// beads, and ironing as thin lines over them.
 fn push_infill(svg: &mut String, lines: &[&ExtrusionPath]) {
     // Keyed by class and width; a `BTreeMap` keeps the output in a fixed
@@ -973,6 +1174,7 @@ fn push_infill(svg: &mut String, lines: &[&ExtrusionPath]) {
                 continue;
             }
             InfillRole::Support | InfillRole::SupportInterface => "support",
+            InfillRole::Brim | InfillRole::Skirt => "adhesion",
             InfillRole::Sparse
             | InfillRole::InternalSolid
             | InfillRole::Bottom
@@ -985,10 +1187,10 @@ fn push_infill(svg: &mut String, lines: &[&ExtrusionPath]) {
         push_polyline(paths, &line.points);
     }
     for ((class, width), paths) in lines_by_width {
-        let colour = if class == "support" {
-            "#00b894"
-        } else {
-            "#636e72"
+        let colour = match class {
+            "support" => "#00b894",
+            "adhesion" => "#e17055",
+            _ => "#636e72",
         };
         let _ = writeln!(
             svg,
@@ -1297,7 +1499,7 @@ mod tests {
         let text = describe_slices(&slices);
 
         assert_eq!(
-            slices[0].region_labels,
+            slices.objects[0].region_labels,
             ["object settings", "dense (top_shell_layers)"]
         );
         assert!(text.contains(
@@ -1306,13 +1508,13 @@ mod tests {
         ));
         assert!(text.contains("    dense (top_shell_layers): "));
         // The regions together make up the whole object.
-        let whole = volume(&slices[0].layers, |index| {
-            area(&slices[0].sliced.outline()[index])
+        let whole = volume(&slices.objects[0].layers, |index| {
+            area(&slices.objects[0].sliced.outline()[index])
         });
         let parts: f64 = (0..2)
             .map(|region| {
-                volume(&slices[0].layers, |index| {
-                    area(slices[0].sliced.area(index, region))
+                volume(&slices.objects[0].layers, |index| {
+                    area(slices.objects[0].sliced.area(index, region))
                 })
             })
             .sum();
@@ -1331,7 +1533,7 @@ mod tests {
 
         let slices = slice_model(&model, &args()).expect("valid");
 
-        assert_eq!(slices[0].layers.len(), 20);
+        assert_eq!(slices.objects[0].layers.len(), 20);
     }
 
     #[test]
@@ -1365,7 +1567,7 @@ mod tests {
         let slices = slice_model(&model, &args()).expect("valid");
 
         // Every outer wall starts at its back (largest Y).
-        for outer in slices[0]
+        for outer in slices.objects[0]
             .walls
             .iter()
             .filter_map(|walls| walls.loops.first())
@@ -1384,8 +1586,8 @@ mod tests {
     fn infill_follows_the_settings() {
         let mut model = tetrahedron_model();
         let base = slice_model(&model, &args()).expect("valid");
-        let length = |slices: &[ObjectSlices]| -> f64 {
-            slices[0]
+        let length = |slices: &SlicedPlate| -> f64 {
+            slices.objects[0]
                 .infill
                 .iter()
                 .flatten()
@@ -1406,7 +1608,7 @@ mod tests {
         // No sparse infill: only the solid shells are filled.
         assert!(length(&slices) < length(&base));
         assert!(
-            slices[0]
+            slices.objects[0]
                 .infill
                 .iter()
                 .flatten()
@@ -1625,12 +1827,90 @@ mod tests {
 
         let slices = slice_model(&model, &args()).expect("slices");
 
-        let supports = &slices[0].supports;
-        assert_eq!(supports.len(), slices[0].layers.len());
+        let supports = &slices.objects[0].supports;
+        assert_eq!(supports.len(), slices.objects[0].layers.len());
         assert_ne!(supports[0].paths, []);
         assert!(describe_slices(&slices).contains("  Support: "));
         let svg = layer_svg(&slices, Some(1.0)).expect("a layer at 1 mm");
         assert!(svg.contains(r#"class="support""#));
+    }
+
+    #[test]
+    fn brim_settings_come_from_the_project() {
+        let mm = |value| Coord::from_mm(value).expect("in range");
+        let mut settings = Settings::default();
+        assert_eq!(
+            brim_settings(&settings).expect("valid").kind,
+            BrimType::None
+        );
+        settings.insert("brim_type", SettingValue::Single("auto_brim".into()));
+        assert_eq!(
+            brim_settings(&settings).expect("valid").kind,
+            BrimType::None
+        );
+        assert_eq!(brim_notes(&settings).len(), 1);
+        for (key, value) in [
+            ("brim_type", "brim_ears"),
+            ("brim_width", "3"),
+            ("brim_object_gap", "0.2"),
+            ("brim_ears_max_angle", "100"),
+            ("brim_ears_detection_length", "0.5"),
+        ] {
+            settings.insert(key, SettingValue::Single(value.into()));
+        }
+
+        let brim = brim_settings(&settings).expect("valid");
+
+        assert_eq!(
+            brim,
+            BrimSettings {
+                kind: BrimType::Ears,
+                width: mm(3.0),
+                object_gap: mm(0.2),
+                ear_max_angle_deg: 100.0,
+                ear_detection_length: mm(0.5),
+            }
+        );
+        assert_eq!(brim_notes(&settings), Vec::<String>::new());
+        settings.insert("brim_width", SettingValue::Single("0".into()));
+        assert_eq!(brim_settings(&settings).expect("valid").width, mm(5.0));
+        settings.insert("brim_type", SettingValue::Single("sideways".into()));
+        assert!(brim_settings(&settings).is_err());
+    }
+
+    #[test]
+    fn the_plate_gets_brims_and_a_skirt() {
+        let mut model = cube_model();
+        for (key, value) in [
+            ("brim_type", "outer_only"),
+            ("brim_width", "2"),
+            ("skirt_loops", "2"),
+            ("skirt_height", "3"),
+        ] {
+            model
+                .settings
+                .insert(key, SettingValue::Single(value.into()));
+        }
+
+        let plate = slice_model(&model, &args()).expect("valid");
+
+        assert_ne!(plate.objects[0].brim.loops, []);
+        assert_eq!(plate.skirt.len(), 3);
+        assert!(plate.skirt.iter().all(|(_, loops)| loops.len() == 2));
+        let text = describe_slices(&plate);
+        assert!(text.contains("  Brim: "));
+        assert!(text.contains("Skirt: 2 loops on 3 layers"));
+        let svg = layer_svg(&plate, Some(0.1)).expect("a first layer");
+        assert!(svg.contains(r#"class="adhesion""#));
+        // The inner loop goes round the brim, which reaches 2.1 mm out:
+        // 2 mm from it, plus half the line.
+        let skirt = &plate.skirt[0].1[1];
+        let left = skirt
+            .points
+            .iter()
+            .map(|point| point.x.to_mm())
+            .fold(f64::INFINITY, f64::min);
+        assert!((left + 2.1 + 2.0 + 0.21).abs() < 0.01, "{left}");
     }
 
     #[test]
@@ -1701,8 +1981,13 @@ mod tests {
 
         let slices = slice_model(&model, &args()).expect("valid");
 
-        assert!(slices[0].walls.iter().all(|walls| walls.loops.len() <= 1));
-        assert_eq!(slices[0].walls[0].loops.len(), 1);
+        assert!(
+            slices.objects[0]
+                .walls
+                .iter()
+                .all(|walls| walls.loops.len() <= 1)
+        );
+        assert_eq!(slices.objects[0].walls[0].loops.len(), 1);
     }
 
     #[test]

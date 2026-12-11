@@ -2,13 +2,11 @@
 //! moving their points in and out or changing their width, at points no
 //! farther apart than a set distance.
 
-use std::str::FromStr;
-
 use layerforge_core::{Coord, Point2, Polygon};
 use rayon::prelude::*;
 
 use crate::noise::{self, Perlin, cellular, random_fraction};
-use crate::{PathError, WallLoop, Walls};
+use crate::{WallLoop, Walls};
 
 /// Which walls get fuzzy skin.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -48,30 +46,6 @@ pub enum FuzzyNoise {
     RidgedMulti,
     /// Distance to random points: cells like scales or stones.
     Voronoi,
-}
-
-/// Parse fuzzy skin options by the names project files use.
-macro_rules! named {
-    ($type:ty, $setting:literal, $($name:literal => $value:expr),+ $(,)?) => {
-        impl FromStr for $type {
-            type Err = PathError;
-
-            /// Parse the option by the name a project file uses for it.
-            ///
-            /// # Errors
-            ///
-            /// Returns [`PathError::UnknownSettingValue`] for any other name.
-            fn from_str(name: &str) -> Result<Self, Self::Err> {
-                match name.trim() {
-                    $($name => Ok($value),)+
-                    other => Err(PathError::UnknownSettingValue {
-                        setting: $setting,
-                        name: other.to_owned(),
-                    }),
-                }
-            }
-        }
-    };
 }
 
 named!(FuzzyWalls, "fuzzy_skin",
@@ -522,7 +496,7 @@ mod tests {
         assert_eq!("ridgedmulti".parse(), Ok(FuzzyNoise::RidgedMulti));
         assert_eq!(
             "sideways".parse::<FuzzyMode>(),
-            Err(PathError::UnknownSettingValue {
+            Err(crate::PathError::UnknownSettingValue {
                 setting: "fuzzy_skin_mode",
                 name: "sideways".to_owned()
             })

@@ -8,10 +8,11 @@ use criterion::measurement::WallTime;
 use criterion::{BatchSize, BenchmarkGroup, Criterion, criterion_group, criterion_main};
 use layerforge_core::{Coord, ExPolygon, LayerSurfaces, Point2, Polygon, fixed_layers, union};
 use layerforge_path::{
-    BridgeFill, Flow, FuzzyNoise, FuzzySkinSettings, FuzzyWalls, InfillPattern, InfillSettings,
-    IroningSettings, SeamPosition, SeamSettings, SupportSettings, SurfaceFill, ThinSettings,
-    WallGenerator, WallSettings, Walls, apply_fuzzy_skin, generate_layer_infill,
-    generate_layer_walls, generate_supports, generate_walls, place_layer_seams,
+    BridgeFill, BrimSettings, BrimType, Flow, FuzzyNoise, FuzzySkinSettings, FuzzyWalls,
+    InfillPattern, InfillSettings, IroningSettings, SeamPosition, SeamSettings, SupportSettings,
+    SurfaceFill, ThinSettings, WallGenerator, WallSettings, Walls, apply_fuzzy_skin,
+    generate_layer_infill, generate_layer_walls, generate_supports, generate_walls,
+    place_layer_seams, plate_brims, skirt_loops,
 };
 
 const LAYERS: usize = 550;
@@ -125,6 +126,7 @@ fn bench_paths(criterion: &mut Criterion) {
     }
     bench_infill(&mut group, &layers, &walls, settings.inner);
     bench_supports(&mut group, settings.inner);
+    bench_adhesion(&mut group, &layers[0], settings.outer);
     group.finish();
 }
 
@@ -236,6 +238,51 @@ fn bench_supports(group: &mut BenchmarkGroup<'_, WallTime>, flow: Flow) {
     );
     group.bench_function("normal_supports_550_layers", |bencher| {
         bencher.iter(|| generate_supports(&layers, black_box(&outline), &settings, &flows));
+    });
+}
+
+/// A twelve-pointed star 40 mm across its points, each edge cut into
+/// short pieces: 2,400 points in all.
+fn star() -> Vec<ExPolygon> {
+    #[allow(clippy::cast_precision_loss)]
+    let corner = |index: usize| {
+        let angle = TAU * index as f64 / 24.0;
+        let radius = if index % 2 == 0 { 40.0 } else { 25.0 };
+        (100.0 + radius * angle.cos(), 100.0 + radius * angle.sin())
+    };
+    let points = (0..24).flat_map(|index| {
+        let ((x0, y0), (x1, y1)) = (corner(index), corner(index + 1));
+        (0..100).map(move |step| {
+            let along = f64::from(step) / 100.0;
+            Point2::from_mm(x0 + (x1 - x0) * along, y0 + (y1 - y0) * along).expect("in range")
+        })
+    });
+    union(&[Polygon::new(points.collect())])
+}
+
+/// Brims round the first layer and ears on a star, and a three-loop skirt.
+fn bench_adhesion(group: &mut BenchmarkGroup<'_, WallTime>, first: &[ExPolygon], flow: Flow) {
+    for (name, kind, footprint) in [
+        (
+            "outer_and_inner_brim",
+            BrimType::OuterAndInner,
+            first.to_vec(),
+        ),
+        ("brim_ears", BrimType::Ears, star()),
+    ] {
+        let footprints = [footprint];
+        let settings = [BrimSettings {
+            kind,
+            ..BrimSettings::default()
+        }];
+        assert_ne!(plate_brims(&footprints, &settings, &[flow])[0].loops, []);
+        group.bench_function(name, |bencher| {
+            bencher.iter(|| plate_brims(black_box(&footprints), &settings, &[flow]));
+        });
+    }
+    let distance = Coord::from_units(2_000_000);
+    group.bench_function("three_loop_skirt", |bencher| {
+        bencher.iter(|| skirt_loops(black_box(first), 3, distance, flow));
     });
 }
 

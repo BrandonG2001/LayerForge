@@ -124,7 +124,7 @@ impl FromStr for InfillPattern {
     }
 }
 
-/// What an infill line fills.
+/// What a line prints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum InfillRole {
     /// Sparse infill inside the part.
@@ -144,6 +144,11 @@ pub enum InfillRole {
     /// The dense layers of a support next to the part it holds up or
     /// stands on.
     SupportInterface,
+    /// Loops round the first layer of the part, holding it to the bed.
+    Brim,
+    /// Loops round everything on the plate, a distance away, priming the
+    /// nozzle.
+    Skirt,
 }
 
 /// One open extrusion line.

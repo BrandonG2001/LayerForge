@@ -1,9 +1,37 @@
 //! Extrusion paths for the LayerForge slicer: the walls around each layer's
-//! regions, where their seams go, inside them the infill, and the supports
-//! under their overhangs.
+//! regions, where their seams go, inside them the infill, the supports
+//! under their overhangs, and the skirt and brims on the first layer.
 //!
 //! Everything works in the fixed-point coordinates of `layerforge-core`.
 
+/// Implement `FromStr` for a settings enum, parsing each option by the name
+/// project files use for it. Defined before the modules so they can all
+/// use it: a `macro_rules!` macro is only visible after its definition.
+macro_rules! named {
+    ($type:ty, $setting:literal, $($name:literal => $value:expr),+ $(,)?) => {
+        impl std::str::FromStr for $type {
+            type Err = $crate::PathError;
+
+            /// Parse the option by the name a project file uses for it.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`PathError::UnknownSettingValue`](crate::PathError)
+            /// for any other name.
+            fn from_str(name: &str) -> Result<Self, Self::Err> {
+                match name.trim() {
+                    $($name => Ok($value),)+
+                    other => Err($crate::PathError::UnknownSettingValue {
+                        setting: $setting,
+                        name: other.to_owned(),
+                    }),
+                }
+            }
+        }
+    };
+}
+
+mod adhesion;
 mod arachne;
 mod bridge;
 mod error;
@@ -21,6 +49,7 @@ mod seams;
 mod support;
 mod walls;
 
+pub use adhesion::{Brim, BrimSettings, BrimType, plate_brims, skirt_loops};
 pub use error::PathError;
 pub use flow::Flow;
 pub use fuzzy::{FuzzyMode, FuzzyNoise, FuzzySkinSettings, FuzzyWalls, apply_fuzzy_skin};
