@@ -1,0 +1,690 @@
+//! Planning one layer: everything printed on it, in printing order.
+//!
+//! The skirt and brims come first, as they are given; then the supports,
+//! ordered for short travel; then each island of the objects in turn. An
+//! island is the area inside one outer wall: its walls go in wall order,
+//! nearest first at each depth, then its gap fill, then its infill.
+//!
+//! Infill and support lines are laid out in rows. Consecutive lines that
+//! start close to where the line before started or ended form a run,
+//! printed together; runs are ordered for short travel and may be printed
+//! backwards, last line first, which keeps monotonic lines monotonic.
+
+use layerforge_core::{Coord, Point2, Polygon};
+use layerforge_path::{ExtrusionPath, InfillRole, VariableWidthLine, Walls};
+
+use crate::order::{Piece, Visit, order_pieces};
+
+/// Farthest, in coordinate units (2 mm), a line may start from the start
+/// or end of the line before it and still continue its run.
+const RUN_LINK: f64 = 2e6;
+
+/// What a line prints, for its speed and the G-code's feature comments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Feature {
+    /// The outermost wall, the one that shows.
+    OuterWall,
+    /// Every wall inside the outer one.
+    InnerWall,
+    /// Lines filling the gaps between walls.
+    GapFill,
+    /// Sparse infill inside the part.
+    Sparse,
+    /// Solid infill inside the top and bottom shells.
+    InternalSolid,
+    /// The underside of the part.
+    Bottom,
+    /// The exposed top of the part.
+    Top,
+    /// Solid infill over air or sparse infill.
+    Bridge,
+    /// Smoothing passes over a top surface.
+    Ironing,
+    /// The body of a support.
+    Support,
+    /// The dense layers of a support next to the part.
+    SupportInterface,
+    /// Loops round an object's first layer.
+    Brim,
+    /// Loops round everything on the plate.
+    Skirt,
+}
+
+impl Feature {
+    /// The name G-code viewers know the feature by, as slicers write it
+    /// after `;TYPE:`.
+    ///
+    /// # Returns
+    ///
+    /// The feature's name.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OuterWall => "Outer wall",
+            Self::InnerWall => "Inner wall",
+            Self::GapFill => "Gap infill",
+            Self::Sparse => "Sparse infill",
+            Self::InternalSolid => "Internal solid infill",
+            Self::Bottom => "Bottom surface",
+            Self::Top => "Top surface",
+            Self::Bridge => "Bridge",
+            Self::Ironing => "Ironing",
+            Self::Support => "Support",
+            Self::SupportInterface => "Support interface",
+            Self::Brim => "Brim",
+            Self::Skirt => "Skirt",
+        }
+    }
+
+    /// The feature of an infill line.
+    fn of(role: InfillRole) -> Self {
+        match role {
+            InfillRole::Sparse => Self::Sparse,
+            InfillRole::InternalSolid => Self::InternalSolid,
+            InfillRole::Bottom => Self::Bottom,
+            InfillRole::Bridge => Self::Bridge,
+            InfillRole::Top => Self::Top,
+            InfillRole::Ironing => Self::Ironing,
+            InfillRole::Support => Self::Support,
+            InfillRole::SupportInterface => Self::SupportInterface,
+            InfillRole::Brim => Self::Brim,
+            InfillRole::Skirt => Self::Skirt,
+        }
+    }
+
+    /// The feature of a wall `depth` walls in.
+    fn wall(depth: usize) -> Self {
+        if depth == 0 {
+            Self::OuterWall
+        } else {
+            Self::InnerWall
+        }
+    }
+}
+
+/// One line printed without stopping, closed loops ending where they
+/// start.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Extrusion {
+    /// The points the nozzle passes through, in order; at least two.
+    pub points: Vec<Point2>,
+    /// The bead's width where `widths` is empty.
+    pub width: Coord,
+    /// The bead's width at each point, changing evenly between them, or
+    /// empty for `width` throughout.
+    pub widths: Vec<Coord>,
+    /// The bead's height.
+    pub height: Coord,
+    /// What it prints.
+    pub feature: Feature,
+    /// Fraction of the bead's full amount of plastic laid: 1 except for
+    /// ironing.
+    pub flow_ratio: f64,
+}
+
+impl Extrusion {
+    /// Where printing it starts.
+    ///
+    /// # Returns
+    ///
+    /// The first point, or the origin for an empty extrusion.
+    #[must_use]
+    pub fn start(&self) -> Point2 {
+        self.points.first().copied().unwrap_or_default()
+    }
+
+    /// Where printing it ends.
+    ///
+    /// # Returns
+    ///
+    /// The last point, or the origin for an empty extrusion.
+    #[must_use]
+    pub fn end(&self) -> Point2 {
+        self.points.last().copied().unwrap_or_default()
+    }
+
+    /// The bead's width at point `index`.
+    pub(crate) fn width_at(&self, index: usize) -> Coord {
+        self.widths.get(index).copied().unwrap_or(self.width)
+    }
+
+    /// The same line printed from its end to its start.
+    fn reversed(mut self) -> Self {
+        self.points.reverse();
+        self.widths.reverse();
+        self
+    }
+
+    /// An infill line.
+    fn from_path(path: &ExtrusionPath) -> Self {
+        Self {
+            points: path.points.clone(),
+            width: path.flow.width(),
+            widths: Vec::new(),
+            height: path.flow.height(),
+            feature: Feature::of(path.role),
+            flow_ratio: path.flow_ratio,
+        }
+    }
+
+    /// An open line whose width follows the part's.
+    fn from_line(line: &VariableWidthLine, height: Coord, feature: Feature) -> Self {
+        Self {
+            points: line.points.clone(),
+            width: line.widths.first().copied().unwrap_or_default(),
+            widths: line.widths.clone(),
+            height,
+            feature,
+            flow_ratio: 1.0,
+        }
+    }
+}
+
+/// Which walls of an island print first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WallOrder {
+    /// Inner walls, then the outer wall: the outer wall leans on the
+    /// inner ones, which keeps it neat.
+    #[default]
+    InnerFirst,
+    /// The outer wall, then the inner walls: the outer wall's size is the
+    /// most accurate.
+    OuterFirst,
+}
+
+/// One object's part of a layer.
+#[derive(Debug, Clone, Copy)]
+pub struct ObjectLayer<'a> {
+    /// Its walls.
+    pub walls: &'a Walls,
+    /// Its infill lines, in the order they were laid out.
+    pub infill: &'a [ExtrusionPath],
+    /// Its support lines.
+    pub support: &'a [ExtrusionPath],
+    /// The layer's height, for walls whose lines do not carry it.
+    pub height: Coord,
+    /// Which walls print first.
+    pub wall_order: WallOrder,
+}
+
+/// Everything printed on one layer.
+#[derive(Debug, Clone, Default)]
+pub struct LayerContent<'a> {
+    /// The skirt and brims, printed first and as given.
+    pub adhesion: Vec<&'a [ExtrusionPath]>,
+    /// Each object's part of the layer.
+    pub objects: Vec<ObjectLayer<'a>>,
+}
+
+/// The area inside one outer wall and what prints there.
+#[derive(Debug, Default)]
+struct Island {
+    /// The outer wall's line, for finding what lies inside.
+    contour: Polygon,
+    /// Its bounds: lowest and highest X, then Y, in units.
+    bounds: [i64; 4],
+    /// Each wall: its depth, and whether it may be printed backwards.
+    walls: Vec<(usize, bool, Extrusion)>,
+    gap_fill: Vec<Extrusion>,
+    infill: Vec<Extrusion>,
+}
+
+impl Island {
+    /// Whether `point` lies inside the island's outer wall.
+    fn holds(&self, point: Point2) -> bool {
+        let [low_x, high_x, low_y, high_y] = self.bounds;
+        (low_x..=high_x).contains(&point.x.units())
+            && (low_y..=high_y).contains(&point.y.units())
+            && self.contour.contains(point)
+    }
+}
+
+/// Put everything printed on a layer in printing order.
+///
+/// # Arguments
+///
+/// * `content` - What the layer prints.
+/// * `from` - Where the nozzle is before the layer starts.
+///
+/// # Returns
+///
+/// The layer's extrusions in printing order.
+///
+/// # Examples
+///
+/// ```
+/// use layerforge_core::{Coord, Point2};
+/// use layerforge_gcode::{LayerContent, plan_layer};
+/// use layerforge_path::{ExtrusionPath, Flow, InfillRole};
+///
+/// let at = |x| Point2::from_mm(x, 0.0).expect("in range");
+/// let mm = |value| Coord::from_mm(value).expect("in range");
+/// let skirt = [ExtrusionPath {
+///     points: vec![at(0.0), at(10.0)],
+///     flow: Flow::new(mm(0.4), mm(0.2))?,
+///     role: InfillRole::Skirt,
+///     flow_ratio: 1.0,
+/// }];
+/// let content = LayerContent { adhesion: vec![&skirt], objects: Vec::new() };
+///
+/// let plan = plan_layer(&content, at(0.0));
+///
+/// assert_eq!(plan.len(), 1);
+/// # Ok::<(), layerforge_path::PathError>(())
+/// ```
+#[must_use]
+pub fn plan_layer(content: &LayerContent, from: Point2) -> Vec<Extrusion> {
+    let mut plan: Vec<Extrusion> = content
+        .adhesion
+        .iter()
+        .flat_map(|paths| paths.iter())
+        .filter(|path| path.points.len() > 1)
+        .map(Extrusion::from_path)
+        .collect();
+    let mut at = plan.last().map_or(from, Extrusion::end);
+    let support: Vec<Extrusion> = content
+        .objects
+        .iter()
+        .flat_map(|object| object.support)
+        .filter(|path| path.points.len() > 1)
+        .map(Extrusion::from_path)
+        .collect();
+    at = append_ordered(&mut plan, runs(support), at, |_| true);
+    for object in &content.objects {
+        let (islands, loose) = islands(object);
+        let pieces: Vec<Piece> = islands
+            .iter()
+            .map(|island| {
+                let entry = island.contour.points().first().copied().unwrap_or_default();
+                Piece {
+                    start: entry,
+                    end: entry,
+                    reversible: false,
+                }
+            })
+            .collect();
+        let mut islands: Vec<Option<Island>> = islands.into_iter().map(Some).collect();
+        for visit in order_pieces(&pieces, at) {
+            if let Some(island) = islands[visit.index].take() {
+                at = print_island(&mut plan, island, object.wall_order, at);
+            }
+        }
+        at = print_island(&mut plan, loose, object.wall_order, at);
+    }
+    plan
+}
+
+/// Sort an object's lines into the islands they lie in; those in none go
+/// in a last, loose one.
+fn islands(object: &ObjectLayer) -> (Vec<Island>, Island) {
+    let mut islands: Vec<Island> = object
+        .walls
+        .loops
+        .iter()
+        .filter(|wall| wall.depth == 0 && wall.path.signed_area_mm2() > 0.0)
+        .map(|wall| {
+            let points = wall.path.points();
+            let bounds = points.iter().fold(
+                [i64::MAX, i64::MIN, i64::MAX, i64::MIN],
+                |[low_x, high_x, low_y, high_y], point| {
+                    let (x, y) = (point.x.units(), point.y.units());
+                    [low_x.min(x), high_x.max(x), low_y.min(y), high_y.max(y)]
+                },
+            );
+            Island {
+                contour: wall.path.clone(),
+                bounds,
+                ..Island::default()
+            }
+        })
+        .collect();
+    // Smallest first, so a line in an island inside another's hole goes
+    // to the inner one.
+    islands.sort_by(|a, b| {
+        a.contour
+            .signed_area_mm2()
+            .total_cmp(&b.contour.signed_area_mm2())
+    });
+    let mut loose = Island::default();
+    for wall in &object.walls.loops {
+        let mut points = wall.path.points().to_vec();
+        let Some(&first) = points.first() else {
+            continue;
+        };
+        points.push(first);
+        let mut widths = wall.widths.clone();
+        if let Some(&width) = widths.first() {
+            widths.push(width);
+        }
+        let extrusion = Extrusion {
+            points,
+            width: wall.flow.width(),
+            widths,
+            height: wall.flow.height(),
+            feature: Feature::wall(wall.depth),
+            flow_ratio: 1.0,
+        };
+        home(&mut islands, &mut loose, first)
+            .walls
+            .push((wall.depth, false, extrusion));
+    }
+    for wall in &object.walls.open_walls {
+        if let Some(&first) = wall.line.points.first() {
+            let extrusion =
+                Extrusion::from_line(&wall.line, object.height, Feature::wall(wall.depth));
+            home(&mut islands, &mut loose, first)
+                .walls
+                .push((wall.depth, true, extrusion));
+        }
+    }
+    for line in &object.walls.gap_fill {
+        if let Some(&first) = line.points.first() {
+            let extrusion = Extrusion::from_line(line, object.height, Feature::GapFill);
+            home(&mut islands, &mut loose, first)
+                .gap_fill
+                .push(extrusion);
+        }
+    }
+    for path in object.infill.iter().filter(|path| path.points.len() > 1) {
+        home(&mut islands, &mut loose, path.points[0])
+            .infill
+            .push(Extrusion::from_path(path));
+    }
+    (islands, loose)
+}
+
+/// The island `point` lies in, else the loose one.
+fn home<'a>(islands: &'a mut [Island], loose: &'a mut Island, point: Point2) -> &'a mut Island {
+    match islands.iter().position(|island| island.holds(point)) {
+        Some(index) => &mut islands[index],
+        None => loose,
+    }
+}
+
+/// Add an island's lines to the plan, starting from `at`.
+///
+/// # Returns
+///
+/// Where the nozzle ends.
+fn print_island(
+    plan: &mut Vec<Extrusion>,
+    mut island: Island,
+    wall_order: WallOrder,
+    mut at: Point2,
+) -> Point2 {
+    // Stable sort: walls of one depth keep their order until ordered
+    // below.
+    island.walls.sort_by_key(|&(depth, _, _)| match wall_order {
+        WallOrder::InnerFirst => usize::MAX - depth,
+        WallOrder::OuterFirst => depth,
+    });
+    let mut walls = island.walls.into_iter().peekable();
+    while let Some((depth, reversible, first)) = walls.next() {
+        let mut level = vec![(reversible, first)];
+        while let Some((_, reversible, wall)) = walls.next_if(|(next, _, _)| *next == depth) {
+            level.push((reversible, wall));
+        }
+        let open: Vec<bool> = level.iter().map(|(reversible, _)| *reversible).collect();
+        let walls = level.into_iter().map(|(_, wall)| vec![wall]).collect();
+        at = append_ordered(plan, walls, at, |index| open[index]);
+    }
+    let gap_fill = island.gap_fill.into_iter().map(|line| vec![line]).collect();
+    at = append_ordered(plan, gap_fill, at, |_| true);
+    // Each feature's lines together, features in the order they were
+    // laid out: ironing, say, stays after the top surface it smooths.
+    let mut features: Vec<(Feature, Vec<Extrusion>)> = Vec::new();
+    for line in island.infill {
+        match features
+            .iter_mut()
+            .find(|(feature, _)| *feature == line.feature)
+        {
+            Some((_, lines)) => lines.push(line),
+            None => features.push((line.feature, vec![line])),
+        }
+    }
+    for (_, lines) in features {
+        at = append_ordered(plan, runs(lines), at, |_| true);
+    }
+    at
+}
+
+/// Split lines, in the order they were laid out, into runs: a line joins
+/// the run before it when it starts near where that run's last line
+/// started or ended.
+fn runs(lines: Vec<Extrusion>) -> Vec<Vec<Extrusion>> {
+    let near = |a: Point2, b: Point2| {
+        #[allow(clippy::cast_precision_loss)]
+        let (dx, dy) = (
+            (a.x.units() - b.x.units()) as f64,
+            (a.y.units() - b.y.units()) as f64,
+        );
+        dx.hypot(dy) <= RUN_LINK
+    };
+    let mut runs: Vec<Vec<Extrusion>> = Vec::new();
+    for line in lines {
+        match runs.last_mut() {
+            Some(run)
+                if run.last().is_some_and(|previous| {
+                    near(previous.start(), line.start()) || near(previous.end(), line.start())
+                }) =>
+            {
+                run.push(line);
+            }
+            _ => runs.push(vec![line]),
+        }
+    }
+    runs
+}
+
+/// Add runs of lines to the plan in an order that keeps the travel
+/// between them short, from `at`. `reversible` tells which runs may be
+/// printed backwards: last line first, each line from its end.
+///
+/// # Returns
+///
+/// Where the nozzle ends.
+fn append_ordered(
+    plan: &mut Vec<Extrusion>,
+    runs: Vec<Vec<Extrusion>>,
+    at: Point2,
+    reversible: impl Fn(usize) -> bool,
+) -> Point2 {
+    let pieces: Vec<Piece> = runs
+        .iter()
+        .enumerate()
+        .map(|(index, run)| Piece {
+            start: run.first().map_or(at, Extrusion::start),
+            end: run.last().map_or(at, Extrusion::end),
+            reversible: reversible(index),
+        })
+        .collect();
+    let mut runs: Vec<Option<Vec<Extrusion>>> = runs.into_iter().map(Some).collect();
+    let mut end = at;
+    for Visit { index, reversed } in order_pieces(&pieces, at) {
+        if let Some(run) = runs[index].take() {
+            if reversed {
+                plan.extend(run.into_iter().rev().map(Extrusion::reversed));
+            } else {
+                plan.extend(run);
+            }
+            end = plan.last().map_or(end, Extrusion::end);
+        }
+    }
+    end
+}
+
+#[cfg(test)]
+mod tests {
+    use layerforge_path::{Flow, WallLoop};
+
+    use super::*;
+
+    fn mm(value: f64) -> Coord {
+        Coord::from_mm(value).expect("in range")
+    }
+
+    fn at(x: f64, y: f64) -> Point2 {
+        Point2::from_mm(x, y).expect("in range")
+    }
+
+    fn flow() -> Flow {
+        Flow::new(mm(0.4), mm(0.2)).expect("valid")
+    }
+
+    /// A square wall loop, anticlockwise, `inset` in from a 10 mm square
+    /// at `x0`.
+    fn wall(x0: f64, inset: f64, depth: usize) -> WallLoop {
+        let (low, high) = (inset, 10.0 - inset);
+        WallLoop {
+            path: Polygon::new(vec![
+                at(x0 + low, low),
+                at(x0 + high, low),
+                at(x0 + high, high),
+                at(x0 + low, high),
+            ]),
+            depth,
+            flow: flow(),
+            widths: Vec::new(),
+        }
+    }
+
+    fn line(x0: f64, y: f64, role: InfillRole) -> ExtrusionPath {
+        ExtrusionPath {
+            points: vec![at(x0 + 2.0, y), at(x0 + 8.0, y)],
+            flow: flow(),
+            role,
+            flow_ratio: 1.0,
+        }
+    }
+
+    /// Two squares 10 mm apart, each with two walls and two infill lines.
+    fn two_squares() -> (Walls, Vec<ExtrusionPath>) {
+        let walls = Walls {
+            loops: vec![
+                wall(20.0, 0.2, 0),
+                wall(20.0, 0.6, 1),
+                wall(0.0, 0.2, 0),
+                wall(0.0, 0.6, 1),
+            ],
+            ..Walls::default()
+        };
+        let infill = vec![
+            line(0.0, 3.0, InfillRole::Top),
+            line(20.0, 3.0, InfillRole::Top),
+            line(0.0, 5.0, InfillRole::Top),
+            line(20.0, 5.0, InfillRole::Top),
+        ];
+        (walls, infill)
+    }
+
+    fn content<'a>(
+        walls: &'a Walls,
+        infill: &'a [ExtrusionPath],
+        wall_order: WallOrder,
+    ) -> LayerContent<'a> {
+        LayerContent {
+            adhesion: Vec::new(),
+            objects: vec![ObjectLayer {
+                walls,
+                infill,
+                support: &[],
+                height: mm(0.2),
+                wall_order,
+            }],
+        }
+    }
+
+    #[test]
+    fn islands_print_one_after_the_other_walls_then_infill() {
+        let (walls, infill) = two_squares();
+
+        let plan = plan_layer(
+            &content(&walls, &infill, WallOrder::InnerFirst),
+            at(0.0, 0.0),
+        );
+
+        let features: Vec<Feature> = plan.iter().map(|line| line.feature).collect();
+        let island = [
+            Feature::InnerWall,
+            Feature::OuterWall,
+            Feature::Top,
+            Feature::Top,
+        ];
+        assert_eq!(features, [island, island].concat());
+        // The nearer square first, its infill in the order laid out.
+        assert!(plan[0].start().x < at(10.0, 0.0).x);
+        assert_eq!(plan[2].start().y, at(0.0, 3.0).y);
+        assert_eq!(plan[3].start().y, at(0.0, 5.0).y);
+        // Loops come back to their seam.
+        assert_eq!(plan[0].start(), plan[0].end());
+    }
+
+    #[test]
+    fn outer_first_puts_the_outer_wall_first() {
+        let (walls, infill) = two_squares();
+
+        let plan = plan_layer(
+            &content(&walls, &infill, WallOrder::OuterFirst),
+            at(0.0, 0.0),
+        );
+
+        assert_eq!(plan[0].feature, Feature::OuterWall);
+        assert_eq!(plan[1].feature, Feature::InnerWall);
+    }
+
+    #[test]
+    fn adhesion_then_support_come_before_the_part() {
+        let (walls, infill) = two_squares();
+        let skirt = [line(-20.0, 0.0, InfillRole::Skirt)];
+        let support = [line(40.0, 0.0, InfillRole::Support)];
+        let mut content = content(&walls, &infill, WallOrder::InnerFirst);
+        content.adhesion.push(&skirt);
+        content.objects[0].support = &support;
+
+        let plan = plan_layer(&content, at(0.0, 0.0));
+
+        assert_eq!(plan[0].feature, Feature::Skirt);
+        assert_eq!(plan[1].feature, Feature::Support);
+        assert_eq!(plan.len(), 10);
+    }
+
+    #[test]
+    fn rows_print_as_runs_that_may_go_backwards() {
+        // Two patches of monotonic rows, the far one laid out first.
+        let row = |x0: f64, y: f64| ExtrusionPath {
+            points: vec![at(x0, y), at(x0 + 5.0, y)],
+            flow: flow(),
+            role: InfillRole::Top,
+            flow_ratio: 1.0,
+        };
+        let infill = [row(30.0, 0.0), row(30.0, 0.5), row(0.0, 0.0), row(0.0, 0.5)];
+        let walls = Walls::default();
+
+        let plan = plan_layer(
+            &content(&walls, &infill, WallOrder::InnerFirst),
+            at(0.0, 1.0),
+        );
+
+        // The near patch first, each patch's rows together and all
+        // running the same way, one after the next.
+        let starts: Vec<Point2> = plan.iter().map(Extrusion::start).collect();
+        assert!(starts[0].x < at(10.0, 0.0).x);
+        for patch in starts.chunks(2) {
+            assert_eq!(patch[0].x, patch[1].x);
+            assert_ne!(patch[0].y, patch[1].y);
+        }
+    }
+
+    #[test]
+    fn lines_outside_every_island_still_print() {
+        let walls = Walls::default();
+        let infill = [line(0.0, 0.0, InfillRole::Sparse)];
+
+        let plan = plan_layer(
+            &content(&walls, &infill, WallOrder::InnerFirst),
+            at(0.0, 0.0),
+        );
+
+        assert_eq!(plan.len(), 1);
+    }
+}

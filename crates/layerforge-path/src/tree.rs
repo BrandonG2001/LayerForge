@@ -286,23 +286,12 @@ fn grid_inside(region: &ExPolygon, spacing: Coord) -> Vec<Point2> {
     lines(low.y, high.y)
         .flat_map(|y| lines(low.x, high.x).map(move |x| [x, y]))
         .map(|[x, y]| Point2::new(Coord::from_units(x), Coord::from_units(y)))
+        // Inside the contour and out of every hole: inside an odd number
+        // of the rings.
         .filter(|&candidate| {
-            let at = xy(candidate);
-            // Inside the contour and out of every hole: an odd number of
-            // ring crossings in all.
-            rings(region).fold(false, |inside, ring| inside ^ crosses_odd(ring, at))
+            rings(region).fold(false, |inside, ring| inside ^ ring.contains(candidate))
         })
         .collect()
-}
-
-/// Whether a ray from `at` towards +X crosses `ring` an odd number of
-/// times.
-fn crosses_odd(ring: &Polygon, at: [f64; 2]) -> bool {
-    let points = ring.points();
-    (0..points.len()).fold(false, |odd, index| {
-        let edge = [xy(points[index]), xy(points[(index + 1) % points.len()])];
-        odd ^ crossing_x(edge, at).is_some_and(|x| x > at[0])
-    })
 }
 
 /// Where `edge` crosses the horizontal line through `at`, if it does. An

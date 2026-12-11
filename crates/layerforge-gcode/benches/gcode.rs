@@ -1,0 +1,113 @@
+//! Planning and writing 300 layers of 25 square islands, each with three
+//! walls and 40 infill lines: about 1,800 lines a layer.
+
+use std::hint::black_box;
+use std::io::sink;
+
+use criterion::{Criterion, criterion_group, criterion_main};
+use layerforge_core::{Coord, Point2, Polygon};
+use layerforge_gcode::{
+    GcodeSettings, LayerContent, ObjectLayer, Piece, PlannedLayer, WallOrder, order_pieces,
+    plan_layer, write_gcode,
+};
+use layerforge_path::{ExtrusionPath, Flow, InfillRole, WallLoop, Walls};
+use rayon::prelude::*;
+
+const LAYERS: usize = 300;
+
+fn mm(value: f64) -> Coord {
+    Coord::from_mm(value).expect("in range")
+}
+
+fn at(x: f64, y: f64) -> Point2 {
+    Point2::from_mm(x, y).expect("in range")
+}
+
+/// The walls and infill of a 5 by 5 grid of 8 mm squares, 12 mm apart.
+fn islands(flow: Flow) -> (Walls, Vec<ExtrusionPath>) {
+    let corners = (0..25).map(|index| {
+        let (column, row) = (f64::from(index % 5), f64::from(index / 5));
+        (column * 12.0, row * 12.0)
+    });
+    let mut walls = Walls::default();
+    let mut infill = Vec::new();
+    for (x0, y0) in corners {
+        for depth in 0..3 {
+            let inset = 0.2 + 0.4 * f64::from(depth);
+            let (low, high) = (inset, 8.0 - inset);
+            walls.loops.push(WallLoop {
+                path: Polygon::new(vec![
+                    at(x0 + low, y0 + low),
+                    at(x0 + high, y0 + low),
+                    at(x0 + high, y0 + high),
+                    at(x0 + low, y0 + high),
+                ]),
+                depth: depth.try_into().expect("small"),
+                flow,
+                widths: Vec::new(),
+            });
+        }
+        for line in 0..40 {
+            let y = y0 + 1.3 + 0.135 * f64::from(line);
+            infill.push(ExtrusionPath {
+                points: vec![at(x0 + 1.3, y), at(x0 + 6.7, y)],
+                flow,
+                role: InfillRole::Sparse,
+                flow_ratio: 1.0,
+            });
+        }
+    }
+    (walls, infill)
+}
+
+fn bench_gcode(criterion: &mut Criterion) {
+    let flow = Flow::new(mm(0.4), mm(0.2)).expect("valid");
+    let (walls, infill) = islands(flow);
+    let object = ObjectLayer {
+        walls: &walls,
+        infill: &infill,
+        support: &[],
+        height: mm(0.2),
+        wall_order: WallOrder::InnerFirst,
+    };
+    let content = LayerContent {
+        adhesion: Vec::new(),
+        objects: vec![object],
+    };
+    let plan = || -> Vec<PlannedLayer> {
+        (0..LAYERS)
+            .into_par_iter()
+            .map(|index| {
+                #[allow(clippy::cast_precision_loss)]
+                let z = mm(0.2 * (index + 1) as f64);
+                PlannedLayer {
+                    z,
+                    height: mm(0.2),
+                    extrusions: plan_layer(black_box(&content), Point2::default()),
+                }
+            })
+            .collect()
+    };
+    let layers = plan();
+    let dots: Vec<Piece> = infill
+        .iter()
+        .map(|path| Piece {
+            start: path.points[0],
+            end: path.points[1],
+            reversible: true,
+        })
+        .collect();
+    let mut group = criterion.benchmark_group("gcode");
+    group.sample_size(10);
+    group.bench_function("order_1000_lines", |bencher| {
+        bencher.iter(|| order_pieces(black_box(&dots), Point2::default()));
+    });
+    group.bench_function("plan_300_layers", |bencher| bencher.iter(plan));
+    group.bench_function("write_300_layers", |bencher| {
+        bencher.iter(|| write_gcode(sink(), black_box(&layers), &GcodeSettings::default()));
+    });
+    group.finish();
+}
+
+criterion_group!(benches, bench_gcode);
+criterion_main!(benches);

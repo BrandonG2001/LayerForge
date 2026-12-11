@@ -115,6 +115,48 @@ impl Polygon {
         area
     }
 
+    /// Whether `point` lies inside the polygon, whichever way it runs.
+    ///
+    /// Counts the edges a ray from the point towards +X crosses: an odd
+    /// number means inside. An edge counts its lower end and not its upper
+    /// one, so a ray through a corner counts once. Points on the outline
+    /// may come out either way.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use layerforge_core::{Point2, Polygon};
+    ///
+    /// let square = Polygon::new(vec![
+    ///     Point2::from_mm(0.0, 0.0)?,
+    ///     Point2::from_mm(2.0, 0.0)?,
+    ///     Point2::from_mm(2.0, 2.0)?,
+    ///     Point2::from_mm(0.0, 2.0)?,
+    /// ]);
+    /// assert!(square.contains(Point2::from_mm(1.0, 1.0)?));
+    /// assert!(!square.contains(Point2::from_mm(3.0, 1.0)?));
+    /// # Ok::<(), layerforge_core::CoreError>(())
+    /// ```
+    #[must_use]
+    pub fn contains(&self, point: Point2) -> bool {
+        let (x, y) = (i128::from(point.x.units()), i128::from(point.y.units()));
+        self.points
+            .iter()
+            .zip(self.points.iter().cycle().skip(1))
+            .fold(false, |inside, (a, b)| {
+                let (ax, ay) = (i128::from(a.x.units()), i128::from(a.y.units()));
+                let (bx, by) = (i128::from(b.x.units()), i128::from(b.y.units()));
+                if (ay > y) == (by > y) {
+                    return inside;
+                }
+                // The crossing is right of the point when
+                // ax + (y - ay) (bx - ax) / (by - ay) > x; multiplying out
+                // the division keeps it exact, flipping for a downward edge.
+                let side = (x - ax) * (by - ay) - (y - ay) * (bx - ax);
+                inside ^ if by > ay { side < 0 } else { side > 0 }
+            })
+    }
+
     /// A copy with every point removed that the outline can do without:
     /// no part of it moves by more than `tolerance`. Uses the
     /// Douglas-Peucker method (Douglas and Peucker, 1973), started from two

@@ -8,6 +8,33 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- G-code output, in a new `layerforge-gcode` crate:
+  - **Ordering:** `order_pieces` orders pieces by nearest neighbour, then
+    improves the order with 2-opt for up to 400 pieces. Reversible pieces
+    may print either way; closed loops start at their seam.
+  - **Layer plans:** `plan_layer` prints the skirt and brims first as
+    given, then supports, then each island of the objects. In each island
+    the walls come first in wall order (`WallOrder`, from
+    `wall_sequence`), then gap fill, then infill.
+  - **Runs:** infill and support lines are kept in runs of neighbouring
+    rows. A run may print backwards, so monotonic lines stay monotonic.
+  - **Writer:** `write_gcode` uses absolute positions and relative
+    extrusion. It adds `;LAYER_CHANGE`, `;Z:`, `;HEIGHT:` and `;TYPE:`
+    comments, and works out E from each bead's cross-section, filament
+    diameter and flow ratio. It formats 64 layers at a time in parallel
+    and streams them through a buffer.
+  - **CLI:** `slice --gcode out.gcode` merges every object, raft, brim and
+    skirt by layer height. Each layer starts where the last one ended. It
+    reads `filament_diameter`, `filament_flow_ratio` and the feature
+    speeds (`outer_wall_speed`, `initial_layer_speed`, `travel_speed`
+    and others). The skirt and brims print at the first layer's speed.
+  - **Not written yet:** start and end G-code, retraction, cooling and
+    temperatures. `inner-outer-inner wall` prints inner walls first.
+  - **Speed:** planning 300 layers of 25 islands takes 24 ms and writing
+    them 40 ms. A Benchy with tree supports slices and writes in 0.43 s.
+- `Polygon::contains`, an exact point-in-polygon test. Tree supports now
+  use it.
+
 - Tree supports (`SupportStyle::Tree`, `TreeSettings`): the same contact
   areas and top interface layers as normal supports, held up by branches
   instead of columns. Tips sit along the edge of each contact area and on
