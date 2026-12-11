@@ -292,6 +292,41 @@ pub fn intersection(subject: &[ExPolygon], clip: &[ExPolygon]) -> Vec<ExPolygon>
     )
 }
 
+/// Everything inside either of two sets of regions.
+///
+/// # Arguments
+///
+/// * `subject` - First set of regions.
+/// * `clip` - Second set of regions.
+///
+/// # Returns
+///
+/// The area inside either, as non-overlapping regions.
+///
+/// # Examples
+///
+/// ```
+/// use layerforge_core::{Point2, Polygon, union, union_regions};
+///
+/// let p = |x, y| Point2::from_mm(x, y).expect("in range");
+/// let square = |x0: f64| union(&[Polygon::new(vec![
+///     p(x0, 0.0), p(x0 + 2.0, 0.0), p(x0 + 2.0, 2.0), p(x0, 2.0),
+/// ])]);
+///
+/// let both = union_regions(&square(0.0), &square(1.0));
+///
+/// assert_eq!(both.len(), 1);
+/// assert!((both[0].area_mm2() - 6.0).abs() < 1e-9);
+/// ```
+#[must_use]
+pub fn union_regions(subject: &[ExPolygon], clip: &[ExPolygon]) -> Vec<ExPolygon> {
+    boolean(
+        ClipType::Union,
+        &expolygon_paths(subject),
+        &expolygon_paths(clip),
+    )
+}
+
 /// The parts of open lines that lie inside some regions.
 ///
 /// # Arguments

@@ -5,10 +5,12 @@
 
 mod error;
 mod flow;
+mod graded;
 mod gyroid;
 mod honeycomb;
 mod infill;
 mod ironing;
+mod lightning;
 mod seams;
 mod walls;
 

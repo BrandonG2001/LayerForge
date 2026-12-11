@@ -16,9 +16,11 @@ use layerforge_core::{
 };
 use rayon::prelude::*;
 
+use crate::graded::{Grading, dense_regions};
 use crate::gyroid::gyroid_curves;
 use crate::honeycomb::honeycomb_lines;
 use crate::ironing::{IroningSettings, iron};
+use crate::lightning::lightning_trees;
 use crate::{Flow, PathError, Walls};
 
 /// Gyroid period in line pitches. A surface with area `S` per volume cuts
@@ -35,6 +37,10 @@ const HONEYCOMB_SIDE_PER_PITCH: f64 = 1.539_600_717_839_002;
 
 /// Longest zig-zag link along the outline, in line pitches.
 const MAX_LINK_PITCHES: i64 = 3;
+
+/// Cell size of the sparsest graded cubic lattice, in finest cells: each
+/// of its levels doubles the cell, so this is `2^(levels - 1)`.
+pub(crate) const COARSEST_CELL: i64 = 4;
 
 /// How lines are laid across an area.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -62,6 +68,17 @@ pub enum InfillPattern {
     /// they trace stacked cubes standing on a corner: strong in every
     /// direction.
     Cubic,
+    /// Cubic lines that are as dense as set near the part's walls, top and
+    /// bottom, and halve in density twice towards the middle, saving
+    /// material where strength matters least.
+    AdaptiveCubic,
+    /// Cubic lines that are as dense as set under top surfaces, which they
+    /// must hold up, and halve in density twice away from them.
+    SupportCubic,
+    /// Branching lines that grow from the walls only where top surfaces
+    /// above need holding up, thinning out lower down: the least material,
+    /// but no strength.
+    Lightning,
 }
 
 impl FromStr for InfillPattern {
@@ -73,7 +90,8 @@ impl FromStr for InfillPattern {
     ///
     /// Returns [`PathError::UnknownInfillPattern`] for any name but
     /// `rectilinear`, `grid`, `monotonic`, `zig-zag` (or `zigzag`),
-    /// `gyroid`, `concentric`, `honeycomb` and `cubic`.
+    /// `gyroid`, `concentric`, `honeycomb`, `cubic`, `adaptivecubic`,
+    /// `supportcubic` and `lightning`.
     ///
     /// # Examples
     ///
@@ -81,7 +99,7 @@ impl FromStr for InfillPattern {
     /// use layerforge_path::InfillPattern;
     ///
     /// assert_eq!("monotonic".parse::<InfillPattern>()?, InfillPattern::Monotonic);
-    /// assert!("lightning".parse::<InfillPattern>().is_err());
+    /// assert!("hilbertcurve".parse::<InfillPattern>().is_err());
     /// # Ok::<(), layerforge_path::PathError>(())
     /// ```
     fn from_str(name: &str) -> Result<Self, Self::Err> {
@@ -94,6 +112,9 @@ impl FromStr for InfillPattern {
             "concentric" => Ok(Self::Concentric),
             "honeycomb" => Ok(Self::Honeycomb),
             "cubic" => Ok(Self::Cubic),
+            "adaptivecubic" => Ok(Self::AdaptiveCubic),
+            "supportcubic" => Ok(Self::SupportCubic),
+            "lightning" => Ok(Self::Lightning),
             other => Err(PathError::UnknownInfillPattern {
                 name: other.to_owned(),
             }),
@@ -204,6 +225,11 @@ pub struct LayerPlace {
 /// Zig-zag lines are joined end to end along the outline where the link is
 /// at most three line pitches long.
 ///
+/// Lightning, adaptive cubic and support cubic depend on the layers around
+/// this one, which only [`generate_layer_infill`] sees. Alone, lightning
+/// has nothing to hold up and gives no lines, and both graded cubic
+/// patterns give their sparsest lattice.
+///
 /// Sparse fills (density below 1) keep their lines on one grid on every
 /// layer, so the lines of neighbouring layers stack. Solid fills fit their
 /// lines to each island instead, with the first and last line on its edges,
@@ -259,12 +285,16 @@ pub fn fill_lines(
     if settings.density <= 0.0 || area.is_empty() {
         return Vec::new();
     }
-    // Distance between neighbouring lines.
+    fill_at_pitch(area, settings, layer, role, line_pitch(settings))
+}
+
+/// Distance in units between neighbouring lines of a fill.
+fn line_pitch(settings: &InfillSettings) -> i64 {
     #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
     let pitch = ((settings.flow.spacing().units() as f64 / settings.density.min(1.0)).round()
         as i64)
         .max(1);
-    fill_at_pitch(area, settings, layer, role, pitch)
+    pitch
 }
 
 /// Fill an area with lines `pitch` units apart, whatever the flow and
@@ -311,6 +341,14 @@ pub(crate) fn fill_at_pitch(
         | InfillPattern::Monotonic
         | InfillPattern::ZigZag
         | InfillPattern::Cubic => straight_lines(area, settings, layer, role, pitch),
+        InfillPattern::AdaptiveCubic | InfillPattern::SupportCubic => straight_lines(
+            area,
+            settings,
+            layer,
+            role,
+            pitch.saturating_mul(COARSEST_CELL),
+        ),
+        InfillPattern::Lightning => Vec::new(),
     }
 }
 
@@ -344,63 +382,148 @@ fn straight_lines(
     role: InfillRole,
     pitch: i64,
 ) -> Vec<ExtrusionPath> {
-    let solid = settings.density >= 1.0;
-    let cubic = settings.pattern == InfillPattern::Cubic;
+    let cubic = matches!(
+        settings.pattern,
+        InfillPattern::Cubic | InfillPattern::AdaptiveCubic | InfillPattern::SupportCubic
+    );
     let turn = if settings.alternate && !cubic && layer.index % 2 == 1 {
         FRAC_PI_2
     } else {
         0.0
     };
     let angle = settings.angle_deg.to_radians() + turn;
-    // Grids lay two sets of lines and cubic three, each set as much less
-    // dense.
-    let third = FRAC_PI_3;
-    let (angles, spacing): (&[f64], i64) = match settings.pattern {
-        InfillPattern::Grid => (&[angle, angle + FRAC_PI_2], pitch.saturating_mul(2)),
-        InfillPattern::Cubic => (
-            &[angle, angle + third, angle + 2.0 * third],
-            pitch.saturating_mul(3),
-        ),
-        _ => (&[angle], pitch),
-    };
-    // The faces of cubes standing on a corner tilt so that, in the plane
-    // of a layer, each set of lines moves z / sqrt(2) across per height z.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-    let phase = if cubic {
-        ((layer.z.units() as f64 * FRAC_1_SQRT_2).round() as i64).rem_euclid(spacing)
+    if cubic {
+        // Three sets of lines, each a third as dense.
+        let lines = LineSet {
+            angles: &cubic_angles(angle),
+            spacing: pitch.saturating_mul(3),
+            phase: cubic_phase(layer),
+        };
+        return lines.fill(area, settings, role);
+    }
+    // Grids lay two sets of lines, each half as dense.
+    let (angles, spacing): (&[f64], i64) = if settings.pattern == InfillPattern::Grid {
+        (&[angle, angle + FRAC_PI_2], pitch.saturating_mul(2))
     } else {
-        0
+        (&[angle], pitch)
     };
-    let monotonic = settings.pattern == InfillPattern::Monotonic;
-    let mut paths = Vec::new();
-    for &angle in angles {
-        let frame = Frame::new(angle);
-        for sweep in sweeps(area, &frame, spacing, phase, solid) {
-            let crossings = sweep.crossings();
-            if settings.pattern == InfillPattern::ZigZag {
-                // Links longer than a few line pitches would trace the
-                // outline like an extra wall, so those lines stay apart.
-                let links = ZigZag {
-                    sweep: &sweep,
-                    crossings: &crossings,
-                    max_link: spacing.saturating_mul(MAX_LINK_PITCHES),
-                };
-                paths.extend(links.paths(&frame, settings.flow, role));
-            } else {
-                let rows = sweep.rows(&crossings);
-                paths.extend(order_rows(&rows, &frame, monotonic, settings.flow, role));
-            }
+    let lines = LineSet {
+        angles,
+        spacing,
+        phase: 0,
+    };
+    lines.fill(area, settings, role)
+}
+
+/// The directions of cubic's three sets of lines, 60 degrees apart.
+fn cubic_angles(angle: f64) -> [f64; 3] {
+    [angle, angle + FRAC_PI_3, angle + 2.0 * FRAC_PI_3]
+}
+
+/// Where cubic's lines sit on a layer. The faces of cubes standing on a
+/// corner tilt so that, in the plane of a layer, each set of lines moves
+/// `z / sqrt(2)` across per height `z`.
+fn cubic_phase(layer: LayerPlace) -> i64 {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    let phase = (layer.z.units() as f64 * FRAC_1_SQRT_2).round() as i64;
+    phase
+}
+
+/// Graded cubic: the sparsest lattice over the whole area, and the lines
+/// each finer level adds inside its own region.
+///
+/// Level `k` has `2^k` times the finest pitch. The lines it adds are those
+/// of its lattice that the next coarser one lacks: every other line, so
+/// spaced like the coarser lattice and shifted by half that. Lines of
+/// coarser levels run on through the finer regions unbroken.
+fn graded_cubic(
+    area: &[ExPolygon],
+    settings: &InfillSettings,
+    layer: LayerPlace,
+    role: InfillRole,
+    dense: &[Vec<ExPolygon>],
+) -> Vec<ExtrusionPath> {
+    let finest = line_pitch(settings).saturating_mul(3);
+    let angles = cubic_angles(settings.angle_deg.to_radians());
+    let phase = cubic_phase(layer);
+    let coarsest = LineSet {
+        angles: &angles,
+        spacing: finest.saturating_mul(COARSEST_CELL),
+        phase,
+    };
+    let mut paths = coarsest.fill(area, settings, role);
+    for (level, region) in dense.iter().enumerate().rev() {
+        let region = intersection(area, region);
+        if region.is_empty() {
+            continue;
         }
+        let spacing = finest << level;
+        let added = LineSet {
+            angles: &angles,
+            spacing: spacing.saturating_mul(2),
+            phase: phase + spacing,
+        };
+        paths.extend(added.fill(&region, settings, role));
     }
     paths
+}
+
+/// Sets of parallel lines, one per direction, on a common grid.
+struct LineSet<'a> {
+    /// Direction of each set, in radians.
+    angles: &'a [f64],
+    /// Distance between the lines of a set.
+    spacing: i64,
+    /// Offset of sparse lines from the multiples of `spacing`.
+    phase: i64,
+}
+
+impl LineSet<'_> {
+    /// The lines inside an area, in printing order. Solid settings fit
+    /// the lines to each island instead of the grid.
+    fn fill(
+        &self,
+        area: &[ExPolygon],
+        settings: &InfillSettings,
+        role: InfillRole,
+    ) -> Vec<ExtrusionPath> {
+        let solid = settings.density >= 1.0;
+        let monotonic = settings.pattern == InfillPattern::Monotonic;
+        let (spacing, phase) = (self.spacing, self.phase);
+        let mut paths = Vec::new();
+        for &angle in self.angles {
+            let frame = Frame::new(angle);
+            for sweep in sweeps(area, &frame, spacing, phase, solid) {
+                let crossings = sweep.crossings();
+                if settings.pattern == InfillPattern::ZigZag {
+                    // Links longer than a few line pitches would trace the
+                    // outline like an extra wall, so those lines stay apart.
+                    let links = ZigZag {
+                        sweep: &sweep,
+                        crossings: &crossings,
+                        max_link: spacing.saturating_mul(MAX_LINK_PITCHES),
+                    };
+                    paths.extend(links.paths(&frame, settings.flow, role));
+                } else {
+                    let rows = sweep.rows(&crossings);
+                    paths.extend(order_rows(&rows, &frame, monotonic, settings.flow, role));
+                }
+            }
+        }
+        paths
+    }
 }
 
 /// Fill the surfaces of one layer.
 ///
 /// Each surface is clipped to the area inside the walls, grown into the
 /// innermost wall by its settings' overlap, and filled with its own
-/// settings. Sparse parts narrower than a line are left empty. Overhangs are not filled separately: they are part of the
-/// other surfaces.
+/// settings. Sparse parts narrower than a line are left empty. Overhangs
+/// are not filled separately: they are part of the other surfaces.
+///
+/// The layer is filled as if it stood alone, so lightning, adaptive cubic
+/// and support cubic come out as [`fill_lines`] describes; use
+/// [`generate_layer_infill`] to fill them properly.
 ///
 /// # Arguments
 ///
@@ -420,6 +543,29 @@ pub fn fill_surfaces(
     fills: &[SurfaceFill],
     layer: LayerPlace,
 ) -> Vec<ExtrusionPath> {
+    fill_jobs(
+        &layer_jobs(infill_area, surfaces, fills),
+        layer,
+        &CrossLayer::default(),
+    )
+}
+
+/// One surface of one layer to fill: where, how and what for.
+struct Job {
+    role: InfillRole,
+    /// Where the lines' centres go.
+    area: Vec<ExPolygon>,
+    settings: InfillSettings,
+    ironing: IroningSettings,
+}
+
+/// The surfaces of one layer to fill, by role: sparse, then internal
+/// solid, bridge, bottom and top. Empty surfaces are left out.
+fn layer_jobs(
+    infill_area: &[ExPolygon],
+    surfaces: &[LayerSurfaces],
+    fills: &[SurfaceFill],
+) -> Vec<Job> {
     if infill_area.is_empty() {
         return Vec::new();
     }
@@ -434,43 +580,74 @@ pub fn fill_surfaces(
     // Regions usually share widths and overlaps, so each distinct reach
     // into the walls is offset once per layer. `(grow, opening)` keys it.
     let mut reaches: Vec<((i64, i64), Vec<ExPolygon>)> = Vec::new();
+    jobs.into_iter()
+        .map(|((role, surface, settings), ironing)| {
+            // Line centres stay half a width inside the walls' inner edge,
+            // less the overlap.
+            let width = settings.flow.width().units();
+            #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+            let grow = (width as f64 * settings.wall_overlap).round() as i64 - width / 2;
+            // Slivers narrower than a line hold no useful sparse infill,
+            // only stubs (or, joined, a line tracing the walls). Going half
+            // a width further in and coming back out removes them and
+            // leaves wider parts as they were.
+            let opening = if role == InfillRole::Sparse {
+                width / 2
+            } else {
+                0
+            };
+            let key = (grow, opening);
+            let index = if let Some(index) = reaches.iter().position(|(cached, _)| *cached == key) {
+                index
+            } else {
+                let mut reach = offset(
+                    infill_area,
+                    Coord::from_units(grow - opening),
+                    OffsetJoin::Miter,
+                );
+                if opening > 0 {
+                    reach = offset(&reach, Coord::from_units(opening), OffsetJoin::Miter);
+                }
+                reaches.push((key, reach));
+                reaches.len() - 1
+            };
+            Job {
+                role,
+                area: intersection(surface, &reaches[index].1),
+                settings,
+                ironing,
+            }
+        })
+        .collect()
+}
+
+/// Fill a layer's surfaces, as [`layer_jobs`] gives them.
+fn fill_jobs(jobs: &[Job], layer: LayerPlace, cross: &CrossLayer) -> Vec<ExtrusionPath> {
     let mut paths = Vec::new();
     // Ironing goes over the finished layer, so it comes last.
     let mut ironing = Vec::new();
-    for ((role, surface, settings), irons) in jobs {
-        // Line centres stay half a width inside the walls' inner edge,
-        // less the overlap.
-        let width = settings.flow.width().units();
-        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-        let grow = (width as f64 * settings.wall_overlap).round() as i64 - width / 2;
-        // Slivers narrower than a line hold no useful sparse infill, only
-        // stubs (or, joined, a line tracing the walls). Going half a width
-        // further in and coming back out removes them and leaves wider
-        // parts as they were.
-        let opening = if role == InfillRole::Sparse {
-            width / 2
-        } else {
-            0
-        };
-        let key = (grow, opening);
-        let index = if let Some(index) = reaches.iter().position(|(cached, _)| *cached == key) {
-            index
-        } else {
-            let mut reach = offset(
-                infill_area,
-                Coord::from_units(grow - opening),
-                OffsetJoin::Miter,
-            );
-            if opening > 0 {
-                reach = offset(&reach, Coord::from_units(opening), OffsetJoin::Miter);
+    for job in jobs {
+        let settings = &job.settings;
+        let graded = |dense| graded_cubic(&job.area, settings, layer, job.role, dense);
+        let lines = match (job.role, settings.pattern) {
+            (InfillRole::Sparse, InfillPattern::Lightning) => {
+                clip_polylines(&cross.lightning, &job.area)
+                    .into_iter()
+                    .map(|points| ExtrusionPath {
+                        points,
+                        flow: settings.flow,
+                        role: job.role,
+                        flow_ratio: 1.0,
+                    })
+                    .collect()
             }
-            reaches.push((key, reach));
-            reaches.len() - 1
+            (InfillRole::Sparse, InfillPattern::AdaptiveCubic) => graded(&cross.adaptive),
+            (InfillRole::Sparse, InfillPattern::SupportCubic) => graded(&cross.support),
+            _ => fill_lines(&job.area, settings, layer, job.role),
         };
-        let area = intersection(surface, &reaches[index].1);
-        paths.extend(fill_lines(&area, &settings, layer, role));
-        if irons.irons(role, layer.last) {
-            ironing.extend(iron(&area, &irons, &settings, layer));
+        paths.extend(lines);
+        if job.ironing.irons(job.role, layer.last) {
+            ironing.extend(iron(&job.area, &job.ironing, settings, layer));
         }
     }
     paths.extend(ironing);
@@ -496,7 +673,92 @@ fn surface_jobs<'a>(
     ]
 }
 
+/// What the layers around one layer ask of its sparse infill.
+#[derive(Debug, Default)]
+struct CrossLayer {
+    /// Lightning trees on the layer.
+    lightning: Vec<Vec<Point2>>,
+    /// For adaptive cubic: where each finer level of the lattice is drawn,
+    /// finest first.
+    adaptive: Vec<Vec<ExPolygon>>,
+    /// The same for support cubic.
+    support: Vec<Vec<ExPolygon>>,
+}
+
+/// Work out, for every layer, what the layers around it ask of it.
+///
+/// Each pattern takes its line pitch from the first region that uses it
+/// for sparse infill, and is laid out over the sparse areas of every
+/// region that uses it.
+fn cross_layer(jobs: &[Vec<Job>], layers: &[Layer]) -> Vec<CrossLayer> {
+    let mut cross: Vec<CrossLayer> = jobs.iter().map(|_| CrossLayer::default()).collect();
+    // The pitch of a sparse pattern, and its areas on every layer.
+    let sparse = |pattern: InfillPattern| {
+        let uses = |job: &&Job| job.role == InfillRole::Sparse && job.settings.pattern == pattern;
+        let pitch = jobs
+            .iter()
+            .flatten()
+            .find(uses)
+            .map(|job| line_pitch(&job.settings))?;
+        let areas: Vec<Vec<ExPolygon>> = jobs
+            .par_iter()
+            .map(|layer| {
+                layer
+                    .iter()
+                    .filter(uses)
+                    .flat_map(|job| job.area.iter().cloned())
+                    .collect()
+            })
+            .collect();
+        Some((pitch, areas))
+    };
+    let lightning = sparse(InfillPattern::Lightning);
+    let adaptive = sparse(InfillPattern::AdaptiveCubic);
+    let support = sparse(InfillPattern::SupportCubic);
+    if lightning.is_none() && adaptive.is_none() && support.is_none() {
+        return cross;
+    }
+    // Everything filled solid on each layer: what sparse infill holds up.
+    let solid: Vec<Vec<ExPolygon>> = jobs
+        .par_iter()
+        .map(|layer| {
+            layer
+                .iter()
+                .filter(|job| job.role != InfillRole::Sparse)
+                .flat_map(|job| job.area.iter().cloned())
+                .collect()
+        })
+        .collect();
+    if let Some((pitch, areas)) = lightning {
+        for (layer, trees) in cross
+            .iter_mut()
+            .zip(lightning_trees(&areas, &solid, layers, pitch))
+        {
+            layer.lightning = trees;
+        }
+    }
+    if let Some((pitch, areas)) = adaptive {
+        let grading = Grading::Adaptive { areas: &areas };
+        for (layer, dense) in cross.iter_mut().zip(dense_regions(&grading, layers, pitch)) {
+            layer.adaptive = dense;
+        }
+    }
+    if let Some((pitch, areas)) = support {
+        let grading = Grading::Support {
+            areas: &areas,
+            solid: &solid,
+        };
+        for (layer, dense) in cross.iter_mut().zip(dense_regions(&grading, layers, pitch)) {
+            layer.support = dense;
+        }
+    }
+    cross
+}
+
 /// Fill the surfaces of every layer in parallel.
+///
+/// Lightning, adaptive cubic and support cubic are laid out from the
+/// surfaces of the layers around each layer first.
 ///
 /// # Arguments
 ///
@@ -518,20 +780,39 @@ pub fn generate_layer_infill(
     fills: &[Vec<SurfaceFill>],
     layers: &[Layer],
 ) -> Vec<Vec<ExtrusionPath>> {
-    walls
-        .par_iter()
-        .zip(surfaces)
-        .zip(fills)
-        .zip(layers)
+    let count = walls
+        .len()
+        .min(surfaces.len())
+        .min(fills.len())
+        .min(layers.len());
+    let place = |index: usize| LayerPlace {
+        index,
+        z: layers[index].top,
+        last: index + 1 == layers.len(),
+    };
+    let jobs =
+        |index: usize| layer_jobs(&walls[index].infill_area, &surfaces[index], &fills[index]);
+    let spans_layers = fills[..count].iter().flatten().any(|fill| {
+        matches!(
+            fill.sparse.pattern,
+            InfillPattern::Lightning | InfillPattern::AdaptiveCubic | InfillPattern::SupportCubic
+        )
+    });
+    if !spans_layers {
+        // Each layer on its own, in one pass: twice as fast for patterns
+        // that allocate a lot as finding every layer's areas first and
+        // filling them afterwards.
+        return (0..count)
+            .into_par_iter()
+            .map(|index| fill_jobs(&jobs(index), place(index), &CrossLayer::default()))
+            .collect();
+    }
+    let jobs: Vec<Vec<Job>> = (0..count).into_par_iter().map(jobs).collect();
+    let cross = cross_layer(&jobs, &layers[..count]);
+    jobs.par_iter()
+        .zip(&cross)
         .enumerate()
-        .map(|(index, (((walls, surfaces), fills), layer))| {
-            let place = LayerPlace {
-                index,
-                z: layer.top,
-                last: index + 1 == layers.len(),
-            };
-            fill_surfaces(&walls.infill_area, surfaces, fills, place)
-        })
+        .map(|(index, (jobs, cross))| fill_jobs(jobs, place(index), cross))
         .collect()
 }
 
@@ -570,17 +851,17 @@ impl Frame {
 
 /// One scanline: its Y in the frame and the stretches of it inside the
 /// area, as `(start x, end x)` from left to right.
-type Row = (i64, Vec<(i64, i64)>);
+pub(crate) type Row = (i64, Vec<(i64, i64)>);
 
 /// Closed loops, turned into a frame, and the scanlines that sweep them.
-struct Sweep {
+pub(crate) struct Sweep {
     loops: Vec<Vec<(i64, i64)>>,
     scanlines: Vec<i64>,
 }
 
 /// Where a scanline crosses an outline.
 #[derive(Debug, Clone, Copy)]
-struct Crossing {
+pub(crate) struct Crossing {
     /// Index of the scanline.
     row: usize,
     /// Position along the scanline.
@@ -599,7 +880,13 @@ struct Crossing {
 /// `spacing` plus `phase`, the same on every layer for the same phase. Solid fills sweep each island on its
 /// own, fitting scanlines from its lowest to its highest point no more than
 /// `spacing` apart.
-fn sweeps(area: &[ExPolygon], frame: &Frame, spacing: i64, phase: i64, solid: bool) -> Vec<Sweep> {
+pub(crate) fn sweeps(
+    area: &[ExPolygon],
+    frame: &Frame,
+    spacing: i64,
+    phase: i64,
+    solid: bool,
+) -> Vec<Sweep> {
     // Every outline of every island, turned into the frame.
     let islands: Vec<Vec<Vec<(i64, i64)>>> = area
         .iter()
@@ -675,7 +962,7 @@ impl Sweep {
     /// Each edge counts as crossing the scanlines in `[lower y, upper y)`,
     /// so a scanline through a vertex counts it once, and every scanline
     /// crosses the loops an even number of times.
-    fn crossings(&self) -> Vec<Crossing> {
+    pub(crate) fn crossings(&self) -> Vec<Crossing> {
         let mut crossings = Vec::new();
         for (loop_index, points) in self.loops.iter().enumerate() {
             // Each point paired with the next, the last with the first.
@@ -715,7 +1002,7 @@ impl Sweep {
 
     /// The stretches of each scanline inside the loops, from crossings in
     /// the order [`Sweep::crossings`] gives.
-    fn rows(&self, crossings: &[Crossing]) -> Vec<Row> {
+    pub(crate) fn rows(&self, crossings: &[Crossing]) -> Vec<Row> {
         crossings
             .chunk_by(|a, b| a.row == b.row)
             .filter_map(|row| {
@@ -1397,11 +1684,101 @@ mod tests {
         assert_eq!("concentric".parse(), Ok(InfillPattern::Concentric));
         assert_eq!("honeycomb".parse(), Ok(InfillPattern::Honeycomb));
         assert_eq!("cubic".parse(), Ok(InfillPattern::Cubic));
+        assert_eq!("adaptivecubic".parse(), Ok(InfillPattern::AdaptiveCubic));
+        assert_eq!("supportcubic".parse(), Ok(InfillPattern::SupportCubic));
+        assert_eq!("lightning".parse(), Ok(InfillPattern::Lightning));
         assert_eq!(
-            "lightning".parse::<InfillPattern>(),
+            "hilbertcurve".parse::<InfillPattern>(),
             Err(PathError::UnknownInfillPattern {
-                name: "lightning".to_owned()
+                name: "hilbertcurve".to_owned()
             })
         );
+    }
+
+    /// Sparse line length on each layer of a 60 mm square column, 30 mm
+    /// tall, with a solid roof on its top five layers.
+    fn column_sparse_lengths(pattern: InfillPattern) -> Vec<f64> {
+        let layers = layerforge_core::fixed_layers(mm(30.0), mm(0.2), mm(0.2)).expect("valid");
+        let roof = layers.len() - 5;
+        let square = rectangle(0.0, 0.0, 60.0, 60.0);
+        let walls: Vec<Walls> = layers
+            .iter()
+            .map(|_| Walls {
+                loops: Vec::new(),
+                infill_area: square.clone(),
+            })
+            .collect();
+        let surfaces: Vec<Vec<LayerSurfaces>> = (0..layers.len())
+            .map(|index| {
+                let mut surfaces = LayerSurfaces::default();
+                if index < roof {
+                    surfaces.sparse.clone_from(&square);
+                } else {
+                    surfaces.internal_solid.clone_from(&square);
+                }
+                vec![surfaces]
+            })
+            .collect();
+        let solid = settings(InfillPattern::Monotonic, 1.0, 0.0);
+        let fill = SurfaceFill {
+            sparse: settings(pattern, 0.2, 45.0),
+            internal_solid: solid,
+            bottom: solid,
+            top: solid,
+            ironing: IroningSettings::default(),
+        };
+        let fills = vec![vec![fill]; layers.len()];
+
+        generate_layer_infill(&walls, &surfaces, &fills, &layers)
+            .iter()
+            .map(|paths| {
+                let sparse: Vec<_> = paths
+                    .iter()
+                    .filter(|path| path.role == InfillRole::Sparse)
+                    .cloned()
+                    .collect();
+                total_length(&sparse)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn lightning_holds_up_the_roof_and_thins_out_below() {
+        let lengths = column_sparse_lengths(InfillPattern::Lightning);
+
+        let under_roof = lengths.len() - 6;
+        assert!(lengths[under_roof] > 0.0);
+        assert!(lengths[0] < lengths[under_roof] / 2.0);
+        // Alone, a layer has nothing to hold up.
+        let square = rectangle(0.0, 0.0, 60.0, 60.0);
+        let surfaces = LayerSurfaces {
+            sparse: square.clone(),
+            ..LayerSurfaces::default()
+        };
+        let fill = SurfaceFill {
+            sparse: settings(InfillPattern::Lightning, 0.2, 45.0),
+            internal_solid: settings(InfillPattern::Monotonic, 1.0, 0.0),
+            bottom: settings(InfillPattern::Monotonic, 1.0, 0.0),
+            top: settings(InfillPattern::Monotonic, 1.0, 0.0),
+            ironing: IroningSettings::default(),
+        };
+        assert_eq!(fill_surfaces(&square, &[surfaces], &[fill], at(0)), []);
+    }
+
+    #[test]
+    fn graded_cubic_is_densest_near_the_surfaces_it_follows() {
+        let support = column_sparse_lengths(InfillPattern::SupportCubic);
+        let adaptive = column_sparse_lengths(InfillPattern::AdaptiveCubic);
+        let cubic = column_sparse_lengths(InfillPattern::Cubic);
+
+        let under_roof = support.len() - 6;
+        let middle = support.len() / 2;
+        // Support cubic matches plain cubic under the roof and thins out
+        // below it; adaptive also thickens towards the bed and the sides.
+        assert!((support[under_roof] - cubic[under_roof]).abs() < cubic[under_roof] * 0.05);
+        assert!(support[0] < support[under_roof] * 0.6);
+        assert!((adaptive[0] - cubic[0]).abs() < cubic[0] * 0.05);
+        assert!(adaptive[middle] < adaptive[0] * 0.8);
+        assert!(adaptive[middle] > support[middle]);
     }
 }
