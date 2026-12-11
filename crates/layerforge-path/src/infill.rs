@@ -21,6 +21,7 @@ use crate::gyroid::gyroid_curves;
 use crate::honeycomb::honeycomb_lines;
 use crate::ironing::{IroningSettings, iron};
 use crate::lightning::lightning_trees;
+use crate::walls::opened;
 use crate::{Flow, PathError, Walls};
 
 /// Gyroid period in line pitches. A surface with area `S` per volume cuts
@@ -518,7 +519,8 @@ impl LineSet<'_> {
 ///
 /// Each surface is clipped to the area inside the walls, grown into the
 /// innermost wall by its settings' overlap, and filled with its own
-/// settings. Sparse parts narrower than a line are left empty. Overhangs
+/// settings. Sparse parts narrower than a line are left empty, and lines
+/// shorter than half their width are dropped. Overhangs
 /// are not filled separately: they are part of the other surfaces.
 ///
 /// The layer is filled as if it stood alone, so lightning, adaptive cubic
@@ -600,20 +602,14 @@ fn layer_jobs(
             let index = if let Some(index) = reaches.iter().position(|(cached, _)| *cached == key) {
                 index
             } else {
-                let mut reach = offset(
-                    infill_area,
-                    Coord::from_units(grow - opening),
-                    OffsetJoin::Miter,
-                );
-                if opening > 0 {
-                    reach = offset(&reach, Coord::from_units(opening), OffsetJoin::Miter);
-                }
-                reaches.push((key, reach));
+                let reach = offset(infill_area, Coord::from_units(grow), OffsetJoin::Miter);
+                reaches.push((key, opened(reach, Coord::from_units(opening))));
                 reaches.len() - 1
             };
+            let area = intersection(surface, &reaches[index].1);
             Job {
                 role,
-                area: intersection(surface, &reaches[index].1),
+                area,
                 settings,
                 ironing,
             }
@@ -645,9 +641,17 @@ fn fill_jobs(jobs: &[Job], layer: LayerPlace, cross: &CrossLayer) -> Vec<Extrusi
             (InfillRole::Sparse, InfillPattern::SupportCubic) => graded(&cross.support),
             _ => fill_lines(&job.area, settings, layer, job.role),
         };
-        paths.extend(lines);
+        // Lines shorter than half a width, where a line grazes a corner
+        // of its area, lay almost nothing but still cost a travel.
+        let long_enough =
+            |path: &ExtrusionPath| path.length_mm() * 2.0 >= settings.flow.width().to_mm();
+        paths.extend(lines.into_iter().filter(long_enough));
         if job.ironing.irons(job.role, layer.last) {
-            ironing.extend(iron(&job.area, &job.ironing, settings, layer));
+            ironing.extend(
+                iron(&job.area, &job.ironing, settings, layer)
+                    .into_iter()
+                    .filter(long_enough),
+            );
         }
     }
     paths.extend(ironing);
@@ -1451,6 +1455,33 @@ mod tests {
             .map(|point| point.x.to_mm())
             .fold(f64::NEG_INFINITY, f64::max);
         assert!((right - (10.0 - 0.1125)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn hairline_solid_strips_give_no_stubs() {
+        // Inside walls whose inner edge is a 10 mm square: a solid strip
+        // 0.1 mm wide along one wall, and a real 3 mm wide one.
+        let infill_area = rectangle(0.0, 0.0, 10.0, 10.0);
+        let solid = settings(InfillPattern::Monotonic, 1.0, 45.0);
+        let fill = SurfaceFill {
+            sparse: settings(InfillPattern::Rectilinear, 0.2, 45.0),
+            internal_solid: solid,
+            bottom: solid,
+            top: solid,
+            ironing: IroningSettings::default(),
+        };
+        let strip = |x1| LayerSurfaces {
+            internal_solid: rectangle(-1.0, -1.0, x1, 11.0),
+            ..LayerSurfaces::default()
+        };
+
+        let hairline = fill_surfaces(&infill_area, &[strip(0.1 + 0.225)], &[fill], at(0));
+        let real = fill_surfaces(&infill_area, &[strip(3.0)], &[fill], at(0));
+
+        assert_eq!(hairline, []);
+        assert_ne!(real, []);
+        let width = solid.flow.width().to_mm();
+        assert!(real.iter().all(|path| path.length_mm() * 2.0 >= width));
     }
 
     /// The pieces of a path: each consecutive pair of its points.

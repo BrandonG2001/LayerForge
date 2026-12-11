@@ -292,6 +292,21 @@ fn kept_everything(
     (expected - actual).abs() <= width * width
 }
 
+/// Regions without their parts narrower than twice `distance`: shrunk by
+/// it and grown back (a morphological opening). When shrinking loses
+/// nothing, which [`kept_everything`] tells cheaply, the regions come back
+/// unchanged and the second, costly offset is skipped.
+pub(crate) fn opened(regions: Vec<ExPolygon>, distance: Coord) -> Vec<ExPolygon> {
+    if regions.is_empty() || distance.units() <= 0 {
+        return regions;
+    }
+    let shrunk = inset(&regions, distance);
+    if kept_everything(&regions, &shrunk, distance, distance) {
+        return regions;
+    }
+    grow(&shrunk, distance)
+}
+
 /// What `cover`, which lies inside `regions`, leaves of them.
 ///
 /// Subtracting two nearly equal outlines is slow, and usually leaves
