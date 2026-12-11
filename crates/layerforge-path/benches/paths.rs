@@ -4,11 +4,13 @@
 use std::f64::consts::TAU;
 use std::hint::black_box;
 
-use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
+use criterion::measurement::WallTime;
+use criterion::{BatchSize, BenchmarkGroup, Criterion, criterion_group, criterion_main};
 use layerforge_core::{Coord, ExPolygon, LayerSurfaces, Point2, Polygon, fixed_layers, union};
 use layerforge_path::{
     Flow, InfillPattern, InfillSettings, IroningSettings, SeamPosition, SeamSettings, SurfaceFill,
-    WallSettings, generate_layer_infill, generate_layer_walls, generate_walls, place_layer_seams,
+    WallSettings, Walls, generate_layer_infill, generate_layer_walls, generate_walls,
+    place_layer_seams,
 };
 
 const LAYERS: usize = 550;
@@ -67,6 +69,18 @@ fn bench_paths(criterion: &mut Criterion) {
             );
         });
     }
+    bench_infill(&mut group, &layers, &walls, settings.inner);
+    group.finish();
+}
+
+/// Infill inside the walls of every layer.
+fn bench_infill(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    layers: &[Vec<ExPolygon>],
+    walls: &[Walls],
+    flow: Flow,
+) {
+    let mm = |value| Coord::from_mm(value).expect("in range");
     // Infill inside the walls: sparse on every layer, then solid on every
     // layer as the worst case.
     let lines = |pattern, density| InfillSettings {
@@ -74,34 +88,48 @@ fn bench_paths(criterion: &mut Criterion) {
         density,
         angle_deg: 45.0,
         alternate: true,
-        flow: settings.inner,
+        flow,
         wall_overlap: 0.25,
     };
     let heights = fixed_layers(mm(110.0), mm(0.2), mm(0.2)).expect("valid");
     assert_eq!(heights.len(), LAYERS);
-    for (name, sparse_pattern, solid) in [
-        ("sparse_grid_infill_550_layers", InfillPattern::Grid, false),
+    // Solid every `n`th layer: `Some(1)` is solid throughout, and
+    // `Some(50)` gives the patterns that hold up solid surfaces something
+    // to hold up.
+    for (name, sparse_pattern, solid_every) in [
+        ("sparse_grid_infill_550_layers", InfillPattern::Grid, None),
         (
             "sparse_zig_zag_infill_550_layers",
             InfillPattern::ZigZag,
-            false,
+            None,
         ),
         (
             "sparse_gyroid_infill_550_layers",
             InfillPattern::Gyroid,
-            false,
+            None,
         ),
         (
             "sparse_honeycomb_infill_550_layers",
             InfillPattern::Honeycomb,
-            false,
+            None,
+        ),
+        ("sparse_cubic_infill_550_layers", InfillPattern::Cubic, None),
+        (
+            "sparse_adaptive_cubic_infill_550_layers",
+            InfillPattern::AdaptiveCubic,
+            Some(50),
         ),
         (
-            "sparse_cubic_infill_550_layers",
-            InfillPattern::Cubic,
-            false,
+            "sparse_support_cubic_infill_550_layers",
+            InfillPattern::SupportCubic,
+            Some(50),
         ),
-        ("solid_infill_550_layers", InfillPattern::Grid, true),
+        (
+            "sparse_lightning_infill_550_layers",
+            InfillPattern::Lightning,
+            Some(50),
+        ),
+        ("solid_infill_550_layers", InfillPattern::Grid, Some(1)),
     ] {
         let fill = SurfaceFill {
             sparse: lines(sparse_pattern, 0.15),
@@ -113,9 +141,10 @@ fn bench_paths(criterion: &mut Criterion) {
         let fills = vec![vec![fill]; LAYERS];
         let surfaces: Vec<Vec<LayerSurfaces>> = layers
             .iter()
-            .map(|area| {
+            .enumerate()
+            .map(|(index, area)| {
                 let mut surfaces = LayerSurfaces::default();
-                if solid {
+                if solid_every.is_some_and(|every| index % every == every - 1) {
                     surfaces.internal_solid.clone_from(area);
                 } else {
                     surfaces.sparse.clone_from(area);
@@ -125,14 +154,13 @@ fn bench_paths(criterion: &mut Criterion) {
             .collect();
         // Timing infill that silently came out empty would be meaningless.
         assert_ne!(
-            generate_layer_infill(&walls, &surfaces, &fills, &heights)[0],
+            generate_layer_infill(walls, &surfaces, &fills, &heights)[0],
             []
         );
         group.bench_function(name, |bencher| {
-            bencher.iter(|| generate_layer_infill(black_box(&walls), &surfaces, &fills, &heights));
+            bencher.iter(|| generate_layer_infill(black_box(walls), &surfaces, &fills, &heights));
         });
     }
-    group.finish();
 }
 
 criterion_group!(benches, bench_paths);

@@ -6,8 +6,28 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- `generate_layer_infill` lays out lightning and graded cubic from every
+  layer's surfaces before filling; `fill_lines` and `fill_surfaces`, which
+  see one layer only, give lightning no lines and graded cubic its
+  sparsest lattice.
+
 ### Added
 
+- Lightning infill (`lightning`): trees of lines grown from the walls only
+  under the solid surfaces they must hold up. Each layer joins every point
+  of the surface above that no tree reaches to the nearest tree, or to the
+  walls where those are nearer; going down, branch tips are cut back by
+  the layer height (a 45 degree overhang), so the trees thin out below.
+- Adaptive cubic (`adaptivecubic`) and support cubic (`supportcubic`)
+  infill: a cubic lattice as dense as set near the part's surfaces (any
+  surface for adaptive, only solid surfaces above for support), halving
+  in density twice further away. The regions come from the surfaces of
+  the layers within one cell of each level, merged with a range table so
+  every window costs two merges.
+- `union_regions` in `layerforge-core`: everything inside either of two
+  sets of regions.
 - Ironing: `IroningSettings` (type, pattern, flow, spacing, direction) on
   each region's `SurfaceFill` adds a last pass over top surfaces (every
   top, only the topmost layer, or every solid surface) with lines at the
