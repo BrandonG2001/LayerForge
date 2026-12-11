@@ -8,6 +8,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Infill lines shorter than half their width are dropped: where a line
+  grazes a corner, or crosses a hairline solid strip along a sloped wall,
+  it lays almost nothing but costs a travel. On a 382,000-triangle benchy
+  this removes a quarter of all infill lines (14,189 to 11,106) for 0.3%
+  of their length.
+- Sparse areas are opened (narrow slivers removed) with one offset instead
+  of two whenever the area check shows nothing was lost: sparse grid on
+  550 layers takes 1.12 s on one thread instead of 1.57 s.
 - `WallSettings` gains `thin: ThinSettings`, and `Walls` gains
   `thin_walls` and `gap_fill`.
 - `generate_layer_infill` lays out lightning and graded cubic from every

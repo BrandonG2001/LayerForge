@@ -984,7 +984,7 @@ mod tests {
              Sliced volume: 35.990 mm^3\n  Walls: 46 loops, 374.4 mm of line\n  \
              Thin walls: 0.6 mm of line\n  Gap fill: 0.3 mm of line\n  \
              Area inside the walls over all layers: 31.4 mm^2\n  \
-             Infill: 41 lines, 49.6 mm of line\n  \
+             Infill: 35 lines, 50.1 mm of line\n  \
              Note: wall_generator \"arachne\" is not supported yet; using classic walls with \
              thin walls and gap fill\n  \
              Surface area over all layers (mm^2):\n    \
