@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Zig-zag infill (`InfillPattern::ZigZag`, `zig-zag` in project files):
+  rectilinear lines joined end to end along the outline, where the two
+  ends are on neighbouring scanlines with no other crossing between them
+  and the link is at most three line pitches long.
 - Line infill: `fill_lines` fills an area with rectilinear (back and
   forth), grid (two crossing sets) or monotonic (all one way) lines at a
   density, direction and flow, optionally turning 90 degrees on alternate
@@ -136,6 +140,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Sparse infill leaves out parts narrower than a line, which held only
+  stubs. On the Creality door hanger this removed a 0.2 mm strip along
+  the walls; it costs one more offset per layer.
 - The `walls` benchmark is now `paths` and also times seams and infill.
 - `slice_mesh`, `slice_object` and `slice_object_regions` take a
   `resolution` argument; pass `Coord::default()` to keep every point.
