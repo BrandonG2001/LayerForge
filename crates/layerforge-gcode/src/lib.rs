@@ -10,6 +10,7 @@
 //! accelerating as [`MotionSettings`] say. It also estimates how long the
 //! print takes.
 
+mod arc;
 mod cooling;
 mod error;
 mod motion;

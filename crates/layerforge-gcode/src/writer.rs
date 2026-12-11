@@ -12,6 +12,7 @@ use std::io::{BufWriter, Write};
 use layerforge_core::{Coord, Point2};
 use rayon::prelude::*;
 
+use crate::arc::{Arc, fit_arc};
 use crate::cooling::{CoolingSettings, LayerCooling};
 use crate::motion::{Commanded, Dynamics, MotionSettings, Planner};
 use crate::template::{GcodeTemplates, fill_template};
@@ -180,6 +181,10 @@ pub struct GcodeSettings {
     pub speeds: PerFeature,
     /// Acceleration, jerk and pressure advance, and the printer's limits.
     pub motion: MotionSettings,
+    /// How far in mm arcs may stray from curved lines, which are then
+    /// written as `G2`/`G3` arcs; `None` writes straight moves only.
+    /// Klipper needs `[gcode_arcs]` in its config to accept arcs.
+    pub arc_tolerance: Option<f64>,
     /// Retraction, wipe and lift between lines.
     pub retraction: RetractionSettings,
     /// The part-cooling fan and slowing down quick layers.
@@ -203,6 +208,7 @@ impl Default for GcodeSettings {
             filament_density: 1.24,
             speeds: PerFeature::default_speeds(),
             motion: MotionSettings::default(),
+            arc_tolerance: None,
             retraction: RetractionSettings::default(),
             cooling: CoolingSettings::default(),
             flavor: Flavor::default(),
@@ -661,8 +667,36 @@ impl Head<'_> {
         self.end_move(speed);
         if xy.is_none() && z.is_none() {
             self.planner.extrude_only(e.unwrap_or_default(), speed);
-            return;
+        } else {
+            self.track(xy, z, speed);
         }
+    }
+
+    /// Write an arc along `points` (the first being where the nozzle is)
+    /// feeding `feed` mm of filament at `speed`, and add its chords to the
+    /// time estimate.
+    fn emit_arc(&mut self, points: &[Point2], arc: Arc, feed: f64, speed: f64) {
+        let (Some(&from), Some(&to)) = (points.first(), points.last()) else {
+            return;
+        };
+        let _ = write!(
+            self.text,
+            "{} X{:.3} Y{:.3} I{:.3} J{:.3} E{feed:.5}",
+            if arc.clockwise { "G2" } else { "G3" },
+            to.x.to_mm(),
+            to.y.to_mm(),
+            arc.centre[0] - from.x.to_mm(),
+            arc.centre[1] - from.y.to_mm(),
+        );
+        self.end_move(speed);
+        for &point in &points[1..] {
+            self.track(Some(point), None, speed);
+        }
+    }
+
+    /// Add a move to the given position (each axis left out stays) at
+    /// `speed` to the time estimate.
+    fn track(&mut self, xy: Option<Point2>, z: Option<f64>, speed: f64) {
         let [x, y, height] = self.planner.position();
         let to = [
             xy.map_or(x, |xy| xy.x.to_mm()),
@@ -831,19 +865,39 @@ impl Head<'_> {
                 .max(cooling.slow_down_min_speed.min(full_speed))
         };
         let height = line.height.to_mm();
-        for (index, pair) in line.points.windows(2).enumerate() {
-            let distance = length(pair[0], pair[1]);
-            if distance <= 0.0 {
-                continue;
-            }
+        let points = &line.points;
+        // Length and filament of the segment from point `index` to the
+        // next.
+        let segment = |index: usize| {
+            let distance = length(points[index], points[index + 1]);
             let width = f64::midpoint(
                 line.width_at(index).to_mm(),
                 line.width_at(index + 1).to_mm(),
             );
             let feed = bead_area(width, height) * distance * line.flow_ratio * feed_per_volume;
-            self.totals.extruded_mm += distance;
-            self.totals.filament_mm += feed;
-            self.emit("G1", Some(pair[1]), None, Some(feed), speed);
+            (distance, feed)
+        };
+        let last = points.len().saturating_sub(1);
+        let mut start = 0;
+        while start < last {
+            let arc = settings
+                .arc_tolerance
+                .and_then(|tolerance| fit_arc(points, start, tolerance));
+            let end = arc.map_or(start + 1, |arc| arc.end);
+            let (distance, feed) = (start..end)
+                .map(segment)
+                .fold((0.0, 0.0), |(length, filament), (distance, feed)| {
+                    (length + distance, filament + feed)
+                });
+            if distance > 0.0 {
+                self.totals.extruded_mm += distance;
+                self.totals.filament_mm += feed;
+                match arc {
+                    Some(arc) => self.emit_arc(&points[start..=end], arc, feed, speed),
+                    None => self.emit("G1", Some(points[end]), None, Some(feed), speed),
+                }
+            }
+            start = end;
         }
     }
 }
@@ -1258,6 +1312,36 @@ mod tests {
         assert_eq!(time(3723.4), "1h 2m 3s");
         assert_eq!(time(65.0), "1m 5s");
         assert_eq!(time(5.6), "6s");
+    }
+
+    #[test]
+    fn curves_are_written_as_arcs_feeding_the_same_filament() {
+        // A quarter circle of radius 10 round the origin, then straight on.
+        let mut points: Vec<Point2> = (0..=20)
+            .map(|step| {
+                let angle = f64::from(step) * PI / 40.0;
+                at(10.0 * angle.cos(), 10.0 * angle.sin())
+            })
+            .collect();
+        points.push(at(-5.0, 10.0));
+        let layers = [layer(0.2, vec![line(points, Feature::OuterWall)])];
+        let arcs = GcodeSettings {
+            arc_tolerance: Some(0.01),
+            ..moving(Flavor::Marlin, MotionSettings::default())
+        };
+
+        let (straight, straight_totals) = gcode(&layers);
+        let (curved, curved_totals) = with(&layers, &arcs);
+
+        // From (10, 0) round the centre 10 mm to its left.
+        assert!(
+            curved.contains("G3 X0.000 Y10.000 I-10.000 J0.000 E"),
+            "{curved}"
+        );
+        assert!(curved.contains("G1 X-5.000 Y10.000 E"));
+        assert!(!straight.contains("G3"));
+        assert!((curved_totals.filament_mm - straight_totals.filament_mm).abs() < 1e-12);
+        assert!((curved_totals.time_s - straight_totals.time_s).abs() < 1e-12);
     }
 
     #[test]

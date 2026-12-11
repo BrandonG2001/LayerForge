@@ -8,6 +8,19 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Arcs:
+  - **Fitting:** curved lines are written as `G2`/`G3` arcs when
+    `enable_arc_fitting` is on. An arc stays within the project's
+    `resolution` of every point and every straight segment it replaces.
+  - **Search:** each arc is the longest run of points that fits, found by
+    galloping then bisecting.
+  - **Limits:** an arc replaces at least three segments, sweeps at most
+    three quarters of a turn, and has a radius of at most 500 mm.
+  - **Unchanged:** filament, totals and the time estimate are the same as
+    with straight moves.
+  - **Result:** the door hanger's G-code is 35% smaller.
+  - **Klipper:** needs `[gcode_arcs]` in its config.
+
 - Acceleration, jerk and pressure advance (`MotionSettings`):
   - **Per feature:** each feature, and travel, can have its own
     acceleration and jerk. Each is written only when it changes, as
