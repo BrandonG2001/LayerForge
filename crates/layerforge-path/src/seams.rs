@@ -105,7 +105,8 @@ pub struct SeamSettings {
 /// ```
 /// use layerforge_core::{Coord, Point2, Polygon, union};
 /// use layerforge_path::{
-///     ThinSettings, Flow, SeamPosition, SeamSettings, WallSettings, generate_walls, place_layer_seams,
+///     Flow, SeamPosition, SeamSettings, ThinSettings, WallGenerator, WallSettings, generate_walls,
+///     place_layer_seams,
 /// };
 ///
 /// let mm = |value| Coord::from_mm(value).expect("in range");
@@ -114,7 +115,13 @@ pub struct SeamSettings {
 ///     corner(0.0, 0.0), corner(10.0, 0.0), corner(10.0, 10.0), corner(0.0, 10.0),
 /// ])]);
 /// let flow = Flow::new(mm(0.4), mm(0.2))?;
-/// let walls = WallSettings { loops: 1, outer: flow, inner: flow, thin: ThinSettings::default() };
+/// let walls = WallSettings {
+///     generator: WallGenerator::Classic,
+///     loops: 1,
+///     outer: flow,
+///     inner: flow,
+///     thin: ThinSettings::default(),
+/// };
 /// let mut layers = vec![generate_walls(&square, &walls)];
 ///
 /// let seams = SeamSettings { position: SeamPosition::Rear, staggered_inner: false };
@@ -283,6 +290,12 @@ fn apply_seams(walls: &mut Walls, seams: &[SeamPoint], staggered_inner: bool) {
         // `mem::take` moves the path out, leaving an empty one, so its
         // points can be rotated in place without copying them.
         let mut points = std::mem::take(&mut wall.path).into_points();
+        if !wall.widths.is_empty() {
+            let width = seam
+                .split
+                .map(|split| split_width(&points, &wall.widths, seam.vertex, split));
+            rotate(&mut wall.widths, seam.vertex, width);
+        }
         start_at(&mut points, seam);
         wall.path = Polygon::new(points);
     }
@@ -517,13 +530,33 @@ fn walk(points: &[Point2], start: usize, distance_mm: f64) -> SeamPoint {
 /// Rotate a loop's points so it starts at `seam`, adding the seam as a
 /// point when it falls part way along an edge.
 fn start_at(points: &mut Vec<Point2>, seam: SeamPoint) {
-    match seam.split {
-        Some(split) => {
-            points.rotate_left(seam.vertex + 1);
-            points.insert(0, split);
+    rotate(points, seam.vertex, seam.split);
+}
+
+/// Rotate a loop's values to start at `vertex`, or, with an `inserted`
+/// value for a point just after it, to start there.
+fn rotate<T>(values: &mut Vec<T>, vertex: usize, inserted: Option<T>) {
+    match inserted {
+        Some(value) => {
+            values.rotate_left(vertex + 1);
+            values.insert(0, value);
         }
-        None => points.rotate_left(seam.vertex),
+        None => values.rotate_left(vertex),
     }
+}
+
+/// The width at `split`, on the edge from `vertex` to the next point,
+/// between the widths at its ends.
+fn split_width(points: &[Point2], widths: &[Coord], vertex: usize, split: Point2) -> Coord {
+    let next = (vertex + 1) % points.len();
+    let (edge, part) = (
+        distance(points[vertex], points[next]),
+        distance(points[vertex], split),
+    );
+    let fraction = if edge > 0.0 { part / edge } else { 0.0 };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    let change = ((widths[next].units() - widths[vertex].units()) as f64 * fraction).round() as i64;
+    Coord::from_units(widths[vertex].units() + change)
 }
 
 /// A number in [0, 1) that depends only on a layer and a loop, from the
@@ -550,7 +583,7 @@ mod tests {
     use layerforge_core::{ExPolygon, union};
 
     use super::*;
-    use crate::{Flow, ThinSettings, WallSettings, generate_walls};
+    use crate::{Flow, ThinSettings, WallGenerator, WallSettings, generate_walls};
 
     fn point(x: f64, y: f64) -> Point2 {
         Point2::from_mm(x, y).expect("in range")
@@ -591,15 +624,19 @@ mod tests {
         shape(&points)
     }
 
-    fn walls(area: &[ExPolygon], loops: usize) -> Walls {
+    fn walls_settings(loops: usize) -> WallSettings {
         let mm = |value| Coord::from_mm(value).expect("in range");
-        let settings = WallSettings {
+        WallSettings {
+            generator: WallGenerator::Classic,
             loops,
             outer: Flow::new(mm(0.42), mm(0.2)).expect("valid"),
             inner: Flow::new(mm(0.45), mm(0.2)).expect("valid"),
             thin: ThinSettings::default(),
-        };
-        generate_walls(area, &settings)
+        }
+    }
+
+    fn walls(area: &[ExPolygon], loops: usize) -> Walls {
+        generate_walls(area, &walls_settings(loops))
     }
 
     fn seams(position: SeamPosition, staggered_inner: bool) -> SeamSettings {
@@ -611,6 +648,48 @@ mod tests {
 
     fn seam(walls: &Walls, index: usize) -> (f64, f64) {
         mm(walls.loops[index].seam().expect("the loop has points"))
+    }
+
+    #[test]
+    fn seams_carry_the_widths_of_arachne_walls_along() {
+        // A strip narrowing from 0.9 to 0.5 mm, so its beads narrow too.
+        let strip = shape(&[(0.0, 0.0), (10.0, 0.0), (10.0, 0.5), (0.0, 0.9)]);
+        let settings = WallSettings {
+            generator: WallGenerator::Arachne,
+            thin: ThinSettings {
+                min_width: Coord::from_mm(0.1).expect("in range"),
+                ..ThinSettings::default()
+            },
+            ..walls_settings(2)
+        };
+        let original = generate_walls(&strip, &settings);
+        assert!(
+            original
+                .loops
+                .iter()
+                .any(|wall| { wall.widths.windows(2).any(|pair| pair[0] != pair[1]) })
+        );
+        let mut layers: Vec<Walls> = (0..5).map(|_| original.clone()).collect();
+
+        place_layer_seams(&mut layers, &seams(SeamPosition::Random, false));
+
+        for walls in &layers {
+            for (wall, before) in walls.loops.iter().zip(&original.loops) {
+                let points = wall.path.points();
+                assert_eq!(wall.widths.len(), points.len());
+                // Each point keeps its width, and a point added on an
+                // edge gets one between the narrowest and widest.
+                let narrowest = before.widths.iter().min().expect("the loop has points");
+                let widest = before.widths.iter().max().expect("the loop has points");
+                for (point, width) in points.iter().zip(&wall.widths) {
+                    if let Some(at) = before.path.points().iter().position(|old| old == point) {
+                        assert_eq!(*width, before.widths[at]);
+                    } else {
+                        assert!((narrowest..=widest).contains(&width), "{width:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
