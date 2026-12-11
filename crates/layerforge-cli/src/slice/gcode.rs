@@ -7,11 +7,14 @@ use std::io::Write;
 
 use super::{DEFAULT_RESOLUTION, SlicedPlate, number};
 use anyhow::Result;
-use layerforge_core::{Coord, Layer, Point2, SettingValue, Settings};
+use layerforge_core::{
+    Coord, Layer, Model, PartKind, Point2, SettingValue, Settings, TriangleMesh,
+};
 use layerforge_gcode::{
     CoolingSettings, Extrusion, Flavor, GcodeSettings, GcodeSummary, GcodeTemplates, LayerContent,
     MachineLimits, MotionSettings, ObjectLayer, PerFeature, PlannedLayer, RetractionSettings,
-    Temperatures, WallOrder, ZHop, fill_template, placeholders, plan_layer, write_gcode,
+    Temperatures, Thumbnail, ThumbnailFormat, WallOrder, ZHop, fill_template, placeholders,
+    plan_layer, render_thumbnail, write_gcode,
 };
 
 /// Everything printed at one height, and how thick that layer is.
@@ -24,13 +27,14 @@ struct Level<'a> {
 ///
 /// Layers of every object, raft and skirt with the same top height print
 /// together, lowest first: the skirt, then brims and raft, then each
-/// object's support and islands. Speeds, filament diameter and flow come
-/// from the project's settings.
+/// object's support and islands. Speeds, filament, cooling, motion and
+/// custom G-code come from the project's settings, and the thumbnails it
+/// asks for are drawn from the model's printed parts.
 ///
 /// # Arguments
 ///
 /// * `plate` - The sliced plate.
-/// * `settings` - The project's settings.
+/// * `model` - The model sliced, with the project's settings.
 /// * `out` - Where the G-code goes.
 ///
 /// # Returns
@@ -39,12 +43,13 @@ struct Level<'a> {
 ///
 /// # Errors
 ///
-/// Returns an error if writing fails.
+/// Returns an error if drawing a thumbnail or writing fails.
 pub fn write_plate_gcode(
     plate: &SlicedPlate,
-    settings: &Settings,
+    model: &Model,
     out: impl Write,
 ) -> Result<GcodeSummary> {
+    let settings = &model.settings;
     let mut levels: BTreeMap<i64, Level> = BTreeMap::new();
     for (layer, loops) in &plate.skirt {
         level(&mut levels, layer).adhesion.push(loops);
@@ -91,8 +96,75 @@ pub fn write_plate_gcode(
             }
         })
         .collect();
-    let gcode = gcode_settings(settings, layers.len());
+    let mut gcode = gcode_settings(settings, layers.len());
+    gcode.thumbnails = thumbnails(model)?;
     Ok(write_gcode(out, &layers, &gcode)?)
+}
+
+/// Filament colour of the thumbnails when the project names none.
+const DEFAULT_COLOUR: [u8; 3] = [0x00, 0xAE, 0x42];
+
+/// The thumbnails `thumbnails` asks for, drawn from the model's printed
+/// parts in `filament_colour`; a format not written yet is written as PNG.
+fn thumbnails(model: &Model) -> Result<Vec<Thumbnail>> {
+    let settings = &model.settings;
+    let meshes: Vec<&TriangleMesh> = model
+        .objects
+        .iter()
+        .flat_map(|object| &object.parts)
+        .filter(|part| part.kind == PartKind::Normal)
+        .map(|part| &part.mesh)
+        .collect();
+    let colour = settings
+        .first("filament_colour")
+        .and_then(hex_colour)
+        .unwrap_or(DEFAULT_COLOUR);
+    thumbnail_specs(settings)
+        .into_iter()
+        .map(|(width, height, format)| {
+            let format = thumbnail_format(&format).unwrap_or_default();
+            Ok(render_thumbnail(&meshes, width, height, colour, format)?)
+        })
+        .collect()
+}
+
+/// The thumbnails asked for as width, height and format name: entries
+/// such as `300x300/CR_PNG`, or bare sizes taking `thumbnails_format`.
+fn thumbnail_specs(settings: &Settings) -> Vec<(u32, u32, String)> {
+    let entries: Vec<&str> = match settings.get("thumbnails") {
+        Some(SettingValue::List(values)) => values.iter().map(String::as_str).collect(),
+        Some(SettingValue::Single(value)) => value.split(',').collect(),
+        None => Vec::new(),
+    };
+    let fallback = settings.first("thumbnails_format").unwrap_or("PNG").trim();
+    entries
+        .into_iter()
+        .filter_map(|entry| {
+            let (size, format) = entry.trim().split_once('/').unwrap_or((entry, fallback));
+            let (width, height) = size.trim().split_once('x')?;
+            let (width, height) = (width.trim().parse().ok()?, height.trim().parse().ok()?);
+            (width > 0 && height > 0).then(|| (width, height, format.trim().to_owned()))
+        })
+        .collect()
+}
+
+/// How a format named in the settings is written, if it is supported.
+fn thumbnail_format(name: &str) -> Option<ThumbnailFormat> {
+    match name {
+        "PNG" => Some(ThumbnailFormat::Png),
+        "CR_PNG" => Some(ThumbnailFormat::CrealityPng),
+        _ => None,
+    }
+}
+
+/// A colour written `#RRGGBB` as red, green and blue.
+fn hex_colour(text: &str) -> Option<[u8; 3]> {
+    let digits = text.trim().strip_prefix('#')?;
+    if digits.len() != 6 {
+        return None;
+    }
+    let channel = |index: usize| u8::from_str_radix(digits.get(index..index + 2)?, 16).ok();
+    Some([channel(0)?, channel(2)?, channel(4)?])
 }
 
 /// What prints at `layer`'s top height, made empty the first time.
@@ -199,6 +271,18 @@ pub fn gcode_notes(settings: &Settings) -> Vec<String> {
                 .to_owned(),
         );
     }
+    let unsupported: BTreeSet<String> = thumbnail_specs(settings)
+        .into_iter()
+        .map(|(_, _, format)| format)
+        .filter(|format| thumbnail_format(format).is_none())
+        .collect();
+    if !unsupported.is_empty() {
+        let names: Vec<String> = unsupported.into_iter().collect();
+        notes.push(format!(
+            "thumbnail formats not written yet, written as PNG: {}",
+            names.join(", ")
+        ));
+    }
     if settings
         .first("wall_sequence")
         .is_some_and(|order| order.trim() == "inner-outer-inner wall")
@@ -243,6 +327,8 @@ fn gcode_settings(settings: &Settings, layer_count: usize) -> GcodeSettings {
         arc_tolerance: number::<u8>(settings, "enable_arc_fitting")
             .filter(|&on| on != 0)
             .map(|_| read("resolution", DEFAULT_RESOLUTION)),
+        // Drawn from the model by `thumbnails`.
+        thumbnails: Vec::new(),
         flavor: match settings.first("gcode_flavor").map(str::trim) {
             Some("klipper") => Flavor::Klipper,
             _ => Flavor::Marlin,
@@ -615,6 +701,37 @@ mod tests {
         assert_eq!(gcode_settings(&Settings::default(), 1).arc_tolerance, None);
         assert_eq!(gcode_notes(&settings), Vec::<String>::new());
     }
+
+    #[test]
+    fn thumbnails_are_read_in_both_spellings() {
+        let mut settings = Settings::default();
+        settings.insert(
+            "thumbnails",
+            SettingValue::Single("96x96/CR_PNG, 300x300/JPG, bad".into()),
+        );
+        let mut older = Settings::default();
+        older.insert(
+            "thumbnails",
+            SettingValue::List(vec!["32x24".into(), "16x16".into()]),
+        );
+        older.insert("thumbnails_format", SettingValue::Single("CR_PNG".into()));
+
+        assert_eq!(
+            thumbnail_specs(&settings),
+            [(96, 96, "CR_PNG".to_owned()), (300, 300, "JPG".to_owned())]
+        );
+        assert_eq!(
+            thumbnail_specs(&older),
+            [(32, 24, "CR_PNG".to_owned()), (16, 16, "CR_PNG".to_owned())]
+        );
+        assert!(
+            gcode_notes(&settings)
+                .contains(&"thumbnail formats not written yet, written as PNG: JPG".to_owned())
+        );
+        assert_eq!(hex_colour("#3ddf56"), Some([0x3d, 0xdf, 0x56]));
+        assert_eq!(hex_colour("3ddf56"), None);
+    }
+
     #[test]
     fn motion_settings_come_from_the_project() {
         let mut settings = Settings::default();

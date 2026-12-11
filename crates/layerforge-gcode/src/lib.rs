@@ -8,7 +8,8 @@
 //! retracting, wiping and lifting the nozzle between lines as
 //! [`RetractionSettings`] say, cooling as [`CoolingSettings`] say and
 //! accelerating as [`MotionSettings`] say. It also estimates how long the
-//! print takes.
+//! print takes, and [`render_thumbnail`] draws the plate for the file's
+//! thumbnails.
 
 mod arc;
 mod cooling;
@@ -17,6 +18,7 @@ mod motion;
 mod order;
 mod plan;
 mod template;
+mod thumbnail;
 mod travel;
 mod writer;
 
@@ -26,6 +28,7 @@ pub use motion::{MachineLimits, MotionSettings};
 pub use order::{Piece, Visit, order_pieces};
 pub use plan::{Extrusion, Feature, LayerContent, ObjectLayer, WallOrder, plan_layer};
 pub use template::{GcodeTemplates, fill_template, placeholders};
+pub use thumbnail::{Thumbnail, ThumbnailFormat, render_thumbnail};
 pub use travel::{RetractionSettings, ZHop};
 pub use writer::{
     Flavor, GcodeSettings, GcodeSummary, PerFeature, PlannedLayer, Temperatures, write_gcode,

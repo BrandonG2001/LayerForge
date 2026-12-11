@@ -103,7 +103,7 @@ fn main() -> Result<()> {
 fn write_gcode(slices: &slice::SlicedPlate, model: &Model, path: &Path) -> Result<String> {
     let file =
         fs::File::create(path).with_context(|| format!("could not create {}", path.display()))?;
-    let summary = slice::write_plate_gcode(slices, &model.settings, file)
+    let summary = slice::write_plate_gcode(slices, model, file)
         .with_context(|| format!("could not write {}", path.display()))?;
     let mut report = format!(
         "G-code: {} layers, about {}, {:.2} m ({:.1} g) of filament, {:.1} m printed, \

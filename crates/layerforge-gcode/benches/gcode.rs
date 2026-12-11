@@ -1,19 +1,44 @@
 //! Planning and writing 300 layers of 25 square islands, each with three
-//! walls and 40 infill lines: about 1,800 lines a layer.
+//! walls and 40 infill lines: about 1,800 lines a layer; and drawing a
+//! thumbnail of an 80,000-triangle surface.
 
 use std::hint::black_box;
 use std::io::sink;
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use layerforge_core::{Coord, Point2, Polygon};
+use layerforge_core::glam::Vec3;
+use layerforge_core::{Coord, Point2, Polygon, TriangleMesh};
 use layerforge_gcode::{
-    GcodeSettings, LayerContent, ObjectLayer, Piece, PlannedLayer, WallOrder, order_pieces,
-    plan_layer, write_gcode,
+    GcodeSettings, LayerContent, ObjectLayer, Piece, PlannedLayer, ThumbnailFormat, WallOrder,
+    order_pieces, plan_layer, render_thumbnail, write_gcode,
 };
 use layerforge_path::{ExtrusionPath, Flow, InfillRole, WallLoop, Walls};
 use rayon::prelude::*;
 
 const LAYERS: usize = 300;
+
+/// A wavy 200 by 200 grid surface: 80,000 triangles.
+fn surface() -> TriangleMesh {
+    const SIDE: u32 = 201;
+    let vertices = (0..SIDE * SIDE)
+        .map(|index| {
+            // Grid indices are small, so they are exact as `f32`.
+            #[expect(clippy::cast_precision_loss)]
+            let (x, y) = ((index % SIDE) as f32 * 0.5, (index / SIDE) as f32 * 0.5);
+            Vec3::new(x, y, 5.0 + 3.0 * (x * 0.2).sin() * (y * 0.15).cos())
+        })
+        .collect();
+    let triangles = (0..SIDE - 1)
+        .flat_map(|row| (0..SIDE - 1).map(move |column| row * SIDE + column))
+        .flat_map(|corner| {
+            [
+                [corner, corner + 1, corner + SIDE],
+                [corner + 1, corner + SIDE + 1, corner + SIDE],
+            ]
+        })
+        .collect();
+    TriangleMesh::new(vertices, triangles).expect("a valid grid")
+}
 
 fn mm(value: f64) -> Coord {
     Coord::from_mm(value).expect("in range")
@@ -112,6 +137,18 @@ fn bench_gcode(criterion: &mut Criterion) {
     };
     group.bench_function("write_300_layers_with_arcs", |bencher| {
         bencher.iter(|| write_gcode(sink(), black_box(&layers), &arcs));
+    });
+    let mesh = surface();
+    group.bench_function("thumbnail_300px_80k_triangles", |bencher| {
+        bencher.iter(|| {
+            render_thumbnail(
+                black_box(&[&mesh]),
+                300,
+                300,
+                [0, 174, 66],
+                ThumbnailFormat::Png,
+            )
+        });
     });
     group.finish();
 }

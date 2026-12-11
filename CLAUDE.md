@@ -47,5 +47,6 @@ shared doc: https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt. Tick items there 
 - [x] Phase 5: per-feature acceleration and jerk, pressure advance, time and filament
       estimate
 - [x] Phase 5: arc fitting (G2/G3)
-- [ ] Phase 5: avoid crossing perimeters; thumbnails
+- [x] Phase 5: thumbnails (PNG and Creality CR_PNG)
+- [ ] Phase 5: avoid crossing perimeters
 - [x] Simplify slice outlines (Douglas-Peucker at the project's `resolution`)
