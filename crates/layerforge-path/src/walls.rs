@@ -1,15 +1,31 @@
-//! Classic walls: closed loops of constant width, each an inward offset of
-//! the one outside it.
+//! Walls: classic closed loops of constant width, each an inward offset of
+//! the one outside it, or Arachne's lines of varying width (see the
+//! `arachne` module).
 
 use layerforge_core::{Coord, ExPolygon, OffsetJoin, Point2, Polygon, difference, offset};
 use rayon::prelude::*;
 
 use crate::Flow;
+use crate::arachne::arachne_walls;
 use crate::medial::{Limits, VariableWidthLine, centre_lines};
+
+/// How walls are laid out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WallGenerator {
+    /// Loops of constant width, each one spacing inside the last; what
+    /// does not fit is left to [`ThinSettings`].
+    #[default]
+    Classic,
+    /// Lines whose number and width follow the part's thickness, filling
+    /// narrow parts exactly. Only [`ThinSettings::min_width`] applies.
+    Arachne,
+}
 
 /// How many walls to print and with which flows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WallSettings {
+    /// How the walls are laid out.
+    pub generator: WallGenerator,
     /// Number of walls, counting the outer one. Zero prints none.
     pub loops: usize,
     /// Flow of the outer wall, the one seen on the finished part.
@@ -46,6 +62,9 @@ pub struct WallLoop {
     pub depth: usize,
     /// The bead laid along the path.
     pub flow: Flow,
+    /// The bead's width at each point of the path, changing evenly
+    /// between points; empty where it is the flow's width throughout.
+    pub widths: Vec<Coord>,
 }
 
 impl WallLoop {
@@ -67,11 +86,20 @@ pub struct Walls {
     pub loops: Vec<WallLoop>,
     /// The area inside the innermost wall's bead.
     pub infill_area: Vec<ExPolygon>,
-    /// Lines down the middle of parts too narrow for the outer wall,
-    /// printed as outer wall.
-    pub thin_walls: Vec<VariableWidthLine>,
+    /// Open wall lines: classic walls' lines down the middle of parts too
+    /// narrow for the outer wall, and Arachne's beads that end.
+    pub open_walls: Vec<WallLine>,
     /// Lines filling the gaps between walls.
     pub gap_fill: Vec<VariableWidthLine>,
+}
+
+/// An open wall line, its width following the part's.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WallLine {
+    /// The line and its widths.
+    pub line: VariableWidthLine,
+    /// How many walls lie outside this one: 0 for an outer wall.
+    pub depth: usize,
 }
 
 /// Generate the walls of one region of one layer.
@@ -99,7 +127,7 @@ pub struct Walls {
 ///
 /// ```
 /// use layerforge_core::{Coord, Point2, Polygon, union};
-/// use layerforge_path::{Flow, ThinSettings, WallSettings, generate_walls};
+/// use layerforge_path::{Flow, ThinSettings, WallGenerator, WallSettings, generate_walls};
 ///
 /// let mm = |value| Coord::from_mm(value).expect("in range");
 /// let corner = |x, y| Point2::from_mm(x, y).expect("in range");
@@ -108,6 +136,7 @@ pub struct Walls {
 /// ])]);
 /// let flow = Flow::new(mm(0.4), mm(0.2))?;
 /// let settings = WallSettings {
+///     generator: WallGenerator::Classic,
 ///     loops: 2,
 ///     outer: flow,
 ///     inner: flow,
@@ -129,6 +158,9 @@ pub fn generate_walls(area: &[ExPolygon], settings: &WallSettings) -> Walls {
             ..Walls::default()
         };
     }
+    if settings.generator == WallGenerator::Arachne {
+        return arachne_walls(area, settings);
+    }
     let thin = settings.thin;
     let limits = |min_length: Coord| Limits {
         min_width: thin.min_width.units().max(1),
@@ -146,7 +178,10 @@ pub fn generate_walls(area: &[ExPolygon], settings: &WallSettings) -> Walls {
         let reach = half(flow.width());
         if !kept_everything(area, &centre, reach, thin.min_width) {
             let unreached = uncovered(area, &grow(&centre, reach), thin.min_width);
-            walls.thin_walls = centre_lines(&unreached, limits(flow.width()));
+            walls.open_walls = centre_lines(&unreached, limits(flow.width()))
+                .into_iter()
+                .map(|line| WallLine { line, depth: 0 })
+                .collect();
         }
     }
     let mut gaps = Vec::new();
@@ -162,6 +197,7 @@ pub fn generate_walls(area: &[ExPolygon], settings: &WallSettings) -> Walls {
                     path: path.clone(),
                     depth,
                     flow,
+                    widths: Vec::new(),
                 })
         }));
         // Neighbouring walls sit half of each one's spacing apart.
@@ -217,7 +253,7 @@ pub fn generate_layer_walls(areas: &[Vec<ExPolygon>], settings: &[WallSettings])
 }
 
 /// Shrink regions by `distance`, keeping sharp corners.
-fn inset(regions: &[ExPolygon], distance: Coord) -> Vec<ExPolygon> {
+pub(crate) fn inset(regions: &[ExPolygon], distance: Coord) -> Vec<ExPolygon> {
     offset(
         regions,
         Coord::from_units(-distance.units()),
@@ -353,6 +389,7 @@ mod tests {
 
     fn settings(loops: usize) -> WallSettings {
         WallSettings {
+            generator: WallGenerator::Classic,
             loops,
             outer: Flow::new(mm(0.42), mm(0.2)).expect("valid"),
             inner: Flow::new(mm(0.45), mm(0.2)).expect("valid"),
@@ -473,16 +510,18 @@ mod tests {
         let plain = generate_walls(&shape, &settings(2));
         let walls = generate_walls(&shape, &with_thin);
 
-        assert_eq!(plain.thin_walls, []);
+        assert_eq!(plain.open_walls, []);
         assert_eq!(walls.loops, plain.loops);
         // The fin's line runs from the outer wall's bead to 0.15 mm short
         // of its tip.
-        assert!(
-            (length(&walls.thin_walls) - 4.85).abs() < 0.3,
-            "{}",
-            length(&walls.thin_walls)
-        );
-        for width in walls.thin_walls.iter().flat_map(|line| &line.widths) {
+        let lines: Vec<VariableWidthLine> = walls
+            .open_walls
+            .iter()
+            .map(|wall| wall.line.clone())
+            .collect();
+        assert!(walls.open_walls.iter().all(|wall| wall.depth == 0));
+        assert!((length(&lines) - 4.85).abs() < 0.3, "{}", length(&lines));
+        for width in lines.iter().flat_map(|line| &line.widths) {
             assert!(width.to_mm() <= 0.31, "{width:?}");
         }
     }

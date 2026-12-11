@@ -6,8 +6,31 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Arachne walls (`WallGenerator::Arachne`, after Kuipers et al., 2020):
+  each piece is triangulated with its outline fixed, and the thickness
+  across each chord picks how many beads cross it and how wide they are.
+  Wide parts get the usual walls at their nominal widths; narrow parts get
+  fewer beads, stretched or squeezed to fill them exactly, with a middle
+  bead for odd counts. Only chords where the thickness changes slowly pick
+  their own count; in corners a chord takes its thicker neighbour's, so
+  walls run into corners unchanged, through sharp convex corners and round
+  concave ones. Where an even count drops to an odd one the innermost pair
+  turns round at the middle bead, and a thin fin's line starts on the
+  outer wall. Wall loops carry per-point widths (`WallLoop::widths`), which
+  seams keep in step. Three walls on 550 layers take 0.63 s against 0.29 s
+  for classic walls; slicing a 382,000-triangle benchy takes 0.15 s.
+- The `slice` command uses Arachne walls unless the project sets
+  `wall_generator` to `classic`; the SVG preview draws walls whose width
+  changes piece by piece, and the summary reports open wall lines.
+
 ### Changed
 
+- `WallSettings` gains `generator`; `Walls::thin_walls` becomes
+  `Walls::open_walls`, a list of `WallLine`s that carry their depth.
+- Thin walls are on only where the project sets `detect_thin_wall`:
+  Arachne walls, the default, print thin parts themselves.
 - Infill lines shorter than half their width are dropped: where a line
   grazes a corner, or crosses a hairline solid strip along a sloped wall,
   it lays almost nothing but costs a travel. On a 382,000-triangle benchy

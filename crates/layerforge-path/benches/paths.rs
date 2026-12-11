@@ -9,8 +9,8 @@ use criterion::{BatchSize, BenchmarkGroup, Criterion, criterion_group, criterion
 use layerforge_core::{Coord, ExPolygon, LayerSurfaces, Point2, Polygon, fixed_layers, union};
 use layerforge_path::{
     Flow, InfillPattern, InfillSettings, IroningSettings, SeamPosition, SeamSettings, SurfaceFill,
-    ThinSettings, WallSettings, Walls, generate_layer_infill, generate_layer_walls, generate_walls,
-    place_layer_seams,
+    ThinSettings, WallGenerator, WallSettings, Walls, generate_layer_infill, generate_layer_walls,
+    generate_walls, place_layer_seams,
 };
 
 const LAYERS: usize = 550;
@@ -39,6 +39,7 @@ fn bench_paths(criterion: &mut Criterion) {
     let layers: Vec<Vec<ExPolygon>> = (0..LAYERS).map(wavy_ring).collect();
     let mm = |value| Coord::from_mm(value).expect("in range");
     let settings = WallSettings {
+        generator: WallGenerator::Classic,
         loops: 3,
         outer: Flow::new(mm(0.42), mm(0.2)).expect("valid"),
         inner: Flow::new(mm(0.45), mm(0.2)).expect("valid"),
@@ -66,6 +67,16 @@ fn bench_paths(criterion: &mut Criterion) {
     let per_layer_thin = vec![thin; LAYERS];
     group.bench_function("three_walls_thin_and_gap_fill_550_layers", |bencher| {
         bencher.iter(|| generate_layer_walls(black_box(&layers), &per_layer_thin));
+    });
+    // The same walls laid out by Arachne.
+    let arachne = WallSettings {
+        generator: WallGenerator::Arachne,
+        ..thin
+    };
+    assert_eq!(generate_walls(&layers[0], &arachne).loops.len(), 6);
+    let per_layer_arachne = vec![arachne; LAYERS];
+    group.bench_function("three_arachne_walls_550_layers", |bencher| {
+        bencher.iter(|| generate_layer_walls(black_box(&layers), &per_layer_arachne));
     });
     let walls = generate_layer_walls(&layers, &per_layer);
     for (name, position) in [

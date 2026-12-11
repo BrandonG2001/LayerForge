@@ -28,7 +28,7 @@ shared doc: https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt. Tick items there 
       parallel slicing into regions, negative volumes, `slice` command with SVG preview
 - [x] Phase 2: offsetting, region detection (top, bottom, internal, bridges, overhangs)
 - [x] Phase 2: modifier meshes and per-region setting overrides
-- [ ] Phase 3: classic perimeters (done) and Arachne variable-width perimeters
+- [x] Phase 3: classic perimeters and Arachne variable-width perimeters
 - [ ] Phase 3: seam placement (aligned, nearest, rear, random done; scarf needs G-code)
 - [x] Phase 3: infill patterns (rectilinear, grid, monotonic, zig-zag, gyroid,
       concentric, honeycomb, cubic, adaptive and support cubic, lightning)

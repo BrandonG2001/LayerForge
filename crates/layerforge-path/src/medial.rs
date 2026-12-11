@@ -8,7 +8,7 @@
 //! centroid. Long outline edges are split first so the chords run roughly
 //! straight across.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use layerforge_core::{Coord, ExPolygon, OffsetJoin, Point2, offset};
 use spade::handles::FixedUndirectedEdgeHandle;
@@ -49,7 +49,7 @@ pub(crate) struct Limits {
 }
 
 /// A position in units, as floats for the triangulation.
-type Spot = (f64, f64);
+pub(crate) type Spot = (f64, f64);
 
 /// The centre lines of some thin areas, each point carrying the area's
 /// width there.
@@ -88,25 +88,26 @@ fn piece_lines(piece: &ExPolygon, limits: Limits) -> Vec<VariableWidthLine> {
     ) else {
         return Vec::new();
     };
-    let mut graph = Graph::new(&cdt, &outline);
+    let mut graph = Graph::from_cdt(&cdt, &outline);
     graph.prune_spurs();
     graph
-        .polylines()
+        .chains()
         .into_iter()
-        .flat_map(|line| split_narrow(&line, limits))
+        .flat_map(|nodes| split_narrow(&graph.with_tips(&nodes), limits))
         .collect()
 }
 
 /// An area's outline points, without repeats, and its edges between them.
-struct Outline {
-    points: Vec<Spot>,
-    edges: Vec<[usize; 2]>,
-    /// The outline edges at each point.
-    neighbours: Vec<[usize; 2]>,
+pub(crate) struct Outline {
+    pub(crate) points: Vec<Spot>,
+    pub(crate) edges: Vec<[usize; 2]>,
+    /// The neighbouring outline points of each point: the one before and
+    /// the one after it, going round with the area on the left.
+    pub(crate) neighbours: Vec<[usize; 2]>,
 }
 
 impl Outline {
-    fn new(piece: &ExPolygon, step: i64) -> Self {
+    pub(crate) fn new(piece: &ExPolygon, step: i64) -> Self {
         #[allow(clippy::cast_precision_loss)]
         let step = step.max(1) as f64;
         let mut index_of: HashMap<(i64, i64), usize> = HashMap::new();
@@ -186,24 +187,20 @@ impl Outline {
 
 /// The centre line as a graph: a node at each chord's midpoint and at each
 /// fork, joined through the triangles.
-struct Graph {
-    positions: Vec<Spot>,
-    widths: Vec<f64>,
-    links: Vec<Vec<usize>>,
+#[derive(Default)]
+pub(crate) struct Graph {
+    pub(crate) positions: Vec<Spot>,
+    pub(crate) widths: Vec<f64>,
+    pub(crate) links: Vec<Vec<usize>>,
     /// For a chord whose triangle ends the line, the far corner the line
     /// heads towards.
-    tips: Vec<Option<Spot>>,
+    pub(crate) tips: Vec<Option<Spot>>,
 }
 
 impl Graph {
-    fn new(cdt: &ConstrainedDelaunayTriangulation<Vertex<f64>>, outline: &Outline) -> Self {
+    fn from_cdt(cdt: &ConstrainedDelaunayTriangulation<Vertex<f64>>, outline: &Outline) -> Self {
         let inside = inside_faces(cdt);
-        let mut graph = Self {
-            positions: Vec::new(),
-            widths: Vec::new(),
-            links: Vec::new(),
-            tips: Vec::new(),
-        };
+        let mut graph = Self::default();
         let mut chord_nodes: HashMap<FixedUndirectedEdgeHandle, usize> = HashMap::new();
         for face in cdt.inner_faces() {
             if !inside[face.fix().index()] {
@@ -252,7 +249,7 @@ impl Graph {
     /// outline turns a corner, the triangles there fork the line into
     /// stubs that only lead into the corner. A fork left with one branch
     /// becomes an end, heading where its stubs went.
-    fn prune_spurs(&mut self) {
+    pub(crate) fn prune_spurs(&mut self) {
         loop {
             // Each short stub as (fork, length, the node next to the
             // fork, the stub's nodes, where the stub heads).
@@ -309,7 +306,7 @@ impl Graph {
         }
     }
 
-    fn add(&mut self, position: Spot, width: f64) -> usize {
+    pub(crate) fn add(&mut self, position: Spot, width: f64) -> usize {
         self.positions.push(position);
         self.widths.push(width);
         self.links.push(Vec::new());
@@ -317,29 +314,34 @@ impl Graph {
         self.positions.len() - 1
     }
 
-    fn link(&mut self, a: usize, b: usize) {
+    pub(crate) fn link(&mut self, a: usize, b: usize) {
         self.links[a].push(b);
         self.links[b].push(a);
     }
 
-    /// The graph as polylines of `(position, width)`: open ones between
-    /// ends and forks, then closed loops, each ending where it starts.
-    fn polylines(&self) -> Vec<Vec<(Spot, f64)>> {
-        let mut used: HashSet<(usize, usize)> = HashSet::new();
+    /// The graph as chains of nodes: open ones between ends and forks,
+    /// then closed loops, each ending where it starts.
+    pub(crate) fn chains(&self) -> Vec<Vec<usize>> {
+        // Whether each link, by node and place in its list, has been
+        // followed, in either direction.
+        let mut used: Vec<Vec<bool>> = self
+            .links
+            .iter()
+            .map(|links| vec![false; links.len()])
+            .collect();
         let mut lines = Vec::new();
         let starts = (0..self.positions.len()).filter(|&node| self.links[node].len() != 2);
         // Loops have no node of another degree, so they come last.
         let loops = 0..self.positions.len();
         for start in starts.chain(loops) {
-            for &first in &self.links[start] {
-                if used.contains(&(start, first)) {
+            for slot in 0..self.links[start].len() {
+                if used[start][slot] {
                     continue;
                 }
                 let mut nodes = vec![start];
-                let (mut previous, mut current) = (start, first);
+                let (mut previous, mut current) = (start, self.links[start][slot]);
                 loop {
-                    used.insert((previous, current));
-                    used.insert((current, previous));
+                    self.follow(&mut used, previous, current);
                     nodes.push(current);
                     let next = match self.links[current].as_slice() {
                         &[a, b] if current != start => {
@@ -351,21 +353,38 @@ impl Graph {
                         }
                         _ => break,
                     };
-                    if used.contains(&(current, next)) {
+                    if self.unused(&used, current, next).is_none() {
                         break;
                     }
                     (previous, current) = (current, next);
                 }
-                lines.push(self.with_tips(&nodes));
+                lines.push(nodes);
             }
         }
         lines
     }
 
+    /// Mark the link from `from` to `to` followed, both ways.
+    fn follow(&self, used: &mut [Vec<bool>], from: usize, to: usize) {
+        for (a, b) in [(from, to), (to, from)] {
+            if let Some(place) = self.unused(used, a, b) {
+                used[a][place] = true;
+            }
+        }
+    }
+
+    /// Where in `from`'s list a link to `to` not yet followed is.
+    fn unused(&self, used: &[Vec<bool>], from: usize, to: usize) -> Option<usize> {
+        self.links[from]
+            .iter()
+            .zip(&used[from])
+            .position(|(&node, &done)| node == to && !done)
+    }
+
     /// The nodes as positions and widths, carried on to the tip at each
     /// end that has one, stopping half a width short so the bead ends at
     /// the outline.
-    fn with_tips(&self, nodes: &[usize]) -> Vec<(Spot, f64)> {
+    pub(crate) fn with_tips(&self, nodes: &[usize]) -> Vec<(Spot, f64)> {
         let mut line: Vec<(Spot, f64)> = nodes
             .iter()
             .map(|&node| (self.positions[node], self.widths[node]))
@@ -390,7 +409,7 @@ impl Graph {
 /// Which triangles lie inside the outline, by face index: crossing an
 /// outline edge goes from outside to inside or back, so a search outwards
 /// from the hull counts the crossings.
-fn inside_faces(cdt: &ConstrainedDelaunayTriangulation<Vertex<f64>>) -> Vec<bool> {
+pub(crate) fn inside_faces(cdt: &ConstrainedDelaunayTriangulation<Vertex<f64>>) -> Vec<bool> {
     let mut inside = vec![false; cdt.num_all_faces()];
     let mut seen = vec![false; cdt.num_all_faces()];
     let mut queue = VecDeque::new();
@@ -455,16 +474,16 @@ fn split_narrow(line: &[(Spot, f64)], limits: Limits) -> Vec<VariableWidthLine> 
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn spot(point: Point2) -> Spot {
+pub(crate) fn spot(point: Point2) -> Spot {
     (point.x.units() as f64, point.y.units() as f64)
 }
 
-fn distance(a: Spot, b: Spot) -> f64 {
+pub(crate) fn distance(a: Spot, b: Spot) -> f64 {
     (a.0 - b.0).hypot(a.1 - b.1)
 }
 
 /// The point a `fraction` of the way from `from` to `to`.
-fn toward(from: Spot, to: Spot, fraction: f64) -> Spot {
+pub(crate) fn toward(from: Spot, to: Spot, fraction: f64) -> Spot {
     (
         from.0 + (to.0 - from.0) * fraction,
         from.1 + (to.1 - from.1) * fraction,
@@ -472,7 +491,7 @@ fn toward(from: Spot, to: Spot, fraction: f64) -> Spot {
 }
 
 /// The point of the segment from `start` to `end` nearest `point`.
-fn closest_on_segment(point: Spot, start: Spot, end: Spot) -> Spot {
+pub(crate) fn closest_on_segment(point: Spot, start: Spot, end: Spot) -> Spot {
     let (dx, dy) = (end.0 - start.0, end.1 - start.1);
     let length = dx * dx + dy * dy;
     if length == 0.0 {

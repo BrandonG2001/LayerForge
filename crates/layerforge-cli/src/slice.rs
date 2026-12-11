@@ -14,7 +14,7 @@ use layerforge_core::{
 };
 use layerforge_path::{
     ExtrusionPath, Flow, InfillPattern, InfillRole, InfillSettings, IroningSettings, SeamSettings,
-    SurfaceFill, ThinSettings, VariableWidthLine, WallLoop, WallSettings, Walls,
+    SurfaceFill, ThinSettings, VariableWidthLine, WallGenerator, WallLoop, WallSettings, Walls,
     generate_layer_infill, generate_layer_walls, place_layer_seams,
 };
 
@@ -248,19 +248,16 @@ fn width_setting(settings: &Settings, key: &str) -> Option<f64> {
     }
 }
 
-/// What to print where walls do not fit. Arachne walls, the project
-/// default, print thin parts on their own, so they turn thin walls on.
+/// What classic walls print where they do not fit; Arachne walls, the
+/// project default, use only the narrowest width.
 fn thin_settings(settings: &Settings) -> Result<ThinSettings> {
-    let arachne = settings
-        .first("wall_generator")
-        .is_none_or(|name| name.trim() == "arachne");
     let detect = number::<u8>(settings, "detect_thin_wall").is_some_and(|value| value != 0);
     let min_width = width_setting(settings, "min_feature_size").unwrap_or_else(|| {
         DEFAULT_MIN_FEATURE_SIZE
             * number(settings, "nozzle_diameter").unwrap_or(DEFAULT_NOZZLE_DIAMETER)
     });
     Ok(ThinSettings {
-        thin_walls: arachne || detect,
+        thin_walls: detect,
         gap_fill: settings
             .first("gap_fill_target")
             .is_none_or(|target| target.trim() != "nowhere"),
@@ -272,16 +269,6 @@ fn thin_settings(settings: &Settings) -> Result<ThinSettings> {
 /// A note for each wall setting only approximated so far.
 fn wall_notes(settings: &Settings) -> Vec<String> {
     let mut notes = Vec::new();
-    if settings
-        .first("wall_generator")
-        .is_none_or(|name| name.trim() == "arachne")
-    {
-        notes.push(
-            "wall_generator \"arachne\" is not supported yet; using classic walls with thin \
-             walls and gap fill"
-                .to_owned(),
-        );
-    }
     if settings.first("gap_fill_target").map(str::trim) == Some("topbottom") {
         notes.push(
             "gap_fill_target \"topbottom\" is not supported yet; filling gaps everywhere"
@@ -289,6 +276,15 @@ fn wall_notes(settings: &Settings) -> Vec<String> {
         );
     }
     notes
+}
+
+/// How walls are laid out: Arachne, the project default, unless the
+/// project asks for classic walls.
+fn wall_generator(settings: &Settings) -> WallGenerator {
+    match settings.first("wall_generator").map(str::trim) {
+        Some("classic") => WallGenerator::Classic,
+        _ => WallGenerator::Arachne,
+    }
 }
 
 /// Wall count and flows for one layer.
@@ -300,6 +296,7 @@ fn wall_settings(settings: &Settings, layer: &Layer, first_layer: bool) -> Resul
         )?)
     };
     Ok(WallSettings {
+        generator: wall_generator(settings),
         loops: number(settings, "wall_loops").unwrap_or(DEFAULT_WALL_LOOPS),
         outer: flow("outer_wall_line_width")?,
         inner: flow("inner_wall_line_width")?,
@@ -544,17 +541,17 @@ fn describe_paths(text: &mut String, object: &ObjectSlices) {
         text,
         "  Walls: {loop_count} loops, {wall_length:.1} mm of line"
     );
-    let thin_length = |lines: fn(&Walls) -> &[VariableWidthLine]| -> f64 {
-        object
-            .walls
-            .iter()
-            .flat_map(lines)
-            .map(VariableWidthLine::length_mm)
-            .sum()
+    let line_length = |lines: &mut dyn Iterator<Item = &VariableWidthLine>| -> f64 {
+        lines.map(VariableWidthLine::length_mm).sum()
     };
+    let open_walls = object.walls.iter().flat_map(|walls| &walls.open_walls);
+    let gap_fill = object.walls.iter().flat_map(|walls| &walls.gap_fill);
     for (name, length) in [
-        ("Thin walls", thin_length(|walls| &walls.thin_walls)),
-        ("Gap fill", thin_length(|walls| &walls.gap_fill)),
+        (
+            "Open walls",
+            line_length(&mut open_walls.map(|wall| &wall.line)),
+        ),
+        ("Gap fill", line_length(&mut gap_fill.into_iter())),
     ] {
         if length > 0.0 {
             let _ = writeln!(text, "  {name}: {length:.1} mm of line");
@@ -687,32 +684,46 @@ pub fn layer_svg(slices: &[ObjectSlices], z_mm: Option<f64>) -> Result<String> {
 }
 
 /// Append the paths of each picked object's layer to an SVG: infill, gap
-/// fill and thin walls, then walls on top.
+/// fill and walls whose width changes, then walls of one width on top.
 fn push_layer_paths(svg: &mut String, picked: &[(&ObjectSlices, usize)]) {
-    let walls: Vec<&WallLoop> = picked
+    let layer_walls = || picked.iter().map(|&(object, index)| &object.walls[index]);
+    let (walls, varying): (Vec<&WallLoop>, Vec<&WallLoop>) = layer_walls()
+        .flat_map(|walls| &walls.loops)
+        .partition(|wall| wall.widths.is_empty());
+    // Loops whose width changes are drawn as lines back to their start.
+    let closed: Vec<VariableWidthLine> = varying
         .iter()
-        .flat_map(|&(object, index)| &object.walls[index].loops)
+        .map(|wall| {
+            let points = wall.path.points();
+            VariableWidthLine {
+                points: points.iter().chain(points.first()).copied().collect(),
+                widths: wall
+                    .widths
+                    .iter()
+                    .chain(wall.widths.first())
+                    .copied()
+                    .collect(),
+            }
+        })
+        .collect();
+    let lines: Vec<&VariableWidthLine> = closed
+        .iter()
+        .chain(layer_walls().flat_map(|walls| walls.open_walls.iter().map(|wall| &wall.line)))
         .collect();
     let infill: Vec<&ExtrusionPath> = picked
         .iter()
         .flat_map(|&(object, index)| &object.infill[index])
         .collect();
     push_infill(svg, &infill);
-    for (class, colour, lines) in [
-        (
-            "gap-fill",
-            "#0984e3",
-            (|walls: &Walls| &walls.gap_fill) as fn(&Walls) -> &[VariableWidthLine],
-        ),
-        ("thin-wall", "#2d3436", |walls: &Walls| &walls.thin_walls),
-    ] {
-        let lines: Vec<&VariableWidthLine> = picked
-            .iter()
-            .flat_map(|&(object, index)| lines(&object.walls[index]))
-            .collect();
-        push_variable_width(svg, &lines, class, colour);
-    }
+    let gap_fill: Vec<&VariableWidthLine> =
+        layer_walls().flat_map(|walls| &walls.gap_fill).collect();
+    push_variable_width(svg, &gap_fill, "gap-fill", "#0984e3");
+    push_variable_width(svg, &lines, "wall", "#2d3436");
     push_walls(svg, &walls);
+    push_seams(
+        svg,
+        walls.iter().chain(&varying).filter_map(|wall| wall.seam()),
+    );
 }
 
 /// Append infill lines to an SVG, drawn as wide as their beads, and
@@ -777,8 +788,8 @@ fn push_variable_width(svg: &mut String, lines: &[&VariableWidthLine], class: &s
     }
 }
 
-/// Append wall loops to an SVG, drawn as wide as their beads, and a dot at
-/// each loop's seam.
+/// Append wall loops of one width to an SVG, drawn as wide as their
+/// beads.
 fn push_walls(svg: &mut String, walls: &[&WallLoop]) {
     // Walls drawn as wide as their beads, one path per width.
     let mut walls_by_width: BTreeMap<i64, String> = BTreeMap::new();
@@ -797,20 +808,23 @@ fn push_walls(svg: &mut String, walls: &[&WallLoop]) {
             paths
         );
     }
-    // A dot where each wall loop starts and ends.
-    let mut seams = String::new();
-    for seam in walls.iter().filter_map(|wall| wall.seam()) {
+}
+
+/// Append a dot to an SVG where each wall loop starts and ends.
+fn push_seams(svg: &mut String, seams: impl Iterator<Item = Point2>) {
+    let mut dots = String::new();
+    for seam in seams {
         let _ = write!(
-            seams,
+            dots,
             r#"<circle cx="{:.4}" cy="{:.4}" r="0.25"/>"#,
             seam.x.to_mm(),
             seam.y.to_mm()
         );
     }
-    if !seams.is_empty() {
+    if !dots.is_empty() {
         let _ = writeln!(
             svg,
-            r##"<g class="seam" fill="#e84393" stroke="none">{seams}</g>"##
+            r##"<g class="seam" fill="#e84393" stroke="none">{dots}</g>"##
         );
     }
 }
@@ -981,12 +995,10 @@ mod tests {
         assert_eq!(
             text,
             "tet\n  Layers:  30 (0.200 to 0.200 mm)\n  Most regions in a layer: 1, holes: 0\n  \
-             Sliced volume: 35.990 mm^3\n  Walls: 46 loops, 374.4 mm of line\n  \
-             Thin walls: 0.6 mm of line\n  Gap fill: 0.3 mm of line\n  \
+             Sliced volume: 35.990 mm^3\n  Walls: 41 loops, 371.8 mm of line\n  \
+             Open walls: 0.4 mm of line\n  \
              Area inside the walls over all layers: 31.4 mm^2\n  \
              Infill: 35 lines, 50.1 mm of line\n  \
-             Note: wall_generator \"arachne\" is not supported yet; using classic walls with \
-             thin walls and gap fill\n  \
              Surface area over all layers (mm^2):\n    \
              sparse         71.0\n    internal-solid 75.3\n    bottom         17.4\n    \
              bridge         0.0\n    top            16.2\n    overhang       0.0\n"
@@ -1176,7 +1188,8 @@ mod tests {
     fn thin_wall_settings_come_from_the_project() {
         let mut settings = Settings::default();
         let defaults = thin_settings(&settings).expect("valid");
-        assert!(defaults.thin_walls && defaults.gap_fill);
+        assert_eq!(wall_generator(&settings), WallGenerator::Arachne);
+        assert!(!defaults.thin_walls && defaults.gap_fill);
         assert!((defaults.min_width.to_mm() - 0.1).abs() < 1e-9);
         for (key, value) in [
             ("wall_generator", "classic"),
@@ -1189,6 +1202,7 @@ mod tests {
 
         let thin = thin_settings(&settings).expect("valid");
 
+        assert_eq!(wall_generator(&settings), WallGenerator::Classic);
         assert!(!thin.thin_walls && !thin.gap_fill);
         assert!((thin.min_width.to_mm() - 0.2).abs() < 1e-9);
         assert!((thin.min_gap_length.to_mm() - 2.0).abs() < 1e-9);

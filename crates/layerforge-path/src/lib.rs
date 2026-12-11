@@ -3,6 +3,7 @@
 //!
 //! Everything works in the fixed-point coordinates of `layerforge-core`.
 
+mod arachne;
 mod error;
 mod flow;
 mod graded;
@@ -25,5 +26,6 @@ pub use ironing::{IroningSettings, IroningType};
 pub use medial::VariableWidthLine;
 pub use seams::{SeamPosition, SeamSettings, place_layer_seams};
 pub use walls::{
-    ThinSettings, WallLoop, WallSettings, Walls, generate_layer_walls, generate_walls,
+    ThinSettings, WallGenerator, WallLine, WallLoop, WallSettings, Walls, generate_layer_walls,
+    generate_walls,
 };
