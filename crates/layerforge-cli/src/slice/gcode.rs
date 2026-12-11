@@ -9,9 +9,9 @@ use super::{SlicedPlate, number};
 use anyhow::Result;
 use layerforge_core::{Coord, Layer, Point2, SettingValue, Settings};
 use layerforge_gcode::{
-    Extrusion, FeatureSpeeds, Flavor, GcodeSettings, GcodeSummary, GcodeTemplates, LayerContent,
-    ObjectLayer, PlannedLayer, RetractionSettings, Temperatures, WallOrder, ZHop, fill_template,
-    placeholders, plan_layer, write_gcode,
+    CoolingSettings, Extrusion, FeatureSpeeds, Flavor, GcodeSettings, GcodeSummary, GcodeTemplates,
+    LayerContent, ObjectLayer, PlannedLayer, RetractionSettings, Temperatures, WallOrder, ZHop,
+    fill_template, placeholders, plan_layer, write_gcode,
 };
 
 /// Everything printed at one height, and how thick that layer is.
@@ -128,7 +128,20 @@ fn wall_order(settings: &Settings) -> WallOrder {
 ///
 /// One line per setting, and one for what is not written yet.
 pub fn gcode_notes(settings: &Settings) -> Vec<String> {
-    let mut notes = vec!["fan and cooling control is not written yet".to_owned()];
+    let mut notes = Vec::new();
+    let on = |key| number::<f64>(settings, key).is_some_and(|value| value > 0.0);
+    if on("auxiliary_fan") && on("additional_cooling_fan_speed") {
+        notes.push("the auxiliary fan is not controlled yet".to_owned());
+    }
+    if on("slow_down_layers") {
+        notes.push("slow_down_layers is not supported yet; first layers at full speed".to_owned());
+    }
+    if number::<u8>(settings, "enable_overhang_bridge_fan").is_none_or(|value| value != 0) {
+        notes.push(
+            "overhang_fan_speed is used on bridges only; overhanging walls are not found yet"
+                .to_owned(),
+        );
+    }
     let unknown: BTreeSet<String> = [
         "machine_start_gcode",
         "machine_end_gcode",
@@ -212,12 +225,43 @@ fn gcode_settings(settings: &Settings, layer_count: usize) -> GcodeSettings {
             travel: read("travel_speed", speed.travel),
         },
         retraction: retraction_settings(settings, read("travel_speed", speed.travel)),
+        cooling: cooling_settings(settings),
         flavor: match settings.first("gcode_flavor").map(str::trim) {
             Some("klipper") => Flavor::Klipper,
             _ => Flavor::Marlin,
         },
         temperatures: temperatures(settings),
         templates: templates(settings, layer_count),
+    }
+}
+
+/// The part-cooling fan and slowing down from Creality's cooling
+/// settings: fan speeds by layer time, the layers with it off, the layer
+/// it is full by, bridges' fan (`overhang_fan_speed` when
+/// `enable_overhang_bridge_fan` is on), support interfaces' fan (none when
+/// negative), and slowing layers to `slow_down_layer_time`.
+fn cooling_settings(settings: &Settings) -> CoolingSettings {
+    let defaults = CoolingSettings::default();
+    let read = |key, default: f64| number(settings, key).unwrap_or(default);
+    let flag = |key, default: bool| number::<u8>(settings, key).map_or(default, |value| value != 0);
+    let count = |key, default: usize| number(settings, key).unwrap_or(default);
+    CoolingSettings {
+        fan_min_speed: read("fan_min_speed", defaults.fan_min_speed),
+        fan_max_speed: read("fan_max_speed", defaults.fan_max_speed),
+        fan_layer_time: read("fan_cooling_layer_time", defaults.fan_layer_time),
+        fan_off_layers: count("close_fan_the_first_x_layers", defaults.fan_off_layers),
+        full_fan_layer: count("full_fan_speed_layer", defaults.full_fan_layer),
+        bridge_fan_speed: if flag("enable_overhang_bridge_fan", true) {
+            Some(read("overhang_fan_speed", 100.0))
+        } else {
+            None
+        },
+        support_interface_fan_speed: number(settings, "support_material_interface_fan_speed")
+            .filter(|&speed: &f64| speed >= 0.0),
+        slow_down: flag("slow_down_for_layer_cooling", defaults.slow_down),
+        slow_down_layer_time: read("slow_down_layer_time", defaults.slow_down_layer_time),
+        slow_down_min_speed: read("slow_down_min_speed", defaults.slow_down_min_speed),
+        keep_outer_wall_speed: flag("dont_slow_down_outer_wall", defaults.keep_outer_wall_speed),
     }
 }
 
@@ -442,6 +486,11 @@ mod tests {
             ("z_hop_types", "Normal Lift"),
             ("travel_speed_z", "0"),
             ("machine_max_speed_z", "12"),
+            ("fan_min_speed", "35"),
+            ("close_fan_the_first_x_layers", "3"),
+            ("enable_overhang_bridge_fan", "0"),
+            ("support_material_interface_fan_speed", "-1"),
+            ("dont_slow_down_outer_wall", "1"),
         ] {
             settings.insert(key, SettingValue::Single(value.into()));
         }
@@ -460,6 +509,12 @@ mod tests {
         assert!((retraction.retract_before_wipe - 0.4).abs() < 1e-12);
         assert_eq!(retraction.lift_type, ZHop::Normal);
         assert!((retraction.lift_speed - 12.0).abs() < 1e-12);
-        assert_eq!(gcode_notes(&settings).len(), 1);
+        let cooling = gcode.cooling;
+        assert!((cooling.fan_min_speed - 35.0).abs() < 1e-12);
+        assert_eq!(cooling.fan_off_layers, 3);
+        assert_eq!(cooling.bridge_fan_speed, None);
+        assert_eq!(cooling.support_interface_fan_speed, None);
+        assert!(cooling.keep_outer_wall_speed);
+        assert_eq!(gcode_notes(&settings), Vec::<String>::new());
     }
 }

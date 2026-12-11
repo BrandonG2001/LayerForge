@@ -12,6 +12,7 @@ use std::io::{BufWriter, Write};
 use layerforge_core::{Coord, Point2};
 use rayon::prelude::*;
 
+use crate::cooling::{CoolingSettings, LayerCooling};
 use crate::template::{GcodeTemplates, fill_template};
 use crate::travel::{RetractionSettings, ZHop, between, length, wipe_path};
 use crate::{Extrusion, Feature, GcodeError};
@@ -149,6 +150,8 @@ pub struct GcodeSettings {
     pub speeds: FeatureSpeeds,
     /// Retraction, wipe and lift between lines.
     pub retraction: RetractionSettings,
+    /// The part-cooling fan and slowing down quick layers.
+    pub cooling: CoolingSettings,
     /// The firmware written for.
     pub flavor: Flavor,
     /// Nozzle and bed temperatures.
@@ -167,6 +170,7 @@ impl Default for GcodeSettings {
             extrusion_multiplier: 1.0,
             speeds: FeatureSpeeds::default(),
             retraction: RetractionSettings::default(),
+            cooling: CoolingSettings::default(),
             flavor: Flavor::default(),
             temperatures: Temperatures::default(),
             templates: GcodeTemplates::default(),
@@ -262,16 +266,37 @@ pub fn write_gcode<W: Write>(
 ) -> Result<GcodeSummary, GcodeError> {
     let mut out = BufWriter::new(out);
     out.write_all(prelude(layers.len(), settings).as_bytes())?;
-    // The line printed last before each layer starts: the nozzle is at
-    // its end, and wipes back along it.
-    let mut last = None;
-    let entries: Vec<Option<&Extrusion>> = layers
+    // How each layer is cooled, from its own lines alone.
+    let coolings: Vec<LayerCooling> = layers
+        .par_iter()
+        .enumerate()
+        .map(|(number, layer)| {
+            settings
+                .cooling
+                .layer(number, &layer.extrusions, &settings.speeds)
+        })
+        .collect();
+    // Where each layer starts: the line printed last before it, whose end
+    // the nozzle is at and which it wipes back along, and the fan speed
+    // the layer before left.
+    let mut line = None;
+    let mut fan = None;
+    let entries: Vec<Entry> = layers
         .iter()
-        .map(|layer| {
-            let entry = last;
-            if let Some(line) = layer.extrusions.last() {
-                last = Some(line);
-            }
+        .zip(&coolings)
+        .enumerate()
+        .map(|(number, (layer, cooling))| {
+            let entry = Entry {
+                line,
+                fan,
+                cooling: *cooling,
+            };
+            line = layer.extrusions.last().or(line);
+            fan = Some(layer.extrusions.last().map_or(cooling.fan, |last| {
+                settings
+                    .cooling
+                    .feature_fan(last.feature, cooling.fan, number)
+            }));
             entry
         })
         .collect();
@@ -282,7 +307,7 @@ pub fn write_gcode<W: Write>(
             .par_iter()
             .zip(starts)
             .enumerate()
-            .map(|(offset, (layer, &entry))| format_layer(layer, first + offset, entry, settings))
+            .map(|(offset, (layer, entry))| format_layer(layer, first + offset, entry, settings))
             .collect();
         for (text, totals) in texts {
             out.write_all(text.as_bytes())?;
@@ -368,12 +393,22 @@ fn bead_area(width: f64, height: f64) -> f64 {
     }
 }
 
-/// The text of one layer and its totals. `number` counts layers from 0;
-/// `entry` is the line printed just before it, if any.
+/// How the nozzle comes to a layer.
+#[derive(Debug, Clone, Copy)]
+struct Entry<'a> {
+    /// The line printed just before the layer, if any.
+    line: Option<&'a Extrusion>,
+    /// The fan speed before the layer, if set.
+    fan: Option<f64>,
+    /// How the layer is cooled.
+    cooling: LayerCooling,
+}
+
+/// The text of one layer and its totals. `number` counts layers from 0.
 fn format_layer(
     layer: &PlannedLayer,
     number: usize,
-    entry: Option<&Extrusion>,
+    entry: &Entry,
     settings: &GcodeSettings,
 ) -> (String, GcodeSummary) {
     let points: usize = layer.extrusions.iter().map(|line| line.points.len()).sum();
@@ -388,6 +423,8 @@ fn format_layer(
         feedrate: None,
         z: layer.z.to_mm(),
         first_layer: number == 0,
+        cooling: entry.cooling,
+        fan: entry.fan,
     };
     let templates = &settings.templates;
     let fill = |template: &str| {
@@ -425,7 +462,9 @@ fn format_layer(
             }
         }
     }
-    let mut previous = entry;
+    let layer_fan = head.cooling.fan;
+    head.set_fan(layer_fan);
+    let mut previous = entry.line;
     let mut feature = None;
     for line in &layer.extrusions {
         // The layer's first line moves the nozzle to the layer's height.
@@ -433,6 +472,11 @@ fn format_layer(
         if feature != Some(line.feature) {
             feature = Some(line.feature);
             let _ = writeln!(head.text, ";TYPE:{}", line.feature.label());
+            head.set_fan(
+                settings
+                    .cooling
+                    .feature_fan(line.feature, layer_fan, number),
+            );
         }
         head.extrude(line);
         previous = Some(line);
@@ -450,6 +494,10 @@ struct Head<'a> {
     /// The layer's height in mm, where it prints.
     z: f64,
     first_layer: bool,
+    /// How the layer is cooled.
+    cooling: LayerCooling,
+    /// The fan speed last set, in percent.
+    fan: Option<f64>,
 }
 
 impl Head<'_> {
@@ -566,12 +614,34 @@ impl Head<'_> {
         path.last().copied().unwrap_or(end)
     }
 
+    /// Set the part-cooling fan to `percent`, if it is not already.
+    fn set_fan(&mut self, percent: f64) {
+        if self.fan == Some(percent) {
+            return;
+        }
+        self.fan = Some(percent);
+        if percent > 0.0 {
+            let _ = writeln!(self.text, "M106 S{:.0}", percent.min(100.0) * 2.55);
+        } else {
+            self.text.push_str("M107\n");
+        }
+    }
+
     /// Print a line, which starts where the nozzle is.
     fn extrude(&mut self, line: &Extrusion) {
         let settings = self.settings;
         let filament_area = PI * settings.filament_diameter * settings.filament_diameter / 4.0;
         let feed_per_volume = settings.extrusion_multiplier / filament_area;
-        let speed = settings.speeds.of(line.feature, self.first_layer);
+        let cooling = settings.cooling;
+        let full_speed = settings.speeds.of(line.feature, self.first_layer);
+        let speed = if cooling.keep_outer_wall_speed && line.feature == Feature::OuterWall {
+            full_speed
+        } else {
+            // Slowed down, but never below the slowest allowed, nor
+            // above the line's own speed.
+            (full_speed * self.cooling.speed_factor)
+                .max(cooling.slow_down_min_speed.min(full_speed))
+        };
         let height = line.height.to_mm();
         for (index, pair) in line.points.windows(2).enumerate() {
             let distance = length(pair[0], pair[1]);
@@ -627,12 +697,16 @@ mod tests {
         }
     }
 
-    /// G-code without retraction.
+    /// G-code without retraction or slowing down.
     fn gcode(layers: &[PlannedLayer]) -> (String, GcodeSummary) {
         let settings = GcodeSettings {
             retraction: RetractionSettings {
                 length: 0.0,
                 ..RetractionSettings::default()
+            },
+            cooling: CoolingSettings {
+                slow_down: false,
+                ..CoolingSettings::default()
             },
             ..GcodeSettings::default()
         };
@@ -658,7 +732,7 @@ mod tests {
         // 1.75 mm filament (2.405 mm^2): 0.29691 mm.
         assert!(text.contains("G1 X10.000 Y0.000 E0.29691 F3000"), "{text}");
         assert!((summary.filament_mm - 0.29691).abs() < 1e-5);
-        assert!(text.contains(";LAYER_CHANGE\n;Z:0.200\n;HEIGHT:0.200\nG1 Z0.200"));
+        assert!(text.contains(";LAYER_CHANGE\n;Z:0.200\n;HEIGHT:0.200\nM107\nG1 Z0.200"));
     }
 
     #[test]
@@ -772,7 +846,7 @@ mod tests {
 
         let second = &text[text.rfind(";LAYER_CHANGE").expect("two layers")..];
         let lines: Vec<&str> = second.lines().take(10).collect();
-        assert_eq!(lines[3], "G1 E-0.56000 F1800");
+        assert!(lines.contains(&"G1 E-0.56000 F1800"));
         assert!(lines.contains(&"G1 Z0.600 F600"));
         assert!(lines.iter().any(|line| line.starts_with("G1 Z0.400 ")));
         assert!(lines.contains(&"G1 E0.80000 F1800"));
@@ -837,6 +911,41 @@ mod tests {
 
         assert!(text.contains("M140 S50 ; set bed temperature\nM104 S220"));
         assert!(text.contains("M190 S50 ; wait for bed temperature\nM109 S220"));
+    }
+
+    #[test]
+    fn the_fan_comes_on_after_the_first_layer_and_quick_layers_slow_down() {
+        // A 10 mm line takes far less than 5 seconds.
+        let layers: Vec<PlannedLayer> = [0.2, 0.4]
+            .map(|z| {
+                layer(
+                    z,
+                    vec![line(vec![at(0.0, 0.0), at(10.0, 0.0)], Feature::Bridge)],
+                )
+            })
+            .to_vec();
+        let settings = GcodeSettings {
+            cooling: CoolingSettings {
+                fan_min_speed: 40.0,
+                fan_max_speed: 60.0,
+                bridge_fan_speed: Some(80.0),
+                ..CoolingSettings::default()
+            },
+            ..GcodeSettings::default()
+        };
+
+        let (text, _) = with(&layers, &settings);
+
+        let second = &text[text.rfind(";LAYER_CHANGE").expect("two layers")..];
+        // The fan stays off on the first layer, bridge or not.
+        assert!(text.contains(";HEIGHT:0.200\nM107\n"));
+        assert_eq!(text.matches("M107").count(), 1);
+        // The layer's fan, then the bridge's.
+        assert!(second.contains("M106 S153\n"));
+        assert!(second.contains(";TYPE:Bridge\nM106 S204\n"));
+        // Slowed to the 10 mm/s floor: 10 mm in at most 1 s is far too
+        // quick for the 5 seconds a layer takes.
+        assert!(second.contains("E0.29691 F600"), "{second}");
     }
 
     #[test]

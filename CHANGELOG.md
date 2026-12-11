@@ -8,6 +8,30 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Cooling (`CoolingSettings`):
+  - **Layer time:** estimated from line and travel lengths at their
+    speeds, without acceleration yet.
+  - **Fan speed:** the minimum at the fan's layer time or longer, the
+    maximum at the slow-down time or shorter, and in between in
+    proportion.
+  - **First layers:** the fan stays off for the first layers, then can
+    ramp up to full by a set layer.
+  - **Bridges and interfaces:** bridges and support interfaces can have
+    their own fan speed.
+  - **Slowing down:** layers quicker than the slow-down time print slower
+    until they take that long, never below the slowest speed allowed. The
+    outer wall can keep its speed.
+  - **Fewer commands:** each layer's cooling is worked out first, in
+    parallel, so a fan command is written only when the speed changes.
+  - **Settings read:** `fan_min_speed`, `fan_max_speed`,
+    `fan_cooling_layer_time`, `close_fan_the_first_x_layers`,
+    `full_fan_speed_layer`, `enable_overhang_bridge_fan`,
+    `overhang_fan_speed`, `support_material_interface_fan_speed`,
+    `slow_down_for_layer_cooling`, `slow_down_layer_time`,
+    `slow_down_min_speed` and `dont_slow_down_outer_wall`.
+  - **Noted:** the auxiliary fan, `slow_down_layers`, and overhanging
+    walls (the overhang fan is used on bridges only).
+
 - Start, end and layer-change G-code, temperatures and firmware flavours:
   - **Placeholders:** `fill_template` fills `[name]` and `{name}`
     placeholders, the braces form also taking an index

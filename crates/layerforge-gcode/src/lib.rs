@@ -8,6 +8,7 @@
 //! retracting, wiping and lifting the nozzle between lines as
 //! [`RetractionSettings`] say.
 
+mod cooling;
 mod error;
 mod order;
 mod plan;
@@ -15,6 +16,7 @@ mod template;
 mod travel;
 mod writer;
 
+pub use cooling::CoolingSettings;
 pub use error::GcodeError;
 pub use order::{Piece, Visit, order_pieces};
 pub use plan::{Extrusion, Feature, LayerContent, ObjectLayer, WallOrder, plan_layer};
