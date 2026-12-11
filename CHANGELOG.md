@@ -8,6 +8,21 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- More infill patterns, for sparse infill and surfaces:
+  - **`triangles`:** three sets of lines 60 degrees apart meeting at
+    common points.
+  - **`tri-hexagon`:** the same, one set shifted half a spacing so
+    hexagons form between small triangles.
+  - **`crosshatch`:** lines turning 90 degrees every block of layers about
+    as thick as the lines are apart.
+  - **`hilbertcurve`:** a Hilbert curve on a fixed grid round the origin,
+    so its cells stack from layer to layer. Only the squares over the area
+    are walked, and straight runs are joined into single segments.
+  - **`archimedeanchords` and `octagramspiral`:** spirals winding out from
+    the middle of the area, round or along an eight-pointed star.
+  - **Names:** `line` and `monotonicline` are read as rectilinear and
+    monotonic.
+  - **Still noted:** `3dhoneycomb`.
 - Overhanging walls get the overhang fan:
   - **Where:** a wall overhangs where more than `overhang_fan_threshold`
     of an outer wall's width (50% when not set) would hang past the layer

@@ -187,6 +187,21 @@ fn bench_infill(
             InfillPattern::Lightning,
             Some(50),
         ),
+        (
+            "sparse_tri_hexagon_infill_550_layers",
+            InfillPattern::TriHexagon,
+            None,
+        ),
+        (
+            "sparse_hilbert_curve_infill_550_layers",
+            InfillPattern::HilbertCurve,
+            None,
+        ),
+        (
+            "sparse_archimedean_chords_infill_550_layers",
+            InfillPattern::ArchimedeanChords,
+            None,
+        ),
         ("solid_infill_550_layers", InfillPattern::Grid, Some(1)),
     ] {
         let fill = SurfaceFill {
