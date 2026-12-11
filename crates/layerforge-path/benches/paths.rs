@@ -91,6 +91,16 @@ fn bench_paths(criterion: &mut Criterion) {
             InfillPattern::Gyroid,
             false,
         ),
+        (
+            "sparse_honeycomb_infill_550_layers",
+            InfillPattern::Honeycomb,
+            false,
+        ),
+        (
+            "sparse_cubic_infill_550_layers",
+            InfillPattern::Cubic,
+            false,
+        ),
         ("solid_infill_550_layers", InfillPattern::Grid, true),
     ] {
         let fill = SurfaceFill {

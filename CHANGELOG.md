@@ -8,6 +8,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Honeycomb infill: hexagonal cells drawn as pairs of wavy lines that meet
+  side by side along the cells' upright walls, with the cell size that
+  gives the density (side = 1.54 line pitches).
+- Cubic infill: three sets of lines 60 degrees apart, each sliding by
+  z / sqrt(2) with height, so the layers stack into cubes standing on a
+  corner.
 - Gyroid infill: the curves where each layer cuts the gyroid surface,
   traced with marching squares on a grid fixed to the bed, with the period
   that gives the density on average (period = 2.43 line pitches, from the
