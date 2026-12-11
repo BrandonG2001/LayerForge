@@ -50,3 +50,7 @@ shared doc: https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt. Tick items there 
 - [x] Phase 5: thumbnails (PNG and Creality CR_PNG)
 - [x] Phase 5: avoid crossing perimeters, reduced infill retraction
 - [x] Simplify slice outlines (Douglas-Peucker at the project's `resolution`)
+- [x] Noted G-code settings: slow-down layers, firmware retraction, spiral lift,
+      accel-to-decel, auxiliary fan, scarf flow ratio, Marlin machine limits
+- [ ] Noted slicing settings: auto brim, inner-outer-inner walls, gap fill on
+      top/bottom only, thick bridges, overhanging-wall fan, remaining infill patterns

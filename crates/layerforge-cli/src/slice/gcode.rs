@@ -13,8 +13,8 @@ use layerforge_core::{
 use layerforge_gcode::{
     CoolingSettings, DetourLimit, Extrusion, Flavor, GcodeSettings, GcodeSummary, GcodeTemplates,
     LayerContent, MachineLimits, MotionSettings, ObjectLayer, PerFeature, PlannedLayer,
-    RetractionSettings, ScarfSettings, Temperatures, Thumbnail, ThumbnailFormat, WallOrder, ZHop,
-    fill_template, placeholders, plan_layer, render_thumbnail, write_gcode,
+    RetractionMethod, RetractionSettings, ScarfSettings, Temperatures, Thumbnail, ThumbnailFormat,
+    WallOrder, ZHop, fill_template, placeholders, plan_layer, render_thumbnail, write_gcode,
 };
 
 /// Everything printed at one height, and how thick that layer is.
@@ -120,7 +120,8 @@ pub fn write_plate_gcode(
 /// part, `all` for holes too), `seam_slope_min_length` or
 /// `seam_slope_entire_loop`, `seam_slope_steps`, `seam_slope_start_height`
 /// (in mm, or percent of `layer_height`), `seam_slope_inner_walls`, and
-/// with `seam_slope_conditional` on, `scarf_angle_threshold`.
+/// with `seam_slope_conditional` on, `scarf_angle_threshold`, and
+/// `scarf_joint_flow_ratio`.
 fn scarf_settings(settings: &Settings) -> Option<ScarfSettings> {
     let holes = match settings.first("seam_slope_type").map(str::trim) {
         Some("external") => false,
@@ -150,6 +151,7 @@ fn scarf_settings(settings: &Settings) -> Option<ScarfSettings> {
         inner_walls: flag(settings, "seam_slope_inner_walls"),
         min_corner_deg: flag(settings, "seam_slope_conditional")
             .then(|| number(settings, "scarf_angle_threshold").unwrap_or(155.0)),
+        flow_ratio: number(settings, "scarf_joint_flow_ratio").unwrap_or(defaults.flow_ratio),
     })
 }
 
@@ -290,13 +292,6 @@ pub fn gcode_notes(settings: &Settings) -> Vec<String> {
 
 /// Notes on the fans and slowing down.
 fn cooling_notes(settings: &Settings, notes: &mut Vec<String>) {
-    let on = |key| number::<f64>(settings, key).is_some_and(|value| value > 0.0);
-    if on("auxiliary_fan") && on("additional_cooling_fan_speed") {
-        notes.push("the auxiliary fan is not controlled yet".to_owned());
-    }
-    if on("slow_down_layers") {
-        notes.push("slow_down_layers is not supported yet; first layers at full speed".to_owned());
-    }
     if number::<u8>(settings, "enable_overhang_bridge_fan").is_none_or(|value| value != 0) {
         notes.push(
             "overhang_fan_speed is used on bridges only; overhanging walls are not found yet"
@@ -344,34 +339,17 @@ fn template_notes(settings: &Settings, notes: &mut Vec<String>) {
     }
 }
 
-/// Notes on retraction, lifting, acceleration and machine limits.
+/// Notes on retraction and lifting.
 fn motion_notes(settings: &Settings, notes: &mut Vec<String>) {
-    if let Some(kind @ ("Spiral Lift" | "Auto Lift")) = retraction_value(settings, "z_hop_types") {
-        notes.push(format!(
-            "z_hop_types {kind:?} is not supported yet; using a sloped lift"
-        ));
+    if retraction_value(settings, "z_hop_types") == Some("Auto Lift") {
+        notes
+            .push("z_hop_types \"Auto Lift\" is not supported yet; using a sloped lift".to_owned());
     }
     if retraction_value(settings, "retract_lift_enforce")
         .is_some_and(|surfaces| surfaces != "All Surfaces")
     {
         notes.push(
             "retract_lift_enforce is not supported yet; lifting over all surfaces".to_owned(),
-        );
-    }
-    if flag(settings, "use_firmware_retraction") {
-        notes.push(
-            "use_firmware_retraction is not supported yet; retracting with E moves".to_owned(),
-        );
-    }
-    if flag(settings, "accel_to_decel_enable") {
-        notes.push("accel_to_decel is not written yet; the firmware's own is used".to_owned());
-    }
-    if flag(settings, "emit_machine_limits_to_gcode")
-        && settings.first("gcode_flavor").map(str::trim) != Some("klipper")
-    {
-        notes.push(
-            "emit_machine_limits_to_gcode is not supported yet; the firmware's limits are used"
-                .to_owned(),
         );
     }
 }
@@ -385,13 +363,6 @@ fn wall_notes(settings: &Settings, notes: &mut Vec<String>) {
         {
             notes.push(
                 "scarf_joint_speed is not supported yet; scarfs print at wall speed".to_owned(),
-            );
-        }
-        if number::<f64>(settings, "scarf_joint_flow_ratio")
-            .is_some_and(|ratio| (ratio - 1.0).abs() > 1e-9)
-        {
-            notes.push(
-                "scarf_joint_flow_ratio is not supported yet; scarfs feed as walls".to_owned(),
             );
         }
         notes.push(
@@ -421,6 +392,7 @@ fn gcode_settings(settings: &Settings, layer_count: usize) -> GcodeSettings {
         filament_diameter: read("filament_diameter", defaults.filament_diameter),
         extrusion_multiplier: read("filament_flow_ratio", defaults.extrusion_multiplier),
         filament_density: read("filament_density", defaults.filament_density),
+        slow_down_layers: number(settings, "slow_down_layers").unwrap_or(defaults.slow_down_layers),
         speeds: PerFeature {
             outer_wall: read("outer_wall_speed", speed.outer_wall),
             inner_wall: read("inner_wall_speed", speed.inner_wall),
@@ -445,12 +417,17 @@ fn gcode_settings(settings: &Settings, layer_count: usize) -> GcodeSettings {
         // Drawn from the model by `thumbnails`.
         thumbnails: Vec::new(),
         avoid_crossing_walls: avoid_crossing_walls(settings),
-        flavor: match settings.first("gcode_flavor").map(str::trim) {
-            Some("klipper") => Flavor::Klipper,
-            _ => Flavor::Marlin,
-        },
+        flavor: flavor(settings),
         temperatures: temperatures(settings),
         templates: templates(settings, layer_count),
+    }
+}
+
+/// The firmware `gcode_flavor` names; Marlin unless it is Klipper.
+fn flavor(settings: &Settings) -> Flavor {
+    match settings.first("gcode_flavor").map(str::trim) {
+        Some("klipper") => Flavor::Klipper,
+        _ => Flavor::Marlin,
     }
 }
 
@@ -458,7 +435,8 @@ fn gcode_settings(settings: &Settings, layer_count: usize) -> GcodeSettings {
 /// settings: fan speeds by layer time, the layers with it off, the layer
 /// it is full by, bridges' fan (`overhang_fan_speed` when
 /// `enable_overhang_bridge_fan` is on), support interfaces' fan (none when
-/// negative), and slowing layers to `slow_down_layer_time`.
+/// negative), slowing layers to `slow_down_layer_time`, and the auxiliary
+/// fan's `additional_cooling_fan_speed` when `auxiliary_fan` is on.
 fn cooling_settings(settings: &Settings) -> CoolingSettings {
     let defaults = CoolingSettings::default();
     let read = |key, default: f64| number(settings, key).unwrap_or(default);
@@ -481,6 +459,9 @@ fn cooling_settings(settings: &Settings) -> CoolingSettings {
         slow_down_layer_time: read("slow_down_layer_time", defaults.slow_down_layer_time),
         slow_down_min_speed: read("slow_down_min_speed", defaults.slow_down_min_speed),
         keep_outer_wall_speed: flag("dont_slow_down_outer_wall", defaults.keep_outer_wall_speed),
+        auxiliary_fan_speed: flag("auxiliary_fan", false)
+            .then(|| number(settings, "additional_cooling_fan_speed"))
+            .flatten(),
     }
 }
 
@@ -492,6 +473,8 @@ fn cooling_settings(settings: &Settings) -> CoolingSettings {
 /// default. Accelerations in percent are of `default_acceleration`, except
 /// the bridge's, which is of the outer wall's. Infill's jerk is used for
 /// sparse and solid infill. The limits are the lower of the X and Y axes'.
+/// With `accel_to_decel_enable` on, `accel_to_decel_factor` (in percent)
+/// sets Klipper's acceleration to deceleration.
 fn motion_settings(settings: &Settings) -> MotionSettings {
     let positive = |key: &str| number::<f64>(settings, key).filter(|&value| value > 0.0);
     // A feature's value: a number, a share of `base` in percent, or the
@@ -558,6 +541,10 @@ fn motion_settings(settings: &Settings) -> MotionSettings {
             speed: axes("machine_max_speed_x", "machine_max_speed_y", defaults.speed),
             jerk: axes("machine_max_jerk_x", "machine_max_jerk_y", defaults.jerk),
         },
+        accel_to_decel: flag(settings, "accel_to_decel_enable")
+            .then(|| settings.first("accel_to_decel_factor").and_then(percent))
+            .flatten()
+            .map(|share| share / 100.0),
     }
 }
 
@@ -596,7 +583,8 @@ fn temperatures(settings: &Settings) -> Temperatures {
 /// The custom G-code from `machine_start_gcode`, `machine_end_gcode`,
 /// `before_layer_change_gcode` and `layer_change_gcode`, with the
 /// filament's `filament_start_gcode` after the start and its
-/// `filament_end_gcode` before the end. Placeholders are filled in from
+/// `filament_end_gcode` before the end, and Marlin's machine limits
+/// ([`machine_limits`]) before them all. Placeholders are filled in from
 /// [`placeholder_value`]; each layer's height and number are left for
 /// the writer.
 fn templates(settings: &Settings, layer_count: usize) -> GcodeTemplates {
@@ -613,11 +601,61 @@ fn templates(settings: &Settings, layer_count: usize) -> GcodeTemplates {
             .join("\n")
     };
     GcodeTemplates {
-        start: fill(&["machine_start_gcode", "filament_start_gcode"]),
+        start: machine_limits(settings)
+            .into_iter()
+            .chain([fill(&["machine_start_gcode", "filament_start_gcode"])])
+            .collect::<Vec<_>>()
+            .join("\n"),
         end: fill(&["filament_end_gcode", "machine_end_gcode"]),
         before_layer_change: fill(&["before_layer_change_gcode"]),
         layer_change: fill(&["layer_change_gcode"]),
     }
+}
+
+/// Marlin commands setting the printer's limits from the `machine_max_*`
+/// settings, when `emit_machine_limits_to_gcode` is on and the firmware is
+/// not Klipper (whose limits live in its config): accelerations (`M201`),
+/// speeds (`M203`), the extruding, retracting and travel accelerations
+/// (`M204`) and jerks (`M205`). A setting missing is left out, and so is a
+/// command with none.
+fn machine_limits(settings: &Settings) -> Option<String> {
+    if !flag(settings, "emit_machine_limits_to_gcode") || flavor(settings) == Flavor::Klipper {
+        return None;
+    }
+    // A command with a field per setting present, such as `M204 P5000`.
+    let command = |code: &str, comment: &str, fields: Vec<(char, String)>| {
+        let values: String = fields
+            .into_iter()
+            .filter_map(|(letter, key)| {
+                let value: f64 = number(settings, &key)?;
+                Some(format!(" {letter}{value}"))
+            })
+            .collect();
+        (!values.is_empty()).then(|| format!("{code}{values} ; {comment}"))
+    };
+    // The X, Y, Z and E fields of `<prefix>_x` and so on.
+    let axes = |prefix: &str| {
+        [('X', "x"), ('Y', "y"), ('Z', "z"), ('E', "e")]
+            .map(|(letter, axis)| (letter, format!("{prefix}_{axis}")))
+            .to_vec()
+    };
+    let extruding = [('P', "extruding"), ('R', "retracting"), ('T', "travel")]
+        .map(|(letter, kind)| (letter, format!("machine_max_acceleration_{kind}")))
+        .to_vec();
+    let lines: Vec<String> = [
+        command(
+            "M201",
+            "maximum accelerations",
+            axes("machine_max_acceleration"),
+        ),
+        command("M203", "maximum speeds", axes("machine_max_speed")),
+        command("M204", "default accelerations", extruding),
+        command("M205", "maximum jerks", axes("machine_max_jerk")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// The value of a custom G-code placeholder: a bed or nozzle temperature
@@ -666,7 +704,8 @@ fn percent(value: &str) -> Option<f64> {
 
 /// Retraction, wipe and lift from Creality's settings, filament values
 /// over printer ones. A wipe speed in percent is of `travel_speed`; a
-/// lift speed of zero is the printer's fastest Z speed.
+/// lift speed of zero is the printer's fastest Z speed. With
+/// `use_firmware_retraction` on, the firmware retracts (`G10`/`G11`).
 fn retraction_settings(settings: &Settings, travel_speed: f64) -> RetractionSettings {
     let defaults = RetractionSettings::default();
     let read = |key, default: f64| {
@@ -706,6 +745,7 @@ fn retraction_settings(settings: &Settings, travel_speed: f64) -> RetractionSett
         lift: read("z_hop", defaults.lift),
         lift_type: match retraction_value(settings, "z_hop_types") {
             Some("Normal Lift") => ZHop::Normal,
+            Some("Spiral Lift") => ZHop::Spiral,
             Some(_) => ZHop::Slope,
             None => defaults.lift_type,
         },
@@ -723,6 +763,11 @@ fn retraction_settings(settings: &Settings, travel_speed: f64) -> RetractionSett
             "reduce_infill_retraction",
             defaults.reduce_infill_retraction,
         ),
+        method: if flag("use_firmware_retraction", false) {
+            RetractionMethod::Firmware
+        } else {
+            RetractionMethod::Extruder
+        },
     }
 }
 
@@ -841,6 +886,7 @@ mod tests {
             ("layer_height", "0.2"),
             ("seam_slope_conditional", "1"),
             ("scarf_angle_threshold", "150"),
+            ("scarf_joint_flow_ratio", "0.9"),
         ])
         .expect("scarfed");
         let all = read(&[
@@ -860,6 +906,7 @@ mod tests {
                 holes: false,
                 inner_walls: false,
                 min_corner_deg: Some(150.0),
+                flow_ratio: 0.9,
             }
         );
         assert_eq!(all.length, None);
@@ -975,5 +1022,61 @@ mod tests {
             motion_settings(&Settings::default()),
             MotionSettings::default()
         );
+    }
+
+    #[test]
+    fn noted_settings_are_followed() {
+        let with = |pairs: &[(&str, &str)]| {
+            let mut settings = Settings::default();
+            for &(key, value) in pairs {
+                settings.insert(key, SettingValue::Single(value.into()));
+            }
+            settings
+        };
+        let settings = with(&[
+            ("slow_down_layers", "3"),
+            ("use_firmware_retraction", "1"),
+            ("z_hop_types", "Spiral Lift"),
+            ("accel_to_decel_enable", "1"),
+            ("accel_to_decel_factor", "25%"),
+            ("auxiliary_fan", "1"),
+            ("additional_cooling_fan_speed", "70"),
+            ("emit_machine_limits_to_gcode", "1"),
+            ("machine_max_acceleration_x", "20000"),
+            ("machine_max_acceleration_e", "5000"),
+            ("machine_max_acceleration_extruding", "20000"),
+            ("machine_max_jerk_x", "9"),
+            ("machine_start_gcode", "G28"),
+            ("enable_overhang_bridge_fan", "0"),
+        ]);
+
+        let gcode = gcode_settings(&settings, 10);
+
+        assert_eq!(gcode.slow_down_layers, 3);
+        assert_eq!(gcode.retraction.method, RetractionMethod::Firmware);
+        assert_eq!(gcode.retraction.lift_type, ZHop::Spiral);
+        assert_eq!(gcode.motion.accel_to_decel, Some(0.25));
+        assert_eq!(gcode.cooling.auxiliary_fan_speed, Some(70.0));
+        assert_eq!(
+            gcode.templates.start,
+            "M201 X20000 E5000 ; maximum accelerations\n\
+             M204 P20000 ; default accelerations\n\
+             M205 X9 ; maximum jerks\n\
+             G28"
+        );
+        assert_eq!(gcode_notes(&settings), Vec::<String>::new());
+        // Klipper keeps its limits in its config, and the fan is off
+        // without `auxiliary_fan`.
+        let klipper = gcode_settings(
+            &with(&[
+                ("gcode_flavor", "klipper"),
+                ("emit_machine_limits_to_gcode", "1"),
+                ("machine_max_jerk_x", "9"),
+                ("additional_cooling_fan_speed", "70"),
+            ]),
+            10,
+        );
+        assert_eq!(klipper.templates.start, "");
+        assert_eq!(klipper.cooling.auxiliary_fan_speed, None);
     }
 }

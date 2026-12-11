@@ -13,6 +13,10 @@ pub enum ZHop {
     /// Up along a ramp at the start of the move, so the nozzle never
     /// stops over the print; then across, then straight down.
     Slope,
+    /// Up a small helix where the move starts, as steep as the slope's
+    /// ramp; then across, then straight down. Needs firmware that takes
+    /// arcs.
+    Spiral,
 }
 
 /// Retraction, wipe and lift between lines. Lengths are in mm and speeds
@@ -57,6 +61,18 @@ pub struct RetractionSettings {
     /// Leave out retracting on travels from infill to infill that stay
     /// inside the infill area, where oozing does not show.
     pub reduce_infill_retraction: bool,
+    /// How the filament is pulled back.
+    pub method: RetractionMethod,
+}
+
+/// How the filament is pulled back and pushed in again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RetractionMethod {
+    /// By moving the extruder (`G1 E`), by the settings' length and speeds.
+    #[default]
+    Extruder,
+    /// By the firmware's `G10` and `G11`, with its own length and speed.
+    Firmware,
 }
 
 impl Default for RetractionSettings {
@@ -82,6 +98,7 @@ impl Default for RetractionSettings {
             retract_before_wipe: 0.7,
             wipe_speed: 240.0,
             reduce_infill_retraction: false,
+            method: RetractionMethod::Extruder,
         }
     }
 }

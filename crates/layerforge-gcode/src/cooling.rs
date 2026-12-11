@@ -9,7 +9,7 @@
 //! take that long, though never below the slowest speed allowed.
 
 use crate::travel::length;
-use crate::{Extrusion, Feature, PerFeature};
+use crate::{Extrusion, Feature};
 
 /// How the part-cooling fan runs and when layers slow down. Fan speeds
 /// are in percent, times in seconds and speeds in mm/s.
@@ -40,6 +40,9 @@ pub struct CoolingSettings {
     pub slow_down_min_speed: f64,
     /// Keep the outer wall at its own speed when slowing down.
     pub keep_outer_wall_speed: bool,
+    /// The auxiliary fan's speed in percent once the part-cooling fan may
+    /// run, if there is one.
+    pub auxiliary_fan_speed: Option<f64>,
 }
 
 impl Default for CoolingSettings {
@@ -59,6 +62,7 @@ impl Default for CoolingSettings {
             slow_down_layer_time: 5.0,
             slow_down_min_speed: 10.0,
             keep_outer_wall_speed: false,
+            auxiliary_fan_speed: None,
         }
     }
 }
@@ -73,21 +77,22 @@ pub(crate) struct LayerCooling {
 }
 
 impl CoolingSettings {
-    /// How layer `number` (from 0) of `lines` is cooled.
+    /// How layer `number` (from 0) of `lines` is cooled, each feature
+    /// printing at `speed` of it and travel at `travel_speed`.
     pub(crate) fn layer(
         &self,
         number: usize,
         lines: &[Extrusion],
-        speeds: &PerFeature,
+        speed: impl Fn(Feature) -> f64,
+        travel_speed: f64,
     ) -> LayerCooling {
-        let first_layer = number == 0;
         let (mut printing, mut fixed, mut travel) = (0.0, 0.0, 0.0);
         let mut at = None;
         for line in lines {
             if let Some(end) = at {
                 travel += length(end, line.start());
             }
-            let time = line_length(line) / speeds.of(line.feature, first_layer);
+            let time = line_length(line) / speed(line.feature);
             if self.keep_outer_wall_speed && line.feature == Feature::OuterWall {
                 fixed += time;
             } else {
@@ -95,7 +100,7 @@ impl CoolingSettings {
             }
             at = Some(line.end());
         }
-        let time = printing + fixed + travel / speeds.travel;
+        let time = printing + fixed + travel / travel_speed;
         let speed_factor = if self.slow_down && time < self.slow_down_layer_time && printing > 0.0 {
             // The printing that may slow down takes up the rest.
             let wanted = (self.slow_down_layer_time - (time - printing)).max(printing);
@@ -161,6 +166,9 @@ mod tests {
     use layerforge_core::{Coord, Point2};
 
     use super::*;
+    use crate::PerFeature;
+
+    const SPEEDS: PerFeature = PerFeature::default_speeds();
 
     fn line(length_mm: f64, feature: Feature) -> Extrusion {
         let at = |x| Point2::from_mm(x, 0.0).expect("in range");
@@ -183,7 +191,12 @@ mod tests {
         // 270 mm of sparse infill at 270 mm/s: one second.
         let lines = [line(270.0, Feature::Sparse)];
 
-        let cooling = settings.layer(5, &lines, &PerFeature::default_speeds());
+        let cooling = settings.layer(
+            5,
+            &lines,
+            |feature| SPEEDS.of(feature, false),
+            SPEEDS.travel,
+        );
 
         assert!((cooling.speed_factor - 0.2).abs() < 1e-9);
         assert!((cooling.fan - 100.0).abs() < 1e-9);
@@ -201,7 +214,12 @@ mod tests {
             line(270.0, Feature::Sparse),
         ];
 
-        let cooling = settings.layer(5, &lines, &PerFeature::default_speeds());
+        let cooling = settings.layer(
+            5,
+            &lines,
+            |feature| SPEEDS.of(feature, false),
+            SPEEDS.travel,
+        );
 
         // With 0.4 s of travel back to the infill's start, the infill
         // takes the other 3.6 seconds.
