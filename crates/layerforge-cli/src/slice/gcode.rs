@@ -2,15 +2,16 @@
 //! skirt merged by height, planned layer by layer and written in one
 //! stream.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
 use super::{SlicedPlate, number};
 use anyhow::Result;
-use layerforge_core::{Coord, Layer, Point2, Settings};
+use layerforge_core::{Coord, Layer, Point2, SettingValue, Settings};
 use layerforge_gcode::{
-    Extrusion, FeatureSpeeds, GcodeSettings, GcodeSummary, LayerContent, ObjectLayer, PlannedLayer,
-    RetractionSettings, WallOrder, ZHop, plan_layer, write_gcode,
+    Extrusion, FeatureSpeeds, Flavor, GcodeSettings, GcodeSummary, GcodeTemplates, LayerContent,
+    ObjectLayer, PlannedLayer, RetractionSettings, Temperatures, WallOrder, ZHop, fill_template,
+    placeholders, plan_layer, write_gcode,
 };
 
 /// Everything printed at one height, and how thick that layer is.
@@ -90,7 +91,8 @@ pub fn write_plate_gcode(
             }
         })
         .collect();
-    Ok(write_gcode(out, &layers, &gcode_settings(settings))?)
+    let gcode = gcode_settings(settings, layers.len());
+    Ok(write_gcode(out, &layers, &gcode)?)
 }
 
 /// What prints at `layer`'s top height, made empty the first time.
@@ -126,8 +128,30 @@ fn wall_order(settings: &Settings) -> WallOrder {
 ///
 /// One line per setting, and one for what is not written yet.
 pub fn gcode_notes(settings: &Settings) -> Vec<String> {
-    let mut notes =
-        vec!["start and end G-code, cooling and temperatures are not written yet".to_owned()];
+    let mut notes = vec!["fan and cooling control is not written yet".to_owned()];
+    let unknown: BTreeSet<String> = [
+        "machine_start_gcode",
+        "machine_end_gcode",
+        "filament_start_gcode",
+        "filament_end_gcode",
+        "before_layer_change_gcode",
+        "layer_change_gcode",
+    ]
+    .iter()
+    .filter_map(|key| settings.first(key))
+    .flat_map(placeholders)
+    .filter(|name| {
+        !matches!(name.as_str(), "layer_num" | "layer_z")
+            && placeholder_value(settings, temperatures(settings), 0, name, None).is_none()
+    })
+    .collect();
+    if !unknown.is_empty() {
+        let names: Vec<String> = unknown.into_iter().collect();
+        notes.push(format!(
+            "custom G-code placeholders not filled in: {}",
+            names.join(", ")
+        ));
+    }
     if let Some(kind @ ("Spiral Lift" | "Auto Lift")) = retraction_value(settings, "z_hop_types") {
         notes.push(format!(
             "z_hop_types {kind:?} is not supported yet; using a sloped lift"
@@ -163,10 +187,10 @@ pub fn gcode_notes(settings: &Settings) -> Vec<String> {
     notes
 }
 
-/// Filament, speeds and retraction from `filament_diameter`,
-/// `filament_flow_ratio`, the `*_speed` settings and the retraction
-/// settings, each defaulting to Creality's.
-fn gcode_settings(settings: &Settings) -> GcodeSettings {
+/// Filament, speeds, retraction, firmware, temperatures and custom G-code
+/// from the project's settings, each defaulting to Creality's;
+/// `layer_count` fills in `[total_layer_count]`.
+fn gcode_settings(settings: &Settings, layer_count: usize) -> GcodeSettings {
     let defaults = GcodeSettings::default();
     let speed = defaults.speeds;
     let read = |key, default| number(settings, key).unwrap_or(default);
@@ -188,6 +212,100 @@ fn gcode_settings(settings: &Settings) -> GcodeSettings {
             travel: read("travel_speed", speed.travel),
         },
         retraction: retraction_settings(settings, read("travel_speed", speed.travel)),
+        flavor: match settings.first("gcode_flavor").map(str::trim) {
+            Some("klipper") => Flavor::Klipper,
+            _ => Flavor::Marlin,
+        },
+        temperatures: temperatures(settings),
+        templates: templates(settings, layer_count),
+    }
+}
+
+/// The setting holding the bed temperature for the plate `curr_bed_type`
+/// names; the initial layer's adds `_initial_layer`.
+fn plate_key(settings: &Settings) -> &'static str {
+    let plate = settings.first("curr_bed_type").unwrap_or_default();
+    [
+        ("Textured", "textured_plate_temp"),
+        ("Cool", "cool_plate_temp"),
+        ("Engineering", "eng_plate_temp"),
+        ("Epoxy", "epoxy_resin_plate_temp"),
+        ("Custom", "customized_plate_temp"),
+    ]
+    .into_iter()
+    .find(|(name, _)| plate.contains(name))
+    .map_or("hot_plate_temp", |(_, key)| key)
+}
+
+/// Nozzle temperatures from `nozzle_temperature` and
+/// `nozzle_temperature_initial_layer`, bed ones from the plate in use.
+fn temperatures(settings: &Settings) -> Temperatures {
+    let defaults = Temperatures::default();
+    let plate = plate_key(settings);
+    let read = |key: &str, default| number(settings, key).unwrap_or(default);
+    let nozzle = read("nozzle_temperature", defaults.nozzle);
+    let bed = read(plate, defaults.bed);
+    Temperatures {
+        nozzle_first_layer: read("nozzle_temperature_initial_layer", nozzle),
+        nozzle,
+        bed_first_layer: read(&format!("{plate}_initial_layer"), bed),
+        bed,
+    }
+}
+
+/// The custom G-code from `machine_start_gcode`, `machine_end_gcode`,
+/// `before_layer_change_gcode` and `layer_change_gcode`, with the
+/// filament's `filament_start_gcode` after the start and its
+/// `filament_end_gcode` before the end. Placeholders are filled in from
+/// [`placeholder_value`]; each layer's height and number are left for
+/// the writer.
+fn templates(settings: &Settings, layer_count: usize) -> GcodeTemplates {
+    let temperatures = temperatures(settings);
+    let fill = |keys: &[&str]| {
+        keys.iter()
+            .filter_map(|key| settings.first(key))
+            .map(|template| {
+                fill_template(template, |name, index| {
+                    placeholder_value(settings, temperatures, layer_count, name, index)
+                })
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    GcodeTemplates {
+        start: fill(&["machine_start_gcode", "filament_start_gcode"]),
+        end: fill(&["filament_end_gcode", "machine_end_gcode"]),
+        before_layer_change: fill(&["before_layer_change_gcode"]),
+        layer_change: fill(&["layer_change_gcode"]),
+    }
+}
+
+/// The value of a custom G-code placeholder: a bed or nozzle temperature
+/// as printed, the layer count, the first tool, or any setting by name
+/// (with an index into a list setting). Layer heights and numbers, and
+/// unknown names, have none here.
+fn placeholder_value(
+    settings: &Settings,
+    temperatures: Temperatures,
+    layer_count: usize,
+    name: &str,
+    index: Option<usize>,
+) -> Option<String> {
+    let degrees = |value: f64| Some(format!("{value:.0}"));
+    match name {
+        "layer_num" | "layer_z" => None,
+        "bed_temperature" => degrees(temperatures.bed),
+        "bed_temperature_initial_layer" | "bed_temperature_initial_layer_single" => {
+            degrees(temperatures.bed_first_layer)
+        }
+        "total_layer_count" => Some(layer_count.to_string()),
+        "initial_extruder" | "initial_tool" => Some("0".to_owned()),
+        _ => match (settings.get(name)?, index) {
+            (SettingValue::List(values), Some(index)) => values.get(index).cloned(),
+            (SettingValue::Single(value), Some(0)) => Some(value.clone()),
+            (_, Some(_)) => None,
+            (_, None) => settings.first(name).map(str::to_owned),
+        },
     }
 }
 
@@ -266,9 +384,47 @@ fn retraction_settings(settings: &Settings, travel_speed: f64) -> RetractionSett
 
 #[cfg(test)]
 mod tests {
-    use layerforge_core::SettingValue;
-
     use super::*;
+
+    #[test]
+    fn custom_gcode_is_filled_in_from_the_project() {
+        let mut settings = Settings::default();
+        for (key, value) in [
+            ("gcode_flavor", "klipper"),
+            ("curr_bed_type", "Textured PEI Plate"),
+            ("textured_plate_temp", "65"),
+            ("textured_plate_temp_initial_layer", "70"),
+            ("nozzle_temperature_initial_layer", "230"),
+            (
+                "machine_start_gcode",
+                "START_PRINT EXTRUDER_TEMP=[nozzle_temperature_initial_layer] \
+                 BED_TEMP=[bed_temperature_initial_layer_single] LAYERS={total_layer_count} \
+                 {mystery}",
+            ),
+            ("before_layer_change_gcode", ";Z [layer_z]"),
+        ] {
+            settings.insert(key, SettingValue::Single(value.into()));
+        }
+        settings.insert(
+            "filament_start_gcode",
+            SettingValue::List(vec!["; PLA".into()]),
+        );
+
+        let gcode = gcode_settings(&settings, 120);
+
+        assert_eq!(gcode.flavor, Flavor::Klipper);
+        assert!((gcode.temperatures.bed - 65.0).abs() < 1e-12);
+        assert_eq!(
+            gcode.templates.start,
+            "START_PRINT EXTRUDER_TEMP=230 BED_TEMP=70 LAYERS=120 {mystery}\n; PLA"
+        );
+        assert_eq!(gcode.templates.before_layer_change, ";Z [layer_z]");
+        assert!(
+            gcode_notes(&settings)
+                .iter()
+                .any(|note| note.ends_with("filled in: mystery"))
+        );
+    }
 
     #[test]
     fn gcode_settings_come_from_the_project() {
@@ -290,7 +446,7 @@ mod tests {
             settings.insert(key, SettingValue::Single(value.into()));
         }
 
-        let gcode = gcode_settings(&settings);
+        let gcode = gcode_settings(&settings, 10);
 
         assert!((gcode.filament_diameter - 2.85).abs() < 1e-12);
         assert!((gcode.speeds.outer_wall - 120.0).abs() < 1e-12);

@@ -11,11 +11,15 @@
 mod error;
 mod order;
 mod plan;
+mod template;
 mod travel;
 mod writer;
 
 pub use error::GcodeError;
 pub use order::{Piece, Visit, order_pieces};
 pub use plan::{Extrusion, Feature, LayerContent, ObjectLayer, WallOrder, plan_layer};
+pub use template::{GcodeTemplates, fill_template, placeholders};
 pub use travel::{RetractionSettings, ZHop};
-pub use writer::{FeatureSpeeds, GcodeSettings, GcodeSummary, PlannedLayer, write_gcode};
+pub use writer::{
+    FeatureSpeeds, Flavor, GcodeSettings, GcodeSummary, PlannedLayer, Temperatures, write_gcode,
+};

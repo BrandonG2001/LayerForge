@@ -8,6 +8,34 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Start, end and layer-change G-code, temperatures and firmware flavours:
+  - **Placeholders:** `fill_template` fills `[name]` and `{name}`
+    placeholders, the braces form also taking an index
+    (`{nozzle_temperature[0]}`). Unknown names stay as written.
+    `placeholders` lists the names a template uses.
+  - **What gets written:** the start G-code, then absolute positions and
+    relative extrusion. Each layer gets its before-layer-change and
+    layer-change G-code, with `[layer_num]` (from 0) and `[layer_z]`
+    filled in. The end G-code comes last.
+  - **Heating:** when the start G-code neither heats nor calls a start
+    macro, the bed and nozzle are heated and waited for first. The second
+    layer switches to the ordinary nozzle and bed temperatures when they
+    differ (`Temperatures`).
+  - **Klipper** (`Flavor::Klipper`) is told the layer count and the
+    current layer, for its progress display.
+  - **CLI templates:** the slice command fills templates from the
+    project's settings, including list entries by index. It also knows
+    the bed temperatures of the plate in use (from `curr_bed_type`,
+    including `bed_temperature_initial_layer_single`),
+    `total_layer_count` and `initial_extruder`. The filament's start and
+    end G-code go next to the printer's, and placeholders it cannot fill
+    are noted.
+  - **CLI settings:** `gcode_flavor`, `nozzle_temperature` and
+    `nozzle_temperature_initial_layer`.
+  - **Result:** G-code from a project saved by Creality Print now heats,
+    homes and primes with the printer's own start G-code. Fans are not
+    controlled yet.
+
 - Retraction, wipe and z-hop between lines (`RetractionSettings`, `ZHop`):
   - **When:** travels of at least the minimum length retract, and so does
     every layer change if `retract_when_changing_layer` is set.
