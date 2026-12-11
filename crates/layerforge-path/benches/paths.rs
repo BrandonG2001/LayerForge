@@ -1,5 +1,5 @@
-//! Wall generation, seam placement and infill over 550 layers of a wavy
-//! ring of 2,000 points per outline, layers in parallel.
+//! Wall generation, seam placement, infill and supports over 550 layers of
+//! a wavy ring of 2,000 points per outline, layers in parallel.
 
 use std::f64::consts::TAU;
 use std::hint::black_box;
@@ -9,9 +9,9 @@ use criterion::{BatchSize, BenchmarkGroup, Criterion, criterion_group, criterion
 use layerforge_core::{Coord, ExPolygon, LayerSurfaces, Point2, Polygon, fixed_layers, union};
 use layerforge_path::{
     BridgeFill, Flow, FuzzyNoise, FuzzySkinSettings, FuzzyWalls, InfillPattern, InfillSettings,
-    IroningSettings, SeamPosition, SeamSettings, SurfaceFill, ThinSettings, WallGenerator,
-    WallSettings, Walls, apply_fuzzy_skin, generate_layer_infill, generate_layer_walls,
-    generate_walls, place_layer_seams,
+    IroningSettings, SeamPosition, SeamSettings, SupportSettings, SurfaceFill, ThinSettings,
+    WallGenerator, WallSettings, Walls, apply_fuzzy_skin, generate_layer_infill,
+    generate_layer_walls, generate_supports, generate_walls, place_layer_seams,
 };
 
 const LAYERS: usize = 550;
@@ -19,6 +19,12 @@ const POINTS: usize = 2000;
 
 /// A ring of radius 30 to 40 mm whose edges wave with the layer index.
 fn wavy_ring(layer: usize) -> Vec<ExPolygon> {
+    ring(layer, 40.0)
+}
+
+/// A ring from radius 30 mm to `outer` whose edges wave with the layer
+/// index.
+fn ring(layer: usize, outer: f64) -> Vec<ExPolygon> {
     #[allow(clippy::cast_precision_loss)]
     let circle = |radius: f64, clockwise: bool| {
         let points = (0..POINTS).map(|index| {
@@ -33,7 +39,7 @@ fn wavy_ring(layer: usize) -> Vec<ExPolygon> {
         }
         Polygon::new(points)
     };
-    union(&[circle(40.0, false), circle(30.0, true)])
+    union(&[circle(outer, false), circle(30.0, true)])
 }
 
 fn bench_paths(criterion: &mut Criterion) {
@@ -118,6 +124,7 @@ fn bench_paths(criterion: &mut Criterion) {
         });
     }
     bench_infill(&mut group, &layers, &walls, settings.inner);
+    bench_supports(&mut group, settings.inner);
     group.finish();
 }
 
@@ -210,6 +217,26 @@ fn bench_infill(
             bencher.iter(|| generate_layer_infill(black_box(walls), &surfaces, &fills, &heights));
         });
     }
+}
+
+/// Supports under a flange: the ring's lower half reaches 35 mm out, its
+/// upper half 40 mm, so columns stand under the flange from the bed.
+fn bench_supports(group: &mut BenchmarkGroup<'_, WallTime>, flow: Flow) {
+    let mm = |value| Coord::from_mm(value).expect("in range");
+    let outline: Vec<Vec<ExPolygon>> = (0..LAYERS)
+        .map(|layer| ring(layer, if layer < LAYERS / 2 { 35.0 } else { 40.0 }))
+        .collect();
+    let layers = fixed_layers(mm(110.0), mm(0.2), mm(0.2)).expect("valid");
+    let flows = vec![flow; LAYERS];
+    let settings = SupportSettings::default();
+    // Timing supports that silently came out empty would be meaningless.
+    assert_ne!(
+        generate_supports(&layers, &outline, &settings, &flows).expect("valid")[0].paths,
+        []
+    );
+    group.bench_function("normal_supports_550_layers", |bencher| {
+        bencher.iter(|| generate_supports(&layers, black_box(&outline), &settings, &flows));
+    });
 }
 
 criterion_group!(benches, bench_paths);

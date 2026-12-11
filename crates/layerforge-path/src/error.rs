@@ -1,5 +1,6 @@
 //! Error type for `layerforge-path`.
 
+use layerforge_core::CoreError;
 use thiserror::Error;
 
 /// Errors produced while planning extrusion paths.
@@ -43,4 +44,8 @@ pub enum PathError {
         /// The rejected value.
         name: String,
     },
+    /// A geometry operation failed, such as an overhang angle outside 0 to
+    /// 90 degrees.
+    #[error(transparent)]
+    Geometry(#[from] CoreError),
 }

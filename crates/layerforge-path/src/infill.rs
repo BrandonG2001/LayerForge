@@ -139,6 +139,11 @@ pub enum InfillRole {
     Top,
     /// A pass over a finished surface with very little flow, smoothing it.
     Ironing,
+    /// The body of a support, under an overhang.
+    Support,
+    /// The dense layers of a support next to the part it holds up or
+    /// stands on.
+    SupportInterface,
 }
 
 /// One open extrusion line.

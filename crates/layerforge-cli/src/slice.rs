@@ -14,9 +14,10 @@ use layerforge_core::{
 };
 use layerforge_path::{
     BridgeFill, ExtrusionPath, Flow, FuzzySkinSettings, InfillPattern, InfillRole, InfillSettings,
-    IroningSettings, PathError, SeamSettings, SurfaceFill, ThinSettings, VariableWidthLine,
-    WallGenerator, WallLoop, WallSettings, Walls, apply_fuzzy_skin, generate_layer_infill,
-    generate_layer_walls, place_layer_seams,
+    IroningSettings, PathError, SeamSettings, SupportFill, SupportLayer, SupportSettings,
+    SurfaceFill, ThinSettings, VariableWidthLine, WallGenerator, WallLoop, WallSettings, Walls,
+    apply_fuzzy_skin, generate_layer_infill, generate_layer_walls, generate_supports,
+    place_layer_seams,
 };
 
 /// Layer heights used when neither the command line nor the project sets
@@ -30,8 +31,9 @@ const DEFAULT_TOP_SHELL_LAYERS: usize = 4;
 const DEFAULT_TOP_SHELL_THICKNESS: f64 = 0.8;
 const DEFAULT_BOTTOM_SHELL_LAYERS: usize = 4;
 const DEFAULT_BOTTOM_SHELL_THICKNESS: f64 = 0.0;
-/// Steepest overhang, in degrees from vertical, printed without support.
-const MAX_OVERHANG_ANGLE_DEG: f64 = 45.0;
+/// Flattest overhang, in degrees from horizontal, printed without support
+/// when the project does not say (Creality's default).
+const DEFAULT_SUPPORT_THRESHOLD_ANGLE: f64 = 30.0;
 /// Walls and line widths used when the settings do not give them: wall
 /// count, nozzle diameter and line width in mm.
 const DEFAULT_WALL_LOOPS: usize = 2;
@@ -98,6 +100,8 @@ pub struct ObjectSlices {
     walls: Vec<Walls>,
     /// Infill lines of each layer.
     infill: Vec<Vec<ExtrusionPath>>,
+    /// Support of each layer; empty when supports are off.
+    supports: Vec<SupportLayer>,
     /// Settings that could not be followed exactly.
     notes: Vec<String>,
 }
@@ -129,7 +133,8 @@ pub fn slice_model(model: &Model, args: &SliceArgs) -> Result<Vec<ObjectSlices>>
                 .iter()
                 .map(shell_settings)
                 .collect::<Result<Vec<_>>>()?;
-            let surfaces = classify_regions(&layers, &sliced, &shells, MAX_OVERHANG_ANGLE_DEG)?;
+            let overhang_angle = max_overhang_angle(&object_settings);
+            let surfaces = classify_regions(&layers, &sliced, &shells, overhang_angle)?;
             let region_labels = sliced
                 .regions()
                 .iter()
@@ -157,6 +162,21 @@ pub fn slice_model(model: &Model, args: &SliceArgs) -> Result<Vec<ObjectSlices>>
                 })
                 .collect::<Result<Vec<_>>>()?;
             let infill = generate_layer_infill(&walls, &surfaces, &fills, &layers);
+            let supports = match support_settings(&object_settings)? {
+                Some(support) => {
+                    let flows = layers
+                        .iter()
+                        .enumerate()
+                        .map(|(index, layer)| {
+                            let width =
+                                line_width(&object_settings, "support_line_width", index == 0)?;
+                            Ok(Flow::new(width, layer.height())?)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    generate_supports(&layers, sliced.outline(), &support, &flows)?
+                }
+                None => Vec::new(),
+            };
             let mut notes: Vec<String> = region_settings
                 .iter()
                 .flat_map(|settings| {
@@ -166,6 +186,7 @@ pub fn slice_model(model: &Model, args: &SliceArgs) -> Result<Vec<ObjectSlices>>
                     notes
                 })
                 .collect();
+            notes.extend(support_notes(&object_settings));
             notes.sort_unstable();
             notes.dedup();
             Ok(ObjectSlices {
@@ -176,6 +197,7 @@ pub fn slice_model(model: &Model, args: &SliceArgs) -> Result<Vec<ObjectSlices>>
                 surfaces,
                 walls,
                 infill,
+                supports,
                 notes,
             })
         })
@@ -497,6 +519,130 @@ fn fuzzy_settings(settings: &Settings) -> Result<FuzzySkinSettings> {
     })
 }
 
+/// Steepest overhang, in degrees from vertical, printed without support:
+/// the complement of `support_threshold_angle`, which counts from
+/// horizontal. Zero, like an absent setting, means Creality's default.
+fn max_overhang_angle(settings: &Settings) -> f64 {
+    let threshold = number(settings, "support_threshold_angle")
+        .filter(|&angle: &f64| angle != 0.0)
+        .unwrap_or(DEFAULT_SUPPORT_THRESHOLD_ANGLE);
+    90.0 - threshold
+}
+
+/// Whether `enable_support` is on and `support_type` places supports
+/// automatically.
+fn supports_wanted(settings: &Settings) -> bool {
+    number::<u8>(settings, "enable_support").is_some_and(|value| value != 0)
+        && settings
+            .first("support_type")
+            .is_none_or(|kind| kind.trim().ends_with("(auto)"))
+}
+
+/// A support pattern this slicer can draw, by name, and whether its lines
+/// turn on alternate layers; `None` for patterns not supported yet.
+fn support_pattern(name: &str) -> Option<(InfillPattern, bool)> {
+    match name.trim() {
+        "default" | "auto" | "rectilinear" => Some((InfillPattern::Rectilinear, false)),
+        "rectilinear-grid" | "grid" => Some((InfillPattern::Grid, false)),
+        "rectilinear_interlaced" => Some((InfillPattern::Rectilinear, true)),
+        "honeycomb" => Some((InfillPattern::Honeycomb, false)),
+        "concentric" => Some((InfillPattern::Concentric, false)),
+        _ => None,
+    }
+}
+
+/// Supports from the project's settings, or `None` when they are off.
+/// The interface lines cross the base lines.
+fn support_settings(settings: &Settings) -> Result<Option<SupportSettings>> {
+    if !supports_wanted(settings) {
+        return Ok(None);
+    }
+    let defaults = SupportSettings::default();
+    let length = |key, default: Coord| -> Result<Coord> {
+        Ok(number(settings, key)
+            .map(Coord::from_mm)
+            .transpose()?
+            .unwrap_or(default))
+    };
+    let fill = |pattern_key, spacing_key, angle_deg, default: SupportFill| -> Result<SupportFill> {
+        let (pattern, alternate) = settings
+            .first(pattern_key)
+            .and_then(support_pattern)
+            .unwrap_or((default.pattern, default.alternate));
+        Ok(SupportFill {
+            pattern,
+            spacing: length(spacing_key, default.spacing)?,
+            angle_deg,
+            alternate,
+        })
+    };
+    let angle: f64 = number(settings, "support_angle").unwrap_or(defaults.base.angle_deg);
+    let top_interface_layers =
+        number(settings, "support_interface_top_layers").unwrap_or(defaults.top_interface_layers);
+    // A negative count means "as many as on top".
+    let bottom_interface_layers = number::<i64>(settings, "support_interface_bottom_layers")
+        .map_or(defaults.bottom_interface_layers, |count| {
+            usize::try_from(count).unwrap_or(top_interface_layers)
+        });
+    Ok(Some(SupportSettings {
+        max_overhang_angle_deg: max_overhang_angle(settings),
+        top_z_distance: length("support_top_z_distance", defaults.top_z_distance)?,
+        bottom_z_distance: length("support_bottom_z_distance", defaults.bottom_z_distance)?,
+        xy_distance: length("support_object_xy_distance", defaults.xy_distance)?,
+        expansion: length("support_expansion", defaults.expansion)?,
+        on_build_plate_only: number::<u8>(settings, "support_on_build_plate_only")
+            .is_some_and(|value| value != 0),
+        top_interface_layers,
+        bottom_interface_layers,
+        base: fill(
+            "support_base_pattern",
+            "support_base_pattern_spacing",
+            angle,
+            defaults.base,
+        )?,
+        interface: fill(
+            "support_interface_pattern",
+            "support_interface_spacing",
+            angle + 90.0,
+            defaults.interface,
+        )?,
+    }))
+}
+
+/// A note for each support setting not followed exactly, when supports are
+/// on.
+fn support_notes(settings: &Settings) -> Vec<String> {
+    if number::<u8>(settings, "enable_support").is_none_or(|value| value == 0) {
+        return Vec::new();
+    }
+    let kind = settings.first("support_type").map_or("", str::trim);
+    let mut notes = Vec::new();
+    if kind.ends_with("(manual)") {
+        notes.push(format!(
+            "support_type {kind:?} needs support enforcers, which are not supported yet; \
+             no supports"
+        ));
+        return notes;
+    }
+    if kind.starts_with("tree") {
+        notes.push(format!(
+            "support_type {kind:?} is not supported yet; using normal supports"
+        ));
+    }
+    for key in ["support_base_pattern", "support_interface_pattern"] {
+        if let Some(name) = settings
+            .first(key)
+            .filter(|name| support_pattern(name).is_none())
+        {
+            notes.push(format!(
+                "{key} {:?} is not supported yet; using rectilinear",
+                name.trim()
+            ));
+        }
+    }
+    notes
+}
+
 /// Layers for one object: adaptive when asked for, else fixed. Heights come
 /// from the command line, then the object's settings (over the project's),
 /// then the defaults.
@@ -648,6 +794,20 @@ fn describe_paths(text: &mut String, object: &ObjectSlices) {
     if ironing_length > 0.0 {
         let _ = writeln!(text, "  Ironing: {ironing_length:.1} mm of line");
     }
+    let support = object.supports.iter().flat_map(|layer| &layer.paths);
+    let (base, interface) = support.fold((0.0, 0.0), |(base, interface), line| {
+        if line.role == InfillRole::SupportInterface {
+            (base, interface + line.length_mm())
+        } else {
+            (base + line.length_mm(), interface)
+        }
+    });
+    if base + interface > 0.0 {
+        let _ = writeln!(
+            text,
+            "  Support: {base:.1} mm of line, interface {interface:.1} mm"
+        );
+    }
 }
 
 /// Sum of each layer's height times its area, given by `area_of(layer
@@ -780,7 +940,12 @@ fn push_layer_paths(svg: &mut String, picked: &[(&ObjectSlices, usize)]) {
         .collect();
     let infill: Vec<&ExtrusionPath> = picked
         .iter()
-        .flat_map(|&(object, index)| &object.infill[index])
+        .flat_map(|&(object, index)| {
+            let support = object.supports.get(index).map(|layer| &layer.paths);
+            object.infill[index]
+                .iter()
+                .chain(support.into_iter().flatten())
+        })
         .collect();
     push_infill(svg, &infill);
     let gap_fill: Vec<&VariableWidthLine> =
@@ -794,26 +959,45 @@ fn push_layer_paths(svg: &mut String, picked: &[(&ObjectSlices, usize)]) {
     );
 }
 
-/// Append infill lines to an SVG, drawn as wide as their beads, and
-/// ironing as thin lines over them.
+/// Append infill and support lines to an SVG, drawn as wide as their
+/// beads, and ironing as thin lines over them.
 fn push_infill(svg: &mut String, lines: &[&ExtrusionPath]) {
-    let mut lines_by_width: BTreeMap<i64, String> = BTreeMap::new();
+    // Keyed by class and width; a `BTreeMap` keeps the output in a fixed
+    // order, unlike a `HashMap`.
+    let mut lines_by_width: BTreeMap<(&str, i64), String> = BTreeMap::new();
     let mut ironing = String::new();
     for line in lines {
-        if line.role == InfillRole::Ironing {
-            push_polyline(&mut ironing, &line.points);
-            continue;
-        }
-        let paths = lines_by_width.entry(line.flow.width().units()).or_default();
+        let class = match line.role {
+            InfillRole::Ironing => {
+                push_polyline(&mut ironing, &line.points);
+                continue;
+            }
+            InfillRole::Support | InfillRole::SupportInterface => "support",
+            InfillRole::Sparse
+            | InfillRole::InternalSolid
+            | InfillRole::Bottom
+            | InfillRole::Bridge
+            | InfillRole::Top => "infill",
+        };
+        let paths = lines_by_width
+            .entry((class, line.flow.width().units()))
+            .or_default();
         push_polyline(paths, &line.points);
     }
-    for (width, paths) in lines_by_width {
+    for ((class, width), paths) in lines_by_width {
+        let colour = if class == "support" {
+            "#00b894"
+        } else {
+            "#636e72"
+        };
         let _ = writeln!(
             svg,
             concat!(
-                r##"<path class="infill" fill="none" stroke="#636e72" stroke-opacity="0.5" "##,
+                r#"<path class="{}" fill="none" stroke="{}" stroke-opacity="0.5" "#,
                 r#"stroke-linecap="round" stroke-width="{:.3}" d="{}"/>"#
             ),
+            class,
+            colour,
             Coord::from_units(width).to_mm(),
             paths
         );
@@ -1358,6 +1542,95 @@ mod tests {
         assert!((bridge.settings.density - 0.9).abs() < 1e-12);
         assert!((bridge.flow_ratio - 0.95).abs() < 1e-12);
         assert_eq!(bridge_notes(&settings).len(), 1);
+    }
+
+    #[test]
+    fn support_settings_come_from_the_project() {
+        let mut settings = Settings::default();
+        assert_eq!(support_settings(&settings).expect("valid"), None);
+        assert!((max_overhang_angle(&settings) - 60.0).abs() < 1e-12);
+        let mm = |value| Coord::from_mm(value).expect("in range");
+        for (key, value) in [
+            ("enable_support", "1"),
+            ("support_type", "tree(auto)"),
+            ("support_threshold_angle", "40"),
+            ("support_top_z_distance", "0.1"),
+            ("support_object_xy_distance", "0.5"),
+            ("support_on_build_plate_only", "1"),
+            ("support_interface_top_layers", "3"),
+            ("support_interface_bottom_layers", "-1"),
+            ("support_base_pattern", "rectilinear-grid"),
+            ("support_base_pattern_spacing", "2"),
+            ("support_interface_pattern", "rectilinear_interlaced"),
+            ("support_angle", "30"),
+        ] {
+            settings.insert(key, SettingValue::Single(value.into()));
+        }
+
+        let support = support_settings(&settings)
+            .expect("valid")
+            .expect("supports on");
+
+        assert!((support.max_overhang_angle_deg - 50.0).abs() < 1e-12);
+        assert_eq!(support.top_z_distance, mm(0.1));
+        assert_eq!(support.bottom_z_distance, mm(0.2));
+        assert_eq!(support.xy_distance, mm(0.5));
+        assert!(support.on_build_plate_only);
+        assert_eq!(
+            (
+                support.top_interface_layers,
+                support.bottom_interface_layers
+            ),
+            (3, 3)
+        );
+        assert_eq!(support.base.pattern, InfillPattern::Grid);
+        assert_eq!(support.base.spacing, mm(2.0));
+        assert!(support.interface.alternate);
+        assert!((support.interface.angle_deg - 120.0).abs() < 1e-12);
+        assert_eq!(
+            support_notes(&settings),
+            ["support_type \"tree(auto)\" is not supported yet; using normal supports"]
+        );
+        settings.insert(
+            "support_type",
+            SettingValue::Single("normal(manual)".into()),
+        );
+        assert_eq!(support_settings(&settings).expect("valid"), None);
+        assert_eq!(support_notes(&settings).len(), 1);
+    }
+
+    #[test]
+    fn an_upside_down_tetrahedron_gets_supports() {
+        // The 6 mm tetrahedron flipped point down: its sloping face leans
+        // 54.7 degrees from horizontal, under a 60 degree threshold.
+        let vertices = vec![
+            Vec3::new(0.0, 0.0, 6.0),
+            Vec3::new(6.0, 0.0, 6.0),
+            Vec3::new(0.0, 6.0, 6.0),
+            Vec3::ZERO,
+        ];
+        let triangles = vec![[0, 1, 2], [0, 3, 1], [0, 2, 3], [1, 3, 2]];
+        let mut model = Model {
+            objects: vec![ModelObject::from_mesh(
+                "point",
+                layerforge_core::TriangleMesh::new(vertices, triangles).expect("valid"),
+            )],
+            ..Model::default()
+        };
+        for (key, value) in [("enable_support", "1"), ("support_threshold_angle", "60")] {
+            model
+                .settings
+                .insert(key, SettingValue::Single(value.into()));
+        }
+
+        let slices = slice_model(&model, &args()).expect("slices");
+
+        let supports = &slices[0].supports;
+        assert_eq!(supports.len(), slices[0].layers.len());
+        assert_ne!(supports[0].paths, []);
+        assert!(describe_slices(&slices).contains("  Support: "));
+        let svg = layer_svg(&slices, Some(1.0)).expect("a layer at 1 mm");
+        assert!(svg.contains(r#"class="support""#));
     }
 
     #[test]

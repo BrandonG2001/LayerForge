@@ -172,10 +172,7 @@ fn classify(
     shells: &[ShellSettings],
     max_overhang_angle_deg: f64,
 ) -> Result<Vec<Vec<LayerSurfaces>>, CoreError> {
-    let angle = max_overhang_angle_deg;
-    if !(0.0..=90.0).contains(&angle) {
-        return Err(CoreError::InvalidOverhangAngle { value_deg: angle });
-    }
+    let overhangs = overhang_areas(layers, outline, max_overhang_angle_deg)?;
     let empty = Vec::new();
     let layer_area =
         |index: Option<usize>| index.and_then(|index| outline.get(index)).unwrap_or(&empty);
@@ -197,17 +194,7 @@ fn classify(
             // A surface exposed both ways is printed as a bottom or bridge.
             let top = difference(&exposed_up[index], down);
             let exposed: Vec<ExPolygon> = top.iter().chain(down).cloned().collect();
-            let overhang = match index.checked_sub(1) {
-                Some(below) if angle < 90.0 => {
-                    let reach = layers[index].height().to_mm() * angle.to_radians().tan();
-                    // `reach` is under a layer height times tan(90 deg), so in range.
-                    let supported = Coord::from_mm(reach)
-                        .map(|reach| offset(&outline[below], reach, OffsetJoin::Miter))
-                        .unwrap_or_default();
-                    difference(layer, &supported)
-                }
-                _ => Vec::new(),
-            };
+            let overhang = &overhangs[index];
 
             shells
                 .iter()
@@ -244,10 +231,82 @@ fn classify(
                         bridge,
                         internal_solid,
                         sparse,
-                        overhang: within(&overhang),
+                        overhang: within(overhang),
                     }
                 })
                 .collect()
+        })
+        .collect())
+}
+
+/// Find the overhangs of every layer of an object, in parallel: the parts
+/// of each layer that stick out further past the layer below than an
+/// overhang of the given angle would.
+///
+/// The first layer rests on the bed and has no overhangs.
+///
+/// # Arguments
+///
+/// * `layers` - The object's layers, bottom up.
+/// * `outline` - The object's area on each layer.
+/// * `max_overhang_angle_deg` - Steepest overhang, in degrees from
+///   vertical, that prints without support: each layer may stick out
+///   `height * tan(angle)` past the layer below. 90 finds no overhangs.
+///
+/// # Returns
+///
+/// The overhanging area of each layer, in layer order.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidOverhangAngle`] if the angle is not between
+/// 0 and 90 degrees.
+///
+/// # Examples
+///
+/// ```
+/// use layerforge_core::{Coord, Point2, Polygon, fixed_layers, overhang_areas, union};
+///
+/// let mm = |value| Coord::from_mm(value).expect("in range");
+/// let square = |size: f64| {
+///     let corner = |x, y| Point2::from_mm(x, y).expect("in range");
+///     union(&[Polygon::new(vec![
+///         corner(0.0, 0.0), corner(size, 0.0), corner(size, size), corner(0.0, size),
+///     ])])
+/// };
+/// // A 2 mm square carrying a 10 mm one.
+/// let layers = fixed_layers(mm(0.4), mm(0.2), mm(0.2))?;
+/// let outline = vec![square(2.0), square(10.0)];
+///
+/// let overhangs = overhang_areas(&layers, &outline, 45.0)?;
+///
+/// assert!(overhangs[0].is_empty());
+/// // All but the 2.2 mm square the 0.2 mm reach still holds up.
+/// let area: f64 = overhangs[1].iter().map(|region| region.area_mm2()).sum();
+/// assert!((area - (100.0 - 2.2 * 2.2)).abs() < 1e-6);
+/// # Ok::<(), layerforge_core::CoreError>(())
+/// ```
+pub fn overhang_areas(
+    layers: &[Layer],
+    outline: &[Vec<ExPolygon>],
+    max_overhang_angle_deg: f64,
+) -> Result<Vec<Vec<ExPolygon>>, CoreError> {
+    let angle = max_overhang_angle_deg;
+    if !(0.0..=90.0).contains(&angle) {
+        return Err(CoreError::InvalidOverhangAngle { value_deg: angle });
+    }
+    Ok((0..outline.len())
+        .into_par_iter()
+        .map(|index| match (index.checked_sub(1), layers.get(index)) {
+            (Some(below), Some(layer)) if angle < 90.0 => {
+                let reach = layer.height().to_mm() * angle.to_radians().tan();
+                // `reach` is under a layer height times tan(90 deg), so in range.
+                let supported = Coord::from_mm(reach)
+                    .map(|reach| offset(&outline[below], reach, OffsetJoin::Miter))
+                    .unwrap_or_default();
+                difference(&outline[index], &supported)
+            }
+            _ => Vec::new(),
         })
         .collect())
 }
