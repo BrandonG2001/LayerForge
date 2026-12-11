@@ -9,7 +9,7 @@
 //! take that long, though never below the slowest speed allowed.
 
 use crate::travel::length;
-use crate::{Extrusion, Feature, FeatureSpeeds};
+use crate::{Extrusion, Feature, PerFeature};
 
 /// How the part-cooling fan runs and when layers slow down. Fan speeds
 /// are in percent, times in seconds and speeds in mm/s.
@@ -78,7 +78,7 @@ impl CoolingSettings {
         &self,
         number: usize,
         lines: &[Extrusion],
-        speeds: &FeatureSpeeds,
+        speeds: &PerFeature,
     ) -> LayerCooling {
         let first_layer = number == 0;
         let (mut printing, mut fixed, mut travel) = (0.0, 0.0, 0.0);
@@ -181,7 +181,7 @@ mod tests {
         // 270 mm of sparse infill at 270 mm/s: one second.
         let lines = [line(270.0, Feature::Sparse)];
 
-        let cooling = settings.layer(5, &lines, &FeatureSpeeds::default());
+        let cooling = settings.layer(5, &lines, &PerFeature::default_speeds());
 
         assert!((cooling.speed_factor - 0.2).abs() < 1e-9);
         assert!((cooling.fan - 100.0).abs() < 1e-9);
@@ -199,7 +199,7 @@ mod tests {
             line(270.0, Feature::Sparse),
         ];
 
-        let cooling = settings.layer(5, &lines, &FeatureSpeeds::default());
+        let cooling = settings.layer(5, &lines, &PerFeature::default_speeds());
 
         // With 0.4 s of travel back to the infill's start, the infill
         // takes the other 3.6 seconds.

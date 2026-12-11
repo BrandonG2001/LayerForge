@@ -106,9 +106,12 @@ fn write_gcode(slices: &slice::SlicedPlate, model: &Model, path: &Path) -> Resul
     let summary = slice::write_plate_gcode(slices, &model.settings, file)
         .with_context(|| format!("could not write {}", path.display()))?;
     let mut report = format!(
-        "G-code: {} layers, {:.2} m of filament, {:.1} m printed, {:.1} m of travel, written to {}\n",
+        "G-code: {} layers, about {}, {:.2} m ({:.1} g) of filament, {:.1} m printed, \
+         {:.1} m of travel, written to {}\n",
         summary.layers,
+        summary.print_time(),
         summary.filament_mm / 1000.0,
+        summary.filament_g,
         summary.extruded_mm / 1000.0,
         summary.travel_mm / 1000.0,
         path.display()

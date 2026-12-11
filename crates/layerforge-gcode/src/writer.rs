@@ -13,6 +13,7 @@ use layerforge_core::{Coord, Point2};
 use rayon::prelude::*;
 
 use crate::cooling::{CoolingSettings, LayerCooling};
+use crate::motion::{Commanded, Dynamics, MotionSettings, Planner};
 use crate::template::{GcodeTemplates, fill_template};
 use crate::travel::{RetractionSettings, ZHop, between, length, wipe_path};
 use crate::{Extrusion, Feature, GcodeError};
@@ -20,9 +21,10 @@ use crate::{Extrusion, Feature, GcodeError};
 /// Layers formatted at once before being written.
 const BATCH: usize = 64;
 
-/// Print speeds in mm/s.
+/// A value for each feature and for travel: speeds in mm/s, accelerations
+/// in mm/s^2 or jerks in mm/s.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FeatureSpeeds {
+pub struct PerFeature {
     /// The outer wall.
     pub outer_wall: f64,
     /// Walls inside the outer one.
@@ -49,9 +51,10 @@ pub struct FeatureSpeeds {
     pub travel: f64,
 }
 
-impl Default for FeatureSpeeds {
-    /// Creality Print's speeds for a K1-class printer.
-    fn default() -> Self {
+impl PerFeature {
+    /// Creality Print's speeds for a K1-class printer, in mm/s.
+    #[must_use]
+    pub const fn default_speeds() -> Self {
         Self {
             outer_wall: 200.0,
             inner_wall: 300.0,
@@ -67,20 +70,45 @@ impl Default for FeatureSpeeds {
             travel: 500.0,
         }
     }
-}
 
-impl FeatureSpeeds {
-    /// The speed a feature prints at, in mm/s.
+    /// The same value for everything.
+    ///
+    /// # Arguments
+    ///
+    /// * `value` - The value for every feature and for travel.
+    ///
+    /// # Returns
+    ///
+    /// The table.
+    #[must_use]
+    pub const fn uniform(value: f64) -> Self {
+        Self {
+            outer_wall: value,
+            inner_wall: value,
+            gap_fill: value,
+            sparse: value,
+            internal_solid: value,
+            top: value,
+            bridge: value,
+            ironing: value,
+            support: value,
+            support_interface: value,
+            first_layer: value,
+            travel: value,
+        }
+    }
+
+    /// The value for a feature.
     ///
     /// # Arguments
     ///
     /// * `feature` - What is printed.
     /// * `first_layer` - Whether it is on the first layer, where
-    ///   everything goes at the first layer's speed.
+    ///   everything takes the first layer's value.
     ///
     /// # Returns
     ///
-    /// The speed in mm/s.
+    /// The feature's value.
     #[must_use]
     pub fn of(&self, feature: Feature, first_layer: bool) -> f64 {
         if first_layer {
@@ -146,8 +174,12 @@ pub struct GcodeSettings {
     pub filament_diameter: f64,
     /// Scales every extrusion, to calibrate a filament's flow.
     pub extrusion_multiplier: f64,
-    /// Print and travel speeds.
-    pub speeds: FeatureSpeeds,
+    /// Filament density in g/cm^3, to weigh the filament used.
+    pub filament_density: f64,
+    /// Print and travel speeds in mm/s.
+    pub speeds: PerFeature,
+    /// Acceleration, jerk and pressure advance, and the printer's limits.
+    pub motion: MotionSettings,
     /// Retraction, wipe and lift between lines.
     pub retraction: RetractionSettings,
     /// The part-cooling fan and slowing down quick layers.
@@ -162,13 +194,15 @@ pub struct GcodeSettings {
 }
 
 impl Default for GcodeSettings {
-    /// 1.75 mm filament fed as calculated, at the default speeds and
-    /// retraction.
+    /// 1.75 mm PLA fed as calculated, at the default speeds and
+    /// retraction, leaving acceleration and jerk to the firmware.
     fn default() -> Self {
         Self {
             filament_diameter: 1.75,
             extrusion_multiplier: 1.0,
-            speeds: FeatureSpeeds::default(),
+            filament_density: 1.24,
+            speeds: PerFeature::default_speeds(),
+            motion: MotionSettings::default(),
             retraction: RetractionSettings::default(),
             cooling: CoolingSettings::default(),
             flavor: Flavor::default(),
@@ -200,25 +234,63 @@ pub struct GcodeSummary {
     pub extruded_mm: f64,
     /// Length of the moves between them in mm.
     pub travel_mm: f64,
+    /// Weight of the filament fed in grams.
+    pub filament_g: f64,
+    /// Estimated printing time in seconds, from the first layer to the
+    /// last; the start and end G-code (heating, homing) are not counted.
+    pub time_s: f64,
 }
 
 impl GcodeSummary {
+    /// The estimated printing time as hours, minutes and seconds, such as
+    /// `1h 2m 3s`, `4m 5s` or `6s`.
+    ///
+    /// # Returns
+    ///
+    /// The time as text.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use layerforge_gcode::GcodeSummary;
+    ///
+    /// let summary = GcodeSummary { time_s: 3723.4, ..GcodeSummary::default() };
+    /// assert_eq!(summary.print_time(), "1h 2m 3s");
+    /// ```
+    #[must_use]
+    pub fn print_time(&self) -> String {
+        // `as` from a float saturates and rounds toward zero; the value is
+        // rounded and never negative here.
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let total = self.time_s.max(0.0).round() as u64;
+        let (hours, minutes, seconds) = (total / 3600, total / 60 % 60, total % 60);
+        match (hours, minutes) {
+            (0, 0) => format!("{seconds}s"),
+            (0, _) => format!("{minutes}m {seconds}s"),
+            _ => format!("{hours}h {minutes}m {seconds}s"),
+        }
+    }
+
     /// Add another part's totals to these.
     fn add(&mut self, other: Self) {
         self.layers += other.layers;
         self.filament_mm += other.filament_mm;
         self.extruded_mm += other.extruded_mm;
         self.travel_mm += other.travel_mm;
+        self.filament_g += other.filament_g;
+        self.time_s += other.time_s;
     }
 }
 
 /// Write layers as G-code.
 ///
-/// The file sets absolute positions and relative extrusion, then for each
-/// layer marks the change (`;LAYER_CHANGE`, `;Z:`, `;HEIGHT:`), moves up,
-/// and prints its lines, naming each feature with `;TYPE:` as it starts.
-/// Totals go in comments at the end. Start and end G-code are left to the
-/// caller.
+/// The file starts with heating (unless the start G-code heats), the
+/// start G-code and pressure advance, and sets absolute positions and
+/// relative extrusion. Each layer then marks the change (`;LAYER_CHANGE`,
+/// `;Z:`, `;HEIGHT:`), moves up, and prints its lines, naming each feature
+/// with `;TYPE:` as it starts and setting its fan, acceleration and jerk
+/// when they change. The end G-code follows, then the totals and the
+/// estimated printing time in comments.
 ///
 /// # Arguments
 ///
@@ -277,10 +349,12 @@ pub fn write_gcode<W: Write>(
         })
         .collect();
     // Where each layer starts: the line printed last before it, whose end
-    // the nozzle is at and which it wipes back along, and the fan speed
-    // the layer before left.
+    // the nozzle is at and which it wipes back along, the height it was
+    // printed at, and the fan speed and acceleration the layer before left.
     let mut line = None;
+    let mut z = layers.first().map_or(0.0, |layer| layer.z.to_mm());
     let mut fan = None;
+    let mut commanded = Commanded::default();
     let entries: Vec<Entry> = layers
         .iter()
         .zip(&coolings)
@@ -288,15 +362,23 @@ pub fn write_gcode<W: Write>(
         .map(|(number, (layer, cooling))| {
             let entry = Entry {
                 line,
+                z,
                 fan,
+                commanded,
                 cooling: *cooling,
             };
-            line = layer.extrusions.last().or(line);
-            fan = Some(layer.extrusions.last().map_or(cooling.fan, |last| {
-                settings
-                    .cooling
-                    .feature_fan(last.feature, cooling.fan, number)
-            }));
+            if let Some(last) = layer.extrusions.last() {
+                line = Some(last);
+                z = layer.z.to_mm();
+                fan = Some(
+                    settings
+                        .cooling
+                        .feature_fan(last.feature, cooling.fan, number),
+                );
+                commanded = settings.motion.commanded(Some(last.feature), number == 0);
+            } else {
+                fan = Some(cooling.fan);
+            }
             entry
         })
         .collect();
@@ -314,11 +396,18 @@ pub fn write_gcode<W: Write>(
             summary.add(totals);
         }
     }
+    summary.filament_g =
+        summary.filament_mm * filament_area(settings) * settings.filament_density / 1000.0;
     out.write_all(line_block(&settings.templates.end).as_bytes())?;
     writeln!(
         out,
-        "; filament used [mm] = {:.2}\n; extruded [mm] = {:.2}\n; travel [mm] = {:.2}",
-        summary.filament_mm, summary.extruded_mm, summary.travel_mm
+        "; filament used [mm] = {:.2}\n; filament used [g] = {:.2}\n; extruded [mm] = {:.2}\n\
+         ; travel [mm] = {:.2}\n; estimated printing time = {}",
+        summary.filament_mm,
+        summary.filament_g,
+        summary.extruded_mm,
+        summary.travel_mm,
+        summary.print_time(),
     )?;
     out.flush()?;
     Ok(summary)
@@ -362,6 +451,12 @@ fn prelude(layer_count: usize, settings: &GcodeSettings) -> String {
         }
     }
     text.push_str(&line_block(start));
+    if let Some(advance) = settings.motion.pressure_advance {
+        let _ = match settings.flavor {
+            Flavor::Marlin => writeln!(text, "M900 K{advance} ; pressure advance"),
+            Flavor::Klipper => writeln!(text, "SET_PRESSURE_ADVANCE ADVANCE={advance}"),
+        };
+    }
     text.push_str("G90 ; absolute positions\nM83 ; relative extrusion\n");
     text
 }
@@ -374,6 +469,11 @@ fn line_block(block: &str) -> String {
     } else {
         format!("{block}\n")
     }
+}
+
+/// Cross-section of the filament in mm^2.
+fn filament_area(settings: &GcodeSettings) -> f64 {
+    PI * settings.filament_diameter * settings.filament_diameter / 4.0
 }
 
 /// A number as short as it can be written: `0.2`, not `0.200`.
@@ -398,8 +498,12 @@ fn bead_area(width: f64, height: f64) -> f64 {
 struct Entry<'a> {
     /// The line printed just before the layer, if any.
     line: Option<&'a Extrusion>,
+    /// The height in mm that line was printed at.
+    z: f64,
     /// The fan speed before the layer, if set.
     fan: Option<f64>,
+    /// The acceleration and jerk set before the layer.
+    commanded: Commanded,
     /// How the layer is cooled.
     cooling: LayerCooling,
 }
@@ -412,6 +516,11 @@ fn format_layer(
     settings: &GcodeSettings,
 ) -> (String, GcodeSummary) {
     let points: usize = layer.extrusions.iter().map(|line| line.points.len()).sum();
+    let start = entry
+        .line
+        .map(Extrusion::end)
+        .or_else(|| layer.extrusions.first().map(Extrusion::start))
+        .unwrap_or_default();
     let mut head = Head {
         // About 30 bytes a move.
         text: String::with_capacity(200 + 30 * points),
@@ -425,6 +534,15 @@ fn format_layer(
         first_layer: number == 0,
         cooling: entry.cooling,
         fan: entry.fan,
+        commanded: entry.commanded,
+        dynamics: settings.motion.dynamics(entry.commanded),
+        // Each line and travel is about one move a point, plus a few for
+        // retracting and lifting.
+        planner: Planner::new(
+            [start.x.to_mm(), start.y.to_mm(), entry.z],
+            points + 8 * layer.extrusions.len(),
+            settings.flavor,
+        ),
     };
     let templates = &settings.templates;
     let fill = |template: &str| {
@@ -481,6 +599,7 @@ fn format_layer(
         head.extrude(line);
         previous = Some(line);
     }
+    head.totals.time_s = head.planner.finish();
     (head.text, head.totals)
 }
 
@@ -498,6 +617,12 @@ struct Head<'a> {
     cooling: LayerCooling,
     /// The fan speed last set, in percent.
     fan: Option<f64>,
+    /// The acceleration and jerk last set.
+    commanded: Commanded,
+    /// The acceleration and jerk the printer moves with.
+    dynamics: Dynamics,
+    /// The layer's moves, timed at the end.
+    planner: Planner,
 }
 
 impl Head<'_> {
@@ -512,6 +637,77 @@ impl Head<'_> {
         self.text.push('\n');
     }
 
+    /// Write a move with `command` (`G0` or `G1`) to the given position
+    /// (each axis left out stays) and extrusion at `speed`, and add it to
+    /// the time estimate.
+    fn emit(
+        &mut self,
+        command: &str,
+        xy: Option<Point2>,
+        z: Option<f64>,
+        e: Option<f64>,
+        speed: f64,
+    ) {
+        self.text.push_str(command);
+        if let Some(xy) = xy {
+            let _ = write!(self.text, " X{:.3} Y{:.3}", xy.x.to_mm(), xy.y.to_mm());
+        }
+        if let Some(z) = z {
+            let _ = write!(self.text, " Z{z:.3}");
+        }
+        if let Some(e) = e {
+            let _ = write!(self.text, " E{e:.5}");
+        }
+        self.end_move(speed);
+        if xy.is_none() && z.is_none() {
+            self.planner.extrude_only(e.unwrap_or_default(), speed);
+            return;
+        }
+        let [x, y, height] = self.planner.position();
+        let to = [
+            xy.map_or(x, |xy| xy.x.to_mm()),
+            xy.map_or(y, |xy| xy.y.to_mm()),
+            z.unwrap_or(height),
+        ];
+        let speed = speed.min(self.settings.motion.limits.speed);
+        self.planner.move_to(to, speed, self.dynamics);
+    }
+
+    /// Set the acceleration and jerk for `feature` (`None` for travel),
+    /// writing only those that change.
+    fn set_motion(&mut self, feature: Option<Feature>) {
+        let motion = &self.settings.motion;
+        let wanted = motion.commanded(feature, self.first_layer);
+        let changed = |new: Option<f64>, old: Option<f64>| new.filter(|_| new != old);
+        let acceleration = changed(wanted.acceleration, self.commanded.acceleration);
+        let jerk = changed(wanted.jerk, self.commanded.jerk).map(short_number);
+        self.commanded = wanted;
+        self.dynamics = motion.dynamics(wanted);
+        if acceleration.is_none() && jerk.is_none() {
+            return;
+        }
+        match self.settings.flavor {
+            Flavor::Marlin => {
+                if let Some(acceleration) = acceleration {
+                    let _ = writeln!(self.text, "M204 S{acceleration:.0}");
+                }
+                if let Some(jerk) = jerk {
+                    let _ = writeln!(self.text, "M205 X{jerk} Y{jerk}");
+                }
+            }
+            Flavor::Klipper => {
+                self.text.push_str("SET_VELOCITY_LIMIT");
+                if let Some(acceleration) = acceleration {
+                    let _ = write!(self.text, " ACCEL={acceleration:.0}");
+                }
+                if let Some(jerk) = jerk {
+                    let _ = write!(self.text, " SQUARE_CORNER_VELOCITY={jerk}");
+                }
+                self.text.push('\n');
+            }
+        }
+    }
+
     /// Move from the end of the `previous` line, if any, to `to`. At a
     /// `layer_change` the nozzle also moves to the layer's height. Long
     /// travels, and layer changes if set, retract (wiping back along the
@@ -521,6 +717,10 @@ impl Head<'_> {
         let from = previous.map(Extrusion::end);
         let distance = from.map_or(0.0, |from| length(from, to));
         let retract = previous.is_some() && retraction.retracts(distance, layer_change);
+        if !(retract || layer_change || from != Some(to)) {
+            return;
+        }
+        self.set_motion(None);
         let mut at = from;
         if retract {
             at = Some(self.retract(previous));
@@ -543,36 +743,26 @@ impl Head<'_> {
                 1.0
             };
             let top = between(start, to, share);
-            let _ = write!(
-                self.text,
-                "G1 X{:.3} Y{:.3} Z{:.3}",
-                top.x.to_mm(),
-                top.y.to_mm(),
-                self.z + lift * (span / ramp).min(1.0),
-            );
-            self.end_move(travel_speed);
+            let top_z = self.z + lift * (span / ramp).min(1.0);
+            self.emit("G1", Some(top), Some(top_z), None, travel_speed);
             self.totals.travel_mm += length(start, top);
             at = Some(top);
         } else if layer_change || lift > 0.0 {
-            let _ = write!(self.text, "G1 Z{:.3}", self.z + lift);
-            self.end_move(retraction.lift_speed);
+            self.emit("G1", None, Some(self.z + lift), None, retraction.lift_speed);
         }
         if at != Some(to) {
             if let Some(start) = at {
                 self.totals.travel_mm += length(start, to);
             }
-            let _ = write!(self.text, "G0 X{:.3} Y{:.3}", to.x.to_mm(), to.y.to_mm());
-            self.end_move(travel_speed);
+            self.emit("G0", Some(to), None, None, travel_speed);
         }
         if lift > 0.0 {
-            let _ = write!(self.text, "G1 Z{:.3}", self.z);
-            self.end_move(retraction.lift_speed);
+            self.emit("G1", None, Some(self.z), None, retraction.lift_speed);
         }
         if retract {
             let feed = retraction.length + retraction.restart_extra;
             self.totals.filament_mm += retraction.restart_extra;
-            let _ = write!(self.text, "G1 E{feed:.5}");
-            self.end_move(retraction.deretraction_speed);
+            self.emit("G1", None, None, Some(feed), retraction.deretraction_speed);
         }
     }
 
@@ -596,20 +786,18 @@ impl Head<'_> {
             retraction.length
         };
         if before > 0.0 {
-            let _ = write!(self.text, "G1 E{:.5}", -before);
-            self.end_move(retraction.speed);
+            self.emit("G1", None, None, Some(-before), retraction.speed);
         }
         let during = retraction.length - before;
         for pair in path.windows(2) {
             let feed = during * length(pair[0], pair[1]) / wiped;
-            let _ = write!(
-                self.text,
-                "G1 X{:.3} Y{:.3} E{:.5}",
-                pair[1].x.to_mm(),
-                pair[1].y.to_mm(),
-                -feed
+            self.emit(
+                "G1",
+                Some(pair[1]),
+                None,
+                Some(-feed),
+                retraction.wipe_speed,
             );
-            self.end_move(retraction.wipe_speed);
         }
         path.last().copied().unwrap_or(end)
     }
@@ -630,8 +818,8 @@ impl Head<'_> {
     /// Print a line, which starts where the nozzle is.
     fn extrude(&mut self, line: &Extrusion) {
         let settings = self.settings;
-        let filament_area = PI * settings.filament_diameter * settings.filament_diameter / 4.0;
-        let feed_per_volume = settings.extrusion_multiplier / filament_area;
+        self.set_motion(Some(line.feature));
+        let feed_per_volume = settings.extrusion_multiplier / filament_area(settings);
         let cooling = settings.cooling;
         let full_speed = settings.speeds.of(line.feature, self.first_layer);
         let speed = if cooling.keep_outer_wall_speed && line.feature == Feature::OuterWall {
@@ -655,13 +843,7 @@ impl Head<'_> {
             let feed = bead_area(width, height) * distance * line.flow_ratio * feed_per_volume;
             self.totals.extruded_mm += distance;
             self.totals.filament_mm += feed;
-            let _ = write!(
-                self.text,
-                "G1 X{:.3} Y{:.3} E{feed:.5}",
-                pair[1].x.to_mm(),
-                pair[1].y.to_mm()
-            );
-            self.end_move(speed);
+            self.emit("G1", Some(pair[1]), None, Some(feed), speed);
         }
     }
 }
@@ -669,6 +851,7 @@ impl Head<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MachineLimits;
 
     fn mm(value: f64) -> Coord {
         Coord::from_mm(value).expect("in range")
@@ -946,6 +1129,135 @@ mod tests {
         // Slowed to the 10 mm/s floor: 10 mm in at most 1 s is far too
         // quick for the 5 seconds a layer takes.
         assert!(second.contains("E0.29691 F600"), "{second}");
+    }
+
+    /// A skirt on the first layer and two outer walls on the second, with
+    /// a travel between them.
+    fn two_layers() -> [PlannedLayer; 2] {
+        [
+            layer(
+                0.2,
+                vec![line(vec![at(0.0, 0.0), at(10.0, 0.0)], Feature::Skirt)],
+            ),
+            layer(
+                0.4,
+                vec![
+                    line(vec![at(0.0, 0.0), at(10.0, 0.0)], Feature::OuterWall),
+                    line(vec![at(10.0, 1.0), at(0.0, 1.0)], Feature::OuterWall),
+                ],
+            ),
+        ]
+    }
+
+    /// Settings without retraction or slowing down, with these motion
+    /// settings for `flavor`.
+    fn moving(flavor: Flavor, motion: MotionSettings) -> GcodeSettings {
+        GcodeSettings {
+            flavor,
+            motion,
+            retraction: RetractionSettings {
+                length: 0.0,
+                ..RetractionSettings::default()
+            },
+            cooling: CoolingSettings {
+                slow_down: false,
+                ..CoolingSettings::default()
+            },
+            ..GcodeSettings::default()
+        }
+    }
+
+    #[test]
+    fn acceleration_and_jerk_follow_each_feature_and_travel() {
+        let mut accelerations = PerFeature::uniform(5000.0);
+        accelerations.first_layer = 500.0;
+        accelerations.outer_wall = 2000.0;
+        let motion = MotionSettings {
+            accelerations: Some(accelerations),
+            jerks: Some(PerFeature::uniform(9.0)),
+            ..MotionSettings::default()
+        };
+        let commands = |flavor, prefixes: &[&str]| {
+            let (text, _) = with(&two_layers(), &moving(flavor, motion));
+            text.lines()
+                .filter(|line| prefixes.iter().any(|prefix| line.starts_with(prefix)))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+
+        let klipper = commands(Flavor::Klipper, &["SET_VELOCITY_LIMIT"]);
+        let marlin = commands(Flavor::Marlin, &["M204", "M205"]);
+
+        // Travel, the first layer, then on the second travel, the wall,
+        // travel and the wall again; the jerk never changes.
+        let accel = |value| format!("SET_VELOCITY_LIMIT ACCEL={value}");
+        assert_eq!(
+            klipper,
+            [
+                "SET_VELOCITY_LIMIT ACCEL=5000 SQUARE_CORNER_VELOCITY=9".to_owned(),
+                accel(500),
+                accel(5000),
+                accel(2000),
+                accel(5000),
+                accel(2000),
+            ]
+        );
+        assert_eq!(marlin[..3], ["M204 S5000", "M205 X9 Y9", "M204 S500"]);
+        assert_eq!(marlin.len(), 7);
+    }
+
+    #[test]
+    fn pressure_advance_is_set_after_the_start() {
+        let motion = MotionSettings {
+            pressure_advance: Some(0.04),
+            ..MotionSettings::default()
+        };
+        let layers = two_layers();
+
+        let (marlin, _) = with(&layers, &moving(Flavor::Marlin, motion));
+        let (klipper, _) = with(&layers, &moving(Flavor::Klipper, motion));
+
+        assert!(marlin.contains("M900 K0.04 ; pressure advance\nG90"));
+        assert!(klipper.contains("SET_PRESSURE_ADVANCE ADVANCE=0.04\nG90"));
+    }
+
+    #[test]
+    fn the_print_is_timed_and_weighed() {
+        let layers = [layer(
+            0.2,
+            vec![line(vec![at(0.0, 0.0), at(100.0, 0.0)], Feature::Skirt)],
+        )];
+        let motion = MotionSettings {
+            limits: MachineLimits {
+                acceleration: 1000.0,
+                ..MachineLimits::default()
+            },
+            ..MotionSettings::default()
+        };
+
+        let (text, summary) = with(&layers, &moving(Flavor::Marlin, motion));
+
+        // 50 mm/s reached after 0.05 s and 1.25 mm, then 97.5 mm cruising
+        // and 0.05 s slowing down.
+        assert!((summary.time_s - 2.05).abs() < 1e-9, "{}", summary.time_s);
+        assert!(text.ends_with("; estimated printing time = 2s\n"), "{text}");
+        let grams = summary.filament_mm * PI * 1.75 * 1.75 / 4.0 * 1.24 / 1000.0;
+        assert!((summary.filament_g - grams).abs() < 1e-12);
+    }
+
+    #[test]
+    fn durations_read_as_hours_minutes_and_seconds() {
+        let time = |time_s| {
+            GcodeSummary {
+                time_s,
+                ..GcodeSummary::default()
+            }
+            .print_time()
+        };
+
+        assert_eq!(time(3723.4), "1h 2m 3s");
+        assert_eq!(time(65.0), "1m 5s");
+        assert_eq!(time(5.6), "6s");
     }
 
     #[test]

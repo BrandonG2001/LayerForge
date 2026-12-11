@@ -8,6 +8,32 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Acceleration, jerk and pressure advance (`MotionSettings`):
+  - **Per feature:** each feature, and travel, can have its own
+    acceleration and jerk. Each is written only when it changes, as
+    `M204`/`M205` for Marlin or `SET_VELOCITY_LIMIT` for Klipper.
+  - **Pressure advance:** set once after the start G-code, as `M900 K`
+    or `SET_PRESSURE_ADVANCE`.
+  - **Settings read:**
+    - `default_acceleration` and each feature's acceleration; a
+      percentage is of the default, except the bridge's, which is of the
+      outer wall's.
+    - `default_jerk` and each feature's jerk.
+    - `enable_pressure_advance` and `pressure_advance`.
+    - The machine's X and Y limits.
+  - **Noted:** `accel_to_decel`, and machine limits for Marlin.
+- Print time and filament weight:
+  - **Time:** every move is timed by a motion planner. Moves speed up,
+    cruise and slow down at their acceleration. Corners are taken at the
+    speed junction deviation allows for the jerk. Look-ahead makes sure
+    the head can always slow down in time.
+  - **Speed:** layers are timed in parallel.
+  - **Output:** the time and the filament weight (from
+    `filament_density`) go at the end of the file and in the `slice`
+    report.
+- `PerFeature` replaces `FeatureSpeeds`, holding speeds, accelerations or
+  jerks.
+
 - Cooling (`CoolingSettings`):
   - **Layer time:** estimated from line and travel lengths at their
     speeds, without acceleration yet.

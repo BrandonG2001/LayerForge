@@ -6,10 +6,13 @@
 //! [`write_gcode`] then writes the planned layers out, formatting batches
 //! of layers in parallel and streaming them through a buffer, and
 //! retracting, wiping and lifting the nozzle between lines as
-//! [`RetractionSettings`] say.
+//! [`RetractionSettings`] say, cooling as [`CoolingSettings`] say and
+//! accelerating as [`MotionSettings`] say. It also estimates how long the
+//! print takes.
 
 mod cooling;
 mod error;
+mod motion;
 mod order;
 mod plan;
 mod template;
@@ -18,10 +21,11 @@ mod writer;
 
 pub use cooling::CoolingSettings;
 pub use error::GcodeError;
+pub use motion::{MachineLimits, MotionSettings};
 pub use order::{Piece, Visit, order_pieces};
 pub use plan::{Extrusion, Feature, LayerContent, ObjectLayer, WallOrder, plan_layer};
 pub use template::{GcodeTemplates, fill_template, placeholders};
 pub use travel::{RetractionSettings, ZHop};
 pub use writer::{
-    FeatureSpeeds, Flavor, GcodeSettings, GcodeSummary, PlannedLayer, Temperatures, write_gcode,
+    Flavor, GcodeSettings, GcodeSummary, PerFeature, PlannedLayer, Temperatures, write_gcode,
 };
