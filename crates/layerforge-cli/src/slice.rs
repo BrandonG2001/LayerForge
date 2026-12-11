@@ -14,10 +14,11 @@ use layerforge_core::{
 };
 use layerforge_path::{
     BridgeFill, Brim, BrimSettings, BrimType, ExtrusionPath, Flow, FuzzySkinSettings,
-    InfillPattern, InfillRole, InfillSettings, IroningSettings, PathError, SeamSettings,
-    SupportFill, SupportLayer, SupportSettings, SurfaceFill, ThinSettings, VariableWidthLine,
-    WallGenerator, WallLoop, WallSettings, Walls, apply_fuzzy_skin, generate_layer_infill,
-    generate_layer_walls, generate_supports, place_layer_seams, plate_brims, skirt_loops,
+    InfillPattern, InfillRole, InfillSettings, IroningSettings, PathError, RaftSettings,
+    SeamSettings, SupportFill, SupportLayer, SupportSettings, SurfaceFill, ThinSettings,
+    VariableWidthLine, WallGenerator, WallLoop, WallSettings, Walls, apply_fuzzy_skin,
+    generate_layer_infill, generate_layer_walls, generate_raft, generate_supports,
+    place_layer_seams, plate_brims, skirt_loops,
 };
 
 /// Layer heights used when neither the command line nor the project sets
@@ -57,6 +58,13 @@ const DEFAULT_IRONING_SPACING: f64 = 0.1;
 /// Skirt and brim sizes used when the project does not set them, in mm.
 const DEFAULT_SKIRT_DISTANCE: f64 = 2.0;
 const DEFAULT_BRIM_WIDTH: f64 = 5.0;
+/// Raft sizes used when the project does not set them (Creality's own
+/// defaults): gap under the object, growth past it and, for the first
+/// layer, further growth in mm and line density.
+const DEFAULT_RAFT_CONTACT_DISTANCE: f64 = 0.1;
+const DEFAULT_RAFT_EXPANSION: f64 = 1.5;
+const DEFAULT_RAFT_FIRST_LAYER_EXPANSION: f64 = 2.0;
+const DEFAULT_RAFT_FIRST_LAYER_DENSITY: f64 = 0.9;
 /// Settings that name an infill pattern.
 const PATTERN_KEYS: [&str; 5] = [
     "sparse_infill_pattern",
@@ -107,6 +115,8 @@ pub struct ObjectSlices {
     supports: Vec<SupportLayer>,
     /// The brim round the first layer.
     brim: Brim,
+    /// The raft's layers under the object, bottom up; empty without one.
+    raft: Vec<(Layer, SupportLayer)>,
     /// The object's settings, over the project's.
     settings: Settings,
     /// Settings that could not be followed exactly.
@@ -141,11 +151,22 @@ pub fn slice_model(model: &Model, args: &SliceArgs) -> Result<SlicedPlate> {
 /// Slice one object: its layers, surfaces, walls, infill and supports.
 fn slice_object(model: &Model, object: &ModelObject, args: &SliceArgs) -> Result<ObjectSlices> {
     let object_settings = object.region_settings(&model.settings, &[]);
-    let layers = plan_layers(object, &object_settings, args)?;
+    let raft = raft_plan(&object_settings, args)?;
+    let mut layers = plan_layers(object, &object_settings, args, raft.is_some())?;
     let resolution =
         Coord::from_mm(number(&object_settings, "resolution").unwrap_or(DEFAULT_RESOLUTION))?;
     let sliced = slice_object_regions(object, &layers, resolution)
         .with_context(|| format!("could not slice {}", object.name))?;
+    // Sliced where the object is; printed on top of the raft.
+    if let Some(plan) = &raft {
+        let lift = plan.layers.last().map_or(0, |layer| layer.top.units()) + plan.contact.units();
+        for layer in &mut layers {
+            layer.bottom = Coord::from_units(layer.bottom.units() + lift);
+            layer.top = Coord::from_units(layer.top.units() + lift);
+        }
+    }
+    // Only an object's first layer off a raft is printed on the bed.
+    let on_bed = |index: usize| index == 0 && raft.is_none();
     let region_settings: Vec<Settings> = sliced
         .regions()
         .iter()
@@ -167,7 +188,7 @@ fn slice_object(model: &Model, object: &ModelObject, args: &SliceArgs) -> Result
     let wall_settings = layers
         .iter()
         .enumerate()
-        .map(|(index, layer)| wall_settings(&object_settings, layer, index == 0))
+        .map(|(index, layer)| wall_settings(&object_settings, layer, on_bed(index)))
         .collect::<Result<Vec<_>>>()?;
     let mut walls = generate_layer_walls(sliced.outline(), &wall_settings);
     place_layer_seams(&mut walls, &seam_settings(&object_settings)?);
@@ -179,25 +200,12 @@ fn slice_object(model: &Model, object: &ModelObject, args: &SliceArgs) -> Result
         .map(|(index, layer)| {
             region_settings
                 .iter()
-                .map(|settings| surface_fill(settings, layer, index == 0))
+                .map(|settings| surface_fill(settings, layer, on_bed(index)))
                 .collect::<Result<Vec<_>>>()
         })
         .collect::<Result<Vec<_>>>()?;
     let infill = generate_layer_infill(&walls, &surfaces, &fills, &layers);
-    let supports = match support_settings(&object_settings)? {
-        Some(support) => {
-            let flows = layers
-                .iter()
-                .enumerate()
-                .map(|(index, layer)| {
-                    let width = line_width(&object_settings, "support_line_width", index == 0)?;
-                    Ok(Flow::new(width, layer.height())?)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            generate_supports(&layers, sliced.outline(), &support, &flows)?
-        }
-        None => Vec::new(),
-    };
+    let supports = object_supports(&object_settings, &layers, sliced.outline(), on_bed)?;
     let mut notes: Vec<String> = region_settings
         .iter()
         .flat_map(|settings| {
@@ -209,6 +217,13 @@ fn slice_object(model: &Model, object: &ModelObject, args: &SliceArgs) -> Result
         .collect();
     notes.extend(support_notes(&object_settings));
     notes.extend(brim_notes(&object_settings));
+    if raft.is_some() && brim_settings(&object_settings)?.kind != BrimType::None {
+        notes.push("objects on a raft get no brim".to_owned());
+    }
+    let raft = match raft {
+        Some(plan) => build_raft(plan, &object_settings, sliced.outline(), &supports)?,
+        None => Vec::new(),
+    };
     notes.sort_unstable();
     notes.dedup();
     Ok(ObjectSlices {
@@ -221,9 +236,63 @@ fn slice_object(model: &Model, object: &ModelObject, args: &SliceArgs) -> Result
         infill,
         supports,
         brim: Brim::default(),
+        raft,
         settings: object_settings,
         notes,
     })
+}
+
+/// Supports for one object when its settings ask for them, with the
+/// support line's flow on each layer; `on_bed` tells which layer is on the
+/// bed.
+fn object_supports(
+    settings: &Settings,
+    layers: &[Layer],
+    outline: &[Vec<ExPolygon>],
+    on_bed: impl Fn(usize) -> bool,
+) -> Result<Vec<SupportLayer>> {
+    let Some(support) = support_settings(settings)? else {
+        return Ok(Vec::new());
+    };
+    let flows = layers
+        .iter()
+        .enumerate()
+        .map(|(index, layer)| {
+            let width = line_width(settings, "support_line_width", on_bed(index))?;
+            Ok(Flow::new(width, layer.height())?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(generate_supports(layers, outline, &support, &flows)?)
+}
+
+/// The raft under one object, carrying its first layer and the supports
+/// on it.
+fn build_raft(
+    plan: RaftPlan,
+    settings: &Settings,
+    outline: &[Vec<ExPolygon>],
+    supports: &[SupportLayer],
+) -> Result<Vec<(Layer, SupportLayer)>> {
+    let footprint: Vec<ExPolygon> = outline
+        .first()
+        .into_iter()
+        .flatten()
+        .chain(
+            supports
+                .first()
+                .into_iter()
+                .flat_map(|layer| layer.base.iter().chain(&layer.interface)),
+        )
+        .cloned()
+        .collect();
+    let flows = plan
+        .layers
+        .iter()
+        .enumerate()
+        .map(|(index, layer)| plain_flow(settings, layer, index == 0))
+        .collect::<Result<Vec<_>>>()?;
+    let raft = generate_raft(&footprint, &plan.settings, &flows);
+    Ok(plan.layers.into_iter().zip(raft).collect())
 }
 
 /// The flow of a plain line on one layer of an object: `line_width`, or
@@ -277,9 +346,13 @@ fn brim_notes(settings: &Settings) -> Vec<String> {
 
 /// Give every object its brim, each kept clear of the other objects.
 fn add_brims(objects: &mut [ObjectSlices]) -> Result<()> {
+    // Objects on a raft have no first layer on the bed to hold down.
     let footprints: Vec<Vec<ExPolygon>> = objects
         .iter()
-        .map(|object| object.sliced.outline().first().cloned().unwrap_or_default())
+        .map(|object| match object.raft.as_slice() {
+            [] => object.sliced.outline().first().cloned().unwrap_or_default(),
+            _ => Vec::new(),
+        })
         .collect();
     let settings = objects
         .iter()
@@ -315,10 +388,19 @@ fn skirt(
     objects: &[ObjectSlices],
 ) -> Result<Vec<(Layer, Vec<ExtrusionPath>)>> {
     let loops: usize = number(settings, "skirt_loops").unwrap_or(0);
+    // The plate's layers: the tallest object's, raft and all.
     let Some(tallest) = objects
         .iter()
-        .map(|object| &object.layers)
-        .max_by_key(|layers| layers.len())
+        .map(|object| {
+            object
+                .raft
+                .iter()
+                .map(|(layer, _)| layer)
+                .chain(&object.layers)
+                .copied()
+                .collect::<Vec<Layer>>()
+        })
+        .max_by_key(Vec::len)
     else {
         return Ok(Vec::new());
     };
@@ -329,6 +411,9 @@ fn skirt(
         Coord::from_mm(number(settings, "skirt_distance").unwrap_or(DEFAULT_SKIRT_DISTANCE))?;
     let height: usize = number(settings, "skirt_height").unwrap_or(1);
     let footprint = |object: &ObjectSlices| -> Vec<ExPolygon> {
+        if let Some((_, raft)) = object.raft.first() {
+            return raft.base.clone();
+        }
         let support = object.supports.first();
         object
             .sliced
@@ -350,16 +435,16 @@ fn skirt(
         _ => vec![objects.iter().flat_map(footprint).collect()],
     };
     tallest
-        .iter()
+        .into_iter()
         .take(height.max(1))
         .enumerate()
         .map(|(index, layer)| {
-            let flow = plain_flow(settings, layer, index == 0)?;
+            let flow = plain_flow(settings, &layer, index == 0)?;
             let paths = groups
                 .iter()
                 .flat_map(|group| skirt_loops(group, loops, distance, flow))
                 .collect();
-            Ok((*layer, paths))
+            Ok((layer, paths))
         })
         .collect()
 }
@@ -712,11 +797,15 @@ fn support_pattern(name: &str) -> Option<(InfillPattern, bool)> {
 }
 
 /// Supports from the project's settings, or `None` when they are off.
-/// The interface lines cross the base lines.
 fn support_settings(settings: &Settings) -> Result<Option<SupportSettings>> {
-    if !supports_wanted(settings) {
-        return Ok(None);
-    }
+    supports_wanted(settings)
+        .then(|| support_config(settings))
+        .transpose()
+}
+
+/// Every support setting, whether supports are on or not: rafts use the
+/// lines. The interface lines cross the base lines.
+fn support_config(settings: &Settings) -> Result<SupportSettings> {
     let defaults = SupportSettings::default();
     let length = |key, default: Coord| -> Result<Coord> {
         Ok(number(settings, key)
@@ -744,7 +833,7 @@ fn support_settings(settings: &Settings) -> Result<Option<SupportSettings>> {
         .map_or(defaults.bottom_interface_layers, |count| {
             usize::try_from(count).unwrap_or(top_interface_layers)
         });
-    Ok(Some(SupportSettings {
+    Ok(SupportSettings {
         max_overhang_angle_deg: max_overhang_angle(settings),
         top_z_distance: length("support_top_z_distance", defaults.top_z_distance)?,
         bottom_z_distance: length("support_bottom_z_distance", defaults.bottom_z_distance)?,
@@ -766,7 +855,7 @@ fn support_settings(settings: &Settings) -> Result<Option<SupportSettings>> {
             angle + 90.0,
             defaults.interface,
         )?,
-    }))
+    })
 }
 
 /// A note for each support setting not followed exactly, when supports are
@@ -803,19 +892,97 @@ fn support_notes(settings: &Settings) -> Vec<String> {
     notes
 }
 
-/// Layers for one object: adaptive when asked for, else fixed. Heights come
-/// from the command line, then the object's settings (over the project's),
-/// then the defaults.
-fn plan_layers(object: &ModelObject, settings: &Settings, args: &SliceArgs) -> Result<Vec<Layer>> {
-    let setting = |key| number::<f64>(settings, key);
+/// A raft's layers, the gap between it and the object, and its lines.
+struct RaftPlan {
+    layers: Vec<Layer>,
+    contact: Coord,
+    settings: RaftSettings,
+}
+
+/// The raft from `raft_layers` (none when zero), `raft_contact_distance`,
+/// `raft_expansion`, `raft_first_layer_expansion` and
+/// `raft_first_layer_density`. Its lines are the supports': the base lines
+/// crossing on alternate layers, then as many interface layers as
+/// supports have on top. Its first layer has the first layer height, the
+/// rest the layer height.
+fn raft_plan(settings: &Settings, args: &SliceArgs) -> Result<Option<RaftPlan>> {
+    let count: usize = number(settings, "raft_layers").unwrap_or(0);
+    if count == 0 {
+        return Ok(None);
+    }
+    let (layer_height, first_layer_height) = layer_heights(settings, args);
+    let (layer_height, first_layer_height) = (
+        Coord::from_mm(layer_height)?,
+        Coord::from_mm(first_layer_height)?,
+    );
+    let mut layers: Vec<Layer> = Vec::with_capacity(count);
+    for index in 0..count {
+        let bottom = layers.last().map_or(Coord::default(), |layer| layer.top);
+        let height = if index == 0 {
+            first_layer_height
+        } else {
+            layer_height
+        };
+        layers.push(Layer {
+            bottom,
+            top: Coord::from_units(bottom.units() + height.units()),
+        });
+    }
+    let length = |key, default| -> Result<Coord> {
+        Ok(Coord::from_mm(number(settings, key).unwrap_or(default))?)
+    };
+    let support = support_config(settings)?;
+    Ok(Some(RaftPlan {
+        layers,
+        contact: length("raft_contact_distance", DEFAULT_RAFT_CONTACT_DISTANCE)?,
+        settings: RaftSettings {
+            expansion: length("raft_expansion", DEFAULT_RAFT_EXPANSION)?,
+            first_layer_expansion: length(
+                "raft_first_layer_expansion",
+                DEFAULT_RAFT_FIRST_LAYER_EXPANSION,
+            )?,
+            first_layer_density: fraction(settings, "raft_first_layer_density")
+                .unwrap_or(DEFAULT_RAFT_FIRST_LAYER_DENSITY),
+            interface_layers: support.top_interface_layers,
+            base: SupportFill {
+                alternate: true,
+                ..support.base
+            },
+            interface: support.interface,
+        },
+    }))
+}
+
+/// Layer height and first layer height in mm: from the command line, then
+/// the object's settings (over the project's), then the defaults.
+fn layer_heights(settings: &Settings, args: &SliceArgs) -> (f64, f64) {
     let layer_height = args
         .layer_height
-        .or_else(|| setting("layer_height"))
+        .or_else(|| number(settings, "layer_height"))
         .unwrap_or(DEFAULT_LAYER_HEIGHT);
     let first_layer_height = args
         .first_layer_height
-        .or_else(|| setting("initial_layer_print_height"))
+        .or_else(|| number(settings, "initial_layer_print_height"))
         .unwrap_or(layer_height);
+    (layer_height, first_layer_height)
+}
+
+/// Layers for one object: adaptive when asked for, else fixed, with
+/// heights from [`layer_heights`]. On a raft the first layer is an
+/// ordinary one: the raft's first layer is the one on the bed.
+fn plan_layers(
+    object: &ModelObject,
+    settings: &Settings,
+    args: &SliceArgs,
+    on_raft: bool,
+) -> Result<Vec<Layer>> {
+    let setting = |key| number::<f64>(settings, key);
+    let (layer_height, first_layer_height) = layer_heights(settings, args);
+    let first_layer_height = if on_raft {
+        layer_height
+    } else {
+        first_layer_height
+    };
     let mesh = object.printable_mesh()?;
     let top = mesh
         .bounding_box()
@@ -982,6 +1149,19 @@ fn describe_paths(text: &mut String, object: &ObjectSlices) {
             "  Support: {base:.1} mm of line, interface {interface:.1} mm"
         );
     }
+    if !object.raft.is_empty() {
+        let length: f64 = object
+            .raft
+            .iter()
+            .flat_map(|(_, layer)| &layer.paths)
+            .map(ExtrusionPath::length_mm)
+            .sum();
+        let _ = writeln!(
+            text,
+            "  Raft: {} layers, {length:.1} mm of line",
+            object.raft.len()
+        );
+    }
     let brim = &object.brim.loops;
     if !brim.is_empty() {
         let length: f64 = brim.iter().map(ExtrusionPath::length_mm).sum();
@@ -1037,7 +1217,13 @@ pub fn layer_svg(plate: &SlicedPlate, z_mm: Option<f64>) -> Result<String> {
                 .flat_map(|&(kind, _)| surface(layer, kind))
         })
         .collect();
-    if regions.is_empty() {
+    let rafts: Vec<&SupportLayer> = slices
+        .iter()
+        .flat_map(|object| &object.raft)
+        .filter(|(layer, _)| layer.bottom.to_mm() <= z && z < layer.top.to_mm())
+        .map(|(_, raft)| raft)
+        .collect();
+    if regions.is_empty() && rafts.is_empty() {
         bail!("no object has a layer at {z} mm");
     }
     let skirt = || {
@@ -1055,19 +1241,15 @@ pub fn layer_svg(plate: &SlicedPlate, z_mm: Option<f64>) -> Result<String> {
     let points = regions
         .iter()
         .flat_map(|region| region.contour.points())
+        .chain(
+            rafts
+                .iter()
+                .flat_map(|raft| raft.base.iter().chain(&raft.interface))
+                .flat_map(|region| region.contour.points()),
+        )
         .chain(brims.chain(skirt()).flat_map(|line| &line.points))
         .map(|point| (point.x.to_mm(), point.y.to_mm()));
-    let (min_x, min_y, max_x, max_y) = points.fold(
-        (
-            f64::INFINITY,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            f64::NEG_INFINITY,
-        ),
-        |(x0, y0, x1, y1), (x, y)| (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
-    );
-    let margin = 1.0;
-    let (width, height) = (max_x - min_x + 2.0 * margin, max_y - min_y + 2.0 * margin);
+    let (min_x, max_y, width, height) = view_box(points);
     let mut svg = format!(
         concat!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w:.3}mm" height="{h:.3}mm" "#,
@@ -1077,8 +1259,8 @@ pub fn layer_svg(plate: &SlicedPlate, z_mm: Option<f64>) -> Result<String> {
             r#"<g transform="scale(1,-1)" stroke-width="0.05" fill-rule="evenodd">"#,
             "\n"
         ),
-        x = min_x - margin,
-        y = -(max_y + margin),
+        x = min_x,
+        y = -max_y,
         w = width,
         h = height,
         z = z,
@@ -1099,18 +1281,41 @@ pub fn layer_svg(plate: &SlicedPlate, z_mm: Option<f64>) -> Result<String> {
             );
         }
     }
-    push_layer_paths(&mut svg, &picked, skirt());
+    let raft_lines = rafts.iter().flat_map(|raft| &raft.paths);
+    push_layer_paths(&mut svg, &picked, skirt().chain(raft_lines));
     svg.push_str("</g>\n</svg>\n");
     Ok(svg)
 }
 
-/// Append the paths of each picked object's layer to an SVG: skirt, brim,
+/// The drawing's left edge, top edge, width and height in mm: round
+/// `points`, with a 1 mm margin.
+fn view_box(points: impl Iterator<Item = (f64, f64)>) -> (f64, f64, f64, f64) {
+    let margin = 1.0;
+    let (min_x, min_y, max_x, max_y) = points.fold(
+        (
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ),
+        |(x0, y0, x1, y1), (x, y)| (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+    );
+    (
+        min_x - margin,
+        max_y + margin,
+        max_x - min_x + 2.0 * margin,
+        max_y - min_y + 2.0 * margin,
+    )
+}
+
+/// Append the paths of each picked object's layer to an SVG, with the
+/// plate's own lines at that height (skirt and raft): those, brims,
 /// support and infill, gap fill and walls whose width changes, then walls
 /// of one width on top.
 fn push_layer_paths<'a>(
     svg: &mut String,
     picked: &[(&'a ObjectSlices, usize)],
-    skirt: impl Iterator<Item = &'a ExtrusionPath>,
+    plate_lines: impl Iterator<Item = &'a ExtrusionPath>,
 ) {
     let layer_walls = || picked.iter().map(|&(object, index)| &object.walls[index]);
     let (walls, varying): (Vec<&WallLoop>, Vec<&WallLoop>) = layer_walls()
@@ -1146,7 +1351,7 @@ fn push_layer_paths<'a>(
                 .chain(support.into_iter().flatten())
                 .chain(brim.into_iter().flatten())
         })
-        .chain(skirt)
+        .chain(plate_lines)
         .collect();
     push_infill(svg, &infill);
     let gap_fill: Vec<&VariableWidthLine> =
@@ -1390,17 +1595,17 @@ mod tests {
         let mut model = tetrahedron_model();
         let object = &model.objects[0];
 
-        let defaults = plan_layers(object, &model.settings, &args()).expect("valid");
+        let defaults = plan_layers(object, &model.settings, &args(), false).expect("valid");
         model
             .settings
             .insert("layer_height", SettingValue::Single("0.3".into()));
-        let project = plan_layers(object, &model.settings, &args()).expect("valid");
+        let project = plan_layers(object, &model.settings, &args(), false).expect("valid");
         let explicit = SliceArgs {
             layer_height: Some(0.5),
             first_layer_height: Some(0.4),
             ..args()
         };
-        let command_line = plan_layers(object, &model.settings, &explicit).expect("valid");
+        let command_line = plan_layers(object, &model.settings, &explicit, false).expect("valid");
 
         // The tetrahedron is 6 mm tall.
         assert_eq!(defaults.len(), 30);
@@ -1417,7 +1622,8 @@ mod tests {
             ..args()
         };
 
-        let layers = plan_layers(&model.objects[0], &model.settings, &adaptive).expect("valid");
+        let layers =
+            plan_layers(&model.objects[0], &model.settings, &adaptive, false).expect("valid");
 
         assert!(
             layers
@@ -1911,6 +2117,57 @@ mod tests {
             .map(|point| point.x.to_mm())
             .fold(f64::INFINITY, f64::min);
         assert!((left + 2.1 + 2.0 + 0.21).abs() < 0.01, "{left}");
+    }
+
+    #[test]
+    fn objects_on_a_raft_are_lifted_over_it() {
+        let mut model = cube_model();
+        for (key, value) in [
+            ("raft_layers", "3"),
+            ("initial_layer_print_height", "0.3"),
+            ("brim_type", "outer_only"),
+            ("skirt_loops", "1"),
+        ] {
+            model
+                .settings
+                .insert(key, SettingValue::Single(value.into()));
+        }
+
+        let plate = slice_model(&model, &args()).expect("valid");
+
+        let object = &plate.objects[0];
+        // Raft layers of 0.3, 0.2 and 0.2 mm, then a 0.1 mm gap.
+        let tops: Vec<f64> = object
+            .raft
+            .iter()
+            .map(|(layer, _)| layer.top.to_mm())
+            .collect();
+        assert_eq!(tops, [0.3, 0.5, 0.7]);
+        assert!((object.layers[0].bottom.to_mm() - 0.8).abs() < 1e-9);
+        assert!((object.layers[0].height().to_mm() - 0.2).abs() < 1e-9);
+        assert_eq!(object.layers.len(), 50);
+        // Base below, interface on top, and no brim on a raft.
+        assert_ne!(object.raft[0].1.base, []);
+        assert_ne!(object.raft[2].1.interface, []);
+        assert_eq!(object.brim.loops, []);
+        assert!(
+            object
+                .notes
+                .contains(&"objects on a raft get no brim".to_owned())
+        );
+        // The skirt goes round the raft's first layer, 3.5 mm out from the
+        // cube, on the raft's first layer.
+        let (skirt_layer, skirt) = &plate.skirt[0];
+        assert!((skirt_layer.top.to_mm() - 0.3).abs() < 1e-9);
+        let left = skirt[0]
+            .points
+            .iter()
+            .map(|point| point.x.to_mm())
+            .fold(f64::INFINITY, f64::min);
+        assert!((left + 3.5 + 2.0 + 0.21).abs() < 0.01, "{left}");
+        assert!(describe_slices(&plate).contains("  Raft: 3 layers, "));
+        let svg = layer_svg(&plate, Some(0.1)).expect("the raft's first layer");
+        assert!(svg.contains(r#"class="support""#));
     }
 
     #[test]

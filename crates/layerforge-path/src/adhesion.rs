@@ -1,6 +1,6 @@
-//! Bed adhesion on the first layer: brims round each object (outside it,
-//! inside its holes, or as mouse ears at its sharp corners only) and a
-//! skirt round everything on the plate.
+//! Bed adhesion: brims round each object's first layer (outside it,
+//! inside its holes, or as mouse ears at its sharp corners only), a skirt
+//! round everything on the plate, and rafts to build objects on.
 
 use std::f64::consts::TAU;
 
@@ -9,8 +9,10 @@ use layerforge_core::{
 };
 use rayon::prelude::*;
 
+use crate::support::fill;
 use crate::{
-    ExtrusionPath, Flow, InfillPattern, InfillRole, InfillSettings, LayerPlace, fill_lines,
+    ExtrusionPath, Flow, InfillPattern, InfillRole, InfillSettings, LayerPlace, SupportFill,
+    SupportLayer, fill_lines,
 };
 
 /// Corners of a mouse ear's disc.
@@ -319,6 +321,125 @@ fn loops_in(area: &[ExPolygon], flow: Flow, role: InfillRole) -> Vec<ExtrusionPa
     fill_lines(&centres, &settings, LayerPlace::default(), role)
 }
 
+/// A raft under one object: a few layers of support material wider than
+/// the object's first layer, sparse below and dense on top.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RaftSettings {
+    /// How far the raft reaches past the object's first layer.
+    pub expansion: Coord,
+    /// How much further the raft's first layer reaches, to hold it down.
+    pub first_layer_expansion: Coord,
+    /// Fraction of the raft's first layer covered with lines.
+    pub first_layer_density: f64,
+    /// Dense layers on top, under the object; at most all but the first.
+    pub interface_layers: usize,
+    /// Lines of the layers below the interface. They turn on alternate
+    /// layers when `alternate` is set, so the layers cross.
+    pub base: SupportFill,
+    /// Lines of the interface layers.
+    pub interface: SupportFill,
+}
+
+/// Generate a raft under one object, layers in parallel.
+///
+/// The raft covers the object's first layer and anything else standing on
+/// it, such as supports, grown by the expansion; its first layer reaches
+/// further still.
+///
+/// # Arguments
+///
+/// * `footprint` - What stands on the raft.
+/// * `settings` - The raft's size and lines.
+/// * `flows` - The line's flow on each raft layer, bottom up: one per
+///   layer.
+///
+/// # Returns
+///
+/// Each raft layer, bottom up: the area of the layers under the interface
+/// as `base`, of the interface layers as `interface`, and their lines.
+///
+/// # Examples
+///
+/// ```
+/// use layerforge_core::{Coord, Point2, Polygon, union};
+/// use layerforge_path::{Flow, RaftSettings, SupportSettings, generate_raft};
+///
+/// let mm = |value| Coord::from_mm(value).expect("in range");
+/// let corner = |x, y| Point2::from_mm(x, y).expect("in range");
+/// let square = union(&[Polygon::new(vec![
+///     corner(0.0, 0.0), corner(10.0, 0.0), corner(10.0, 10.0), corner(0.0, 10.0),
+/// ])]);
+/// let support = SupportSettings::default();
+/// let settings = RaftSettings {
+///     expansion: mm(1.5),
+///     first_layer_expansion: mm(2.0),
+///     first_layer_density: 0.9,
+///     interface_layers: 2,
+///     base: support.base,
+///     interface: support.interface,
+/// };
+///
+/// let raft = generate_raft(&square, &settings, &[Flow::new(mm(0.4), mm(0.2))?; 3]);
+///
+/// // One base layer under two interface layers.
+/// assert_eq!(raft.len(), 3);
+/// assert_eq!(raft[0].interface, []);
+/// assert_eq!(raft[2].base, []);
+/// # Ok::<(), layerforge_path::PathError>(())
+/// ```
+#[must_use]
+pub fn generate_raft(
+    footprint: &[ExPolygon],
+    settings: &RaftSettings,
+    flows: &[Flow],
+) -> Vec<SupportLayer> {
+    if footprint.is_empty() {
+        return vec![SupportLayer::default(); flows.len()];
+    }
+    let area = offset(footprint, settings.expansion, OffsetJoin::Round);
+    let first_area = offset(&area, settings.first_layer_expansion, OffsetJoin::Round);
+    let interface_from = flows.len().saturating_sub(settings.interface_layers).max(1);
+    flows
+        .par_iter()
+        .enumerate()
+        .map(|(index, &flow)| {
+            let place = LayerPlace {
+                index,
+                z: Coord::default(),
+                last: false,
+            };
+            let (base, interface, base_fill) = if index == 0 {
+                // Lines this far apart edge to edge cover the density.
+                #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+                let gap = (flow.spacing().units() as f64
+                    * (1.0 / settings.first_layer_density.clamp(0.01, 1.0) - 1.0))
+                    .round() as i64;
+                let first = SupportFill {
+                    spacing: Coord::from_units(gap),
+                    ..settings.base
+                };
+                (first_area.clone(), Vec::new(), first)
+            } else if index < interface_from {
+                (area.clone(), Vec::new(), settings.base)
+            } else {
+                (Vec::new(), area.clone(), settings.base)
+            };
+            let paths = fill(
+                &base,
+                &interface,
+                place,
+                [&base_fill, &settings.interface],
+                flow,
+            );
+            SupportLayer {
+                base,
+                interface,
+                paths,
+            }
+        })
+        .collect()
+}
+
 /// Skirt loops round everything on the first layer: round the convex hull
 /// of `footprint`, `distance` from it, outermost first.
 ///
@@ -595,6 +716,58 @@ mod tests {
         assert!((lengths[2] - expected).abs() < 0.05, "{lengths:?}");
         assert!(lengths[0] > lengths[1] && lengths[1] > lengths[2]);
         assert_eq!(skirt_loops(&[], 3, mm(2.0), flow()), []);
+    }
+
+    fn raft_settings() -> RaftSettings {
+        let support = crate::SupportSettings::default();
+        RaftSettings {
+            expansion: mm(1.5),
+            first_layer_expansion: mm(2.0),
+            first_layer_density: 0.9,
+            interface_layers: 2,
+            base: SupportFill {
+                alternate: true,
+                ..support.base
+            },
+            interface: support.interface,
+        }
+    }
+
+    #[test]
+    fn a_raft_is_wider_than_the_object_and_dense_on_top() {
+        let raft = generate_raft(&square(0.0, 0.0, 10.0), &raft_settings(), &[flow(); 4]);
+
+        // 1.5 mm round the square, rounded at the corners, and 2 mm more
+        // on the first layer.
+        let rounded = |reach: f64| 100.0 + 40.0 * reach + std::f64::consts::PI * reach * reach;
+        assert!((area(&raft[0].base) - rounded(3.5)).abs() < 0.05);
+        assert!((area(&raft[1].base) - rounded(1.5)).abs() < 0.05);
+        assert_eq!(raft[1].interface, []);
+        assert!(raft[2..].iter().all(|layer| layer.base.is_empty()));
+        assert!((area(&raft[3].interface) - rounded(1.5)).abs() < 0.05);
+        // The dense first layer has more line than the sparse one over it.
+        let length = |layer: &SupportLayer| -> f64 {
+            layer.paths.iter().map(ExtrusionPath::length_mm).sum()
+        };
+        assert!(length(&raft[0]) > 3.0 * length(&raft[1]));
+        assert!(
+            raft[3]
+                .paths
+                .iter()
+                .all(|path| path.role == InfillRole::SupportInterface)
+        );
+    }
+
+    #[test]
+    fn a_raft_keeps_its_first_layer_out_of_the_interface() {
+        let raft = generate_raft(&square(0.0, 0.0, 10.0), &raft_settings(), &[flow(); 2]);
+
+        assert_ne!(raft[0].base, []);
+        assert_ne!(raft[1].interface, []);
+        assert_eq!(
+            generate_raft(&[], &raft_settings(), &[flow(); 2])[0],
+            SupportLayer::default()
+        );
     }
 
     #[test]

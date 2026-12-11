@@ -8,6 +8,17 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Rafts (`generate_raft`, `RaftSettings`): layers of support material
+  under an object and its supports, grown past them, with a wider first
+  layer at its own density, base lines crossing on alternate layers and
+  dense interface layers on top. The `slice` command reads `raft_layers`,
+  `raft_contact_distance`, `raft_expansion`, `raft_first_layer_expansion`
+  and `raft_first_layer_density`, takes the lines from the support
+  settings, lifts the object over the raft and the contact gap, prints
+  its first layer as an ordinary one, leaves out its brim, runs the skirt
+  round the raft, and reports and draws the raft. Four raft layers under
+  a 2,000-point ring take 11 ms.
+
 - Brims and skirts (`plate_brims`, `skirt_loops`): a brim fills the band
   from a small gap round each object's first layer out to its width with
   loops, outside the object, inside its holes or both. Mouse ears put a
