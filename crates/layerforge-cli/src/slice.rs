@@ -13,9 +13,10 @@ use layerforge_core::{
     fixed_layers, slice_object_regions,
 };
 use layerforge_path::{
-    ExtrusionPath, Flow, InfillPattern, InfillRole, InfillSettings, IroningSettings, SeamSettings,
-    SurfaceFill, ThinSettings, VariableWidthLine, WallGenerator, WallLoop, WallSettings, Walls,
-    generate_layer_infill, generate_layer_walls, place_layer_seams,
+    ExtrusionPath, Flow, FuzzySkinSettings, InfillPattern, InfillRole, InfillSettings,
+    IroningSettings, PathError, SeamSettings, SurfaceFill, ThinSettings, VariableWidthLine,
+    WallGenerator, WallLoop, WallSettings, Walls, apply_fuzzy_skin, generate_layer_infill,
+    generate_layer_walls, place_layer_seams,
 };
 
 /// Layer heights used when neither the command line nor the project sets
@@ -143,6 +144,8 @@ pub fn slice_model(model: &Model, args: &SliceArgs) -> Result<Vec<ObjectSlices>>
                 .collect::<Result<Vec<_>>>()?;
             let mut walls = generate_layer_walls(sliced.outline(), &wall_settings);
             place_layer_seams(&mut walls, &seam_settings(&object_settings)?);
+            let heights: Vec<Coord> = layers.iter().map(|layer| layer.top).collect();
+            apply_fuzzy_skin(&mut walls, &heights, &fuzzy_settings(&object_settings)?);
             let fills = layers
                 .iter()
                 .enumerate()
@@ -426,6 +429,41 @@ fn seam_settings(settings: &Settings) -> Result<SeamSettings> {
         position,
         staggered_inner: number::<u8>(settings, "staggered_inner_seams")
             .is_some_and(|value| value != 0),
+    })
+}
+
+/// Fuzzy skin from the project's settings, off unless `fuzzy_skin` names
+/// the walls to jitter.
+fn fuzzy_settings(settings: &Settings) -> Result<FuzzySkinSettings> {
+    // A named option, or the default when the setting is absent.
+    fn option<T: std::str::FromStr<Err = PathError> + Default>(
+        settings: &Settings,
+        key: &str,
+    ) -> Result<T> {
+        Ok(settings
+            .first(key)
+            .map(str::parse)
+            .transpose()?
+            .unwrap_or_default())
+    }
+    let defaults = FuzzySkinSettings::default();
+    let length = |key, default: Coord| -> Result<Coord> {
+        Ok(number(settings, key)
+            .map(Coord::from_mm)
+            .transpose()?
+            .unwrap_or(default))
+    };
+    Ok(FuzzySkinSettings {
+        walls: option(settings, "fuzzy_skin")?,
+        mode: option(settings, "fuzzy_skin_mode")?,
+        noise: option(settings, "fuzzy_skin_noise_type")?,
+        thickness: length("fuzzy_skin_thickness", defaults.thickness)?,
+        point_distance: length("fuzzy_skin_point_distance", defaults.point_distance)?,
+        first_layer: number::<u8>(settings, "fuzzy_skin_first_layer")
+            .is_some_and(|value| value != 0),
+        scale: number(settings, "fuzzy_skin_scale").unwrap_or(defaults.scale),
+        octaves: number(settings, "fuzzy_skin_octaves").unwrap_or(defaults.octaves),
+        persistence: number(settings, "fuzzy_skin_persistence").unwrap_or(defaults.persistence),
     })
 }
 
@@ -915,7 +953,7 @@ fn push_path(svg: &mut String, polygon: &Polygon) {
 mod tests {
     use layerforge_core::SettingValue;
     use layerforge_core::glam::Vec3;
-    use layerforge_path::IroningType;
+    use layerforge_path::{FuzzyMode, FuzzyNoise, FuzzyWalls, IroningType};
 
     use super::*;
     use crate::tests::{cube_model, tetrahedron_model};
@@ -1212,6 +1250,47 @@ mod tests {
         let thin = thin_settings(&settings).expect("valid");
         assert!(thin.thin_walls && thin.gap_fill);
         assert_eq!(wall_notes(&settings).len(), 1);
+    }
+
+    #[test]
+    fn fuzzy_skin_settings_come_from_the_project() {
+        let mut settings = Settings::default();
+        assert_eq!(
+            fuzzy_settings(&settings).expect("valid"),
+            FuzzySkinSettings::default()
+        );
+        for (key, value) in [
+            ("fuzzy_skin", "allwalls"),
+            ("fuzzy_skin_mode", "extrusion"),
+            ("fuzzy_skin_noise_type", "perlin"),
+            ("fuzzy_skin_thickness", "0.5"),
+            ("fuzzy_skin_point_distance", "1.2"),
+            ("fuzzy_skin_first_layer", "1"),
+            ("fuzzy_skin_scale", "2"),
+            ("fuzzy_skin_octaves", "3"),
+            ("fuzzy_skin_persistence", "0.25"),
+        ] {
+            settings.insert(key, SettingValue::Single(value.into()));
+        }
+
+        let fuzzy = fuzzy_settings(&settings).expect("valid");
+
+        assert_eq!(
+            fuzzy,
+            FuzzySkinSettings {
+                walls: FuzzyWalls::All,
+                mode: FuzzyMode::Extrusion,
+                noise: FuzzyNoise::Perlin,
+                thickness: Coord::from_mm(0.5).expect("in range"),
+                point_distance: Coord::from_mm(1.2).expect("in range"),
+                first_layer: true,
+                scale: 2.0,
+                octaves: 3,
+                persistence: 0.25,
+            }
+        );
+        settings.insert("fuzzy_skin", SettingValue::Single("everywhere".into()));
+        assert!(fuzzy_settings(&settings).is_err());
     }
 
     #[test]

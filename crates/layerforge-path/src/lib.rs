@@ -6,6 +6,7 @@
 mod arachne;
 mod error;
 mod flow;
+mod fuzzy;
 mod graded;
 mod gyroid;
 mod honeycomb;
@@ -13,11 +14,13 @@ mod infill;
 mod ironing;
 mod lightning;
 mod medial;
+mod noise;
 mod seams;
 mod walls;
 
 pub use error::PathError;
 pub use flow::Flow;
+pub use fuzzy::{FuzzyMode, FuzzyNoise, FuzzySkinSettings, FuzzyWalls, apply_fuzzy_skin};
 pub use infill::{
     ExtrusionPath, InfillPattern, InfillRole, InfillSettings, LayerPlace, SurfaceFill, fill_lines,
     fill_surfaces, generate_layer_infill,

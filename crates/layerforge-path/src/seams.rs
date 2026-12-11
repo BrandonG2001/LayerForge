@@ -14,7 +14,7 @@ use std::str::FromStr;
 use layerforge_core::{Coord, Point2, Polygon, UNITS_PER_MM};
 use rayon::prelude::*;
 
-use crate::{PathError, Walls};
+use crate::{PathError, Walls, noise};
 
 /// Millimetres of distance a seam moves for each radian of corner it can
 /// hide in: a 90 degree concave corner is worth about 3 mm.
@@ -559,20 +559,9 @@ fn split_width(points: &[Point2], widths: &[Coord], vertex: usize, split: Point2
     Coord::from_units(widths[vertex].units() + change)
 }
 
-/// A number in [0, 1) that depends only on a layer and a loop, from the
-/// `SplitMix64` generator (Steele, Lea and Flood, 2014).
+/// A number in [0, 1) that depends only on a layer and a loop.
 fn random_fraction(layer_index: usize, loop_index: usize) -> f64 {
-    let seed = (layer_index as u64)
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        .wrapping_add(loop_index as u64);
-    let mut mixed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    mixed ^= mixed >> 31;
-    // The top 53 bits fill an f64's mantissa exactly.
-    #[allow(clippy::cast_precision_loss)]
-    let fraction = (mixed >> 11) as f64 / (1_u64 << 53) as f64;
-    fraction
+    noise::random_fraction(noise::seed(layer_index as u64, loop_index as u64))
 }
 
 #[cfg(test)]
