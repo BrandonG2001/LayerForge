@@ -8,7 +8,7 @@ use criterion::measurement::WallTime;
 use criterion::{BatchSize, BenchmarkGroup, Criterion, criterion_group, criterion_main};
 use layerforge_core::{Coord, ExPolygon, LayerSurfaces, Point2, Polygon, fixed_layers, union};
 use layerforge_path::{
-    Flow, FuzzyNoise, FuzzySkinSettings, FuzzyWalls, InfillPattern, InfillSettings,
+    BridgeFill, Flow, FuzzyNoise, FuzzySkinSettings, FuzzyWalls, InfillPattern, InfillSettings,
     IroningSettings, SeamPosition, SeamSettings, SurfaceFill, ThinSettings, WallGenerator,
     WallSettings, Walls, apply_fuzzy_skin, generate_layer_infill, generate_layer_walls,
     generate_walls, place_layer_seams,
@@ -182,6 +182,7 @@ fn bench_infill(
         let fill = SurfaceFill {
             sparse: lines(sparse_pattern, 0.15),
             internal_solid: lines(InfillPattern::Monotonic, 1.0),
+            bridge: BridgeFill::like(lines(InfillPattern::Monotonic, 1.0)),
             bottom: lines(InfillPattern::Monotonic, 1.0),
             top: lines(InfillPattern::Monotonic, 1.0),
             ironing: IroningSettings::default(),
