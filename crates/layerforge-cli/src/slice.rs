@@ -13,7 +13,7 @@ use layerforge_core::{
     fixed_layers, slice_object_regions,
 };
 use layerforge_path::{
-    ExtrusionPath, Flow, FuzzySkinSettings, InfillPattern, InfillRole, InfillSettings,
+    BridgeFill, ExtrusionPath, Flow, FuzzySkinSettings, InfillPattern, InfillRole, InfillSettings,
     IroningSettings, PathError, SeamSettings, SurfaceFill, ThinSettings, VariableWidthLine,
     WallGenerator, WallLoop, WallSettings, Walls, apply_fuzzy_skin, generate_layer_infill,
     generate_layer_walls, place_layer_seams,
@@ -162,6 +162,7 @@ pub fn slice_model(model: &Model, args: &SliceArgs) -> Result<Vec<ObjectSlices>>
                 .flat_map(|settings| {
                     let mut notes = unsupported_patterns(settings);
                     notes.extend(wall_notes(settings));
+                    notes.extend(bridge_notes(settings));
                     notes
                 })
                 .collect();
@@ -374,6 +375,10 @@ fn surface_fill(settings: &Settings, layer: &Layer, first_layer: bool) -> Result
         "sparse_infill_pattern",
         InfillPattern::Rectilinear,
     );
+    let internal_solid = solid(
+        "internal_solid_infill_pattern",
+        "internal_solid_infill_line_width",
+    )?;
     Ok(SurfaceFill {
         sparse: InfillSettings {
             pattern,
@@ -384,14 +389,39 @@ fn surface_fill(settings: &Settings, layer: &Layer, first_layer: bool) -> Result
             wall_overlap: fraction(settings, "infill_wall_overlap")
                 .unwrap_or(DEFAULT_SPARSE_WALL_OVERLAP),
         },
-        internal_solid: solid(
-            "internal_solid_infill_pattern",
-            "internal_solid_infill_line_width",
-        )?,
+        internal_solid,
+        bridge: bridge_fill(settings, internal_solid),
         bottom: solid("bottom_surface_pattern", "internal_solid_infill_line_width")?,
         top: solid("top_surface_pattern", "top_surface_line_width")?,
         ironing: ironing_settings(settings)?,
     })
+}
+
+/// Bridges like internal solid infill but in one direction: `bridge_angle`
+/// if set, else aimed across each gap; `bridge_density` and `bridge_flow`
+/// apply.
+fn bridge_fill(settings: &Settings, internal_solid: InfillSettings) -> BridgeFill {
+    let like = BridgeFill::like(internal_solid);
+    let angle: f64 = number(settings, "bridge_angle").unwrap_or(0.0);
+    let aim = angle == 0.0;
+    BridgeFill {
+        settings: InfillSettings {
+            density: fraction(settings, "bridge_density").unwrap_or(1.0),
+            angle_deg: if aim { internal_solid.angle_deg } else { angle },
+            ..like.settings
+        },
+        aim,
+        flow_ratio: number(settings, "bridge_flow").unwrap_or(1.0),
+    }
+}
+
+/// A note for each bridge setting not supported yet.
+fn bridge_notes(settings: &Settings) -> Vec<String> {
+    if number::<u8>(settings, "thick_bridges").is_some_and(|value| value != 0) {
+        vec!["thick_bridges is not supported yet; bridges are as thick as the layer".to_owned()]
+    } else {
+        Vec::new()
+    }
 }
 
 /// Ironing from `ironing_type`, `ironing_pattern`, `ironing_flow`,
@@ -1291,6 +1321,43 @@ mod tests {
         );
         settings.insert("fuzzy_skin", SettingValue::Single("everywhere".into()));
         assert!(fuzzy_settings(&settings).is_err());
+    }
+
+    #[test]
+    fn bridge_settings_come_from_the_project() {
+        let mut settings = Settings::default();
+        let solid = InfillSettings {
+            pattern: InfillPattern::Concentric,
+            density: 1.0,
+            angle_deg: 45.0,
+            alternate: true,
+            flow: Flow::new(
+                Coord::from_mm(0.45).expect("in range"),
+                Coord::from_mm(0.2).expect("in range"),
+            )
+            .expect("valid"),
+            wall_overlap: 0.15,
+        };
+        assert_eq!(bridge_fill(&settings, solid), BridgeFill::like(solid));
+        assert_eq!(bridge_notes(&settings), Vec::<String>::new());
+        for (key, value) in [
+            ("bridge_angle", "30"),
+            ("bridge_density", "90%"),
+            ("bridge_flow", "0.95"),
+            ("thick_bridges", "1"),
+        ] {
+            settings.insert(key, SettingValue::Single(value.into()));
+        }
+
+        let bridge = bridge_fill(&settings, solid);
+
+        assert!(!bridge.aim);
+        assert_eq!(bridge.settings.pattern, InfillPattern::Monotonic);
+        assert!(!bridge.settings.alternate);
+        assert!((bridge.settings.angle_deg - 30.0).abs() < 1e-12);
+        assert!((bridge.settings.density - 0.9).abs() < 1e-12);
+        assert!((bridge.flow_ratio - 0.95).abs() < 1e-12);
+        assert_eq!(bridge_notes(&settings).len(), 1);
     }
 
     #[test]

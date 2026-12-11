@@ -4,6 +4,7 @@
 //! Everything works in the fixed-point coordinates of `layerforge-core`.
 
 mod arachne;
+mod bridge;
 mod error;
 mod flow;
 mod fuzzy;
@@ -22,8 +23,8 @@ pub use error::PathError;
 pub use flow::Flow;
 pub use fuzzy::{FuzzyMode, FuzzyNoise, FuzzySkinSettings, FuzzyWalls, apply_fuzzy_skin};
 pub use infill::{
-    ExtrusionPath, InfillPattern, InfillRole, InfillSettings, LayerPlace, SurfaceFill, fill_lines,
-    fill_surfaces, generate_layer_infill,
+    BridgeFill, ExtrusionPath, InfillPattern, InfillRole, InfillSettings, LayerPlace, SurfaceFill,
+    fill_lines, fill_surfaces, generate_layer_infill,
 };
 pub use ironing::{IroningSettings, IroningType};
 pub use medial::VariableWidthLine;

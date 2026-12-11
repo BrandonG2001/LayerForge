@@ -11,11 +11,12 @@ use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3};
 use std::str::FromStr;
 
 use layerforge_core::{
-    Coord, ExPolygon, Layer, LayerSurfaces, OffsetJoin, Point2, clip_polylines, intersection,
-    offset,
+    Coord, ExPolygon, Layer, LayerSurfaces, OffsetJoin, Point2, clip_polylines, difference,
+    intersection, offset, union_regions,
 };
 use rayon::prelude::*;
 
+use crate::bridge::bridge_angle;
 use crate::graded::{Grading, dense_regions};
 use crate::gyroid::gyroid_curves;
 use crate::honeycomb::honeycomb_lines;
@@ -195,14 +196,47 @@ pub struct InfillSettings {
 pub struct SurfaceFill {
     /// For sparse surfaces.
     pub sparse: InfillSettings,
-    /// For solid surfaces inside the shells, and for bridges.
+    /// For solid surfaces inside the shells.
     pub internal_solid: InfillSettings,
+    /// For bridges.
+    pub bridge: BridgeFill,
     /// For the bottom surface on the bed.
     pub bottom: InfillSettings,
     /// For exposed top surfaces.
     pub top: InfillSettings,
     /// Whether and how to iron the finished surfaces.
     pub ironing: IroningSettings,
+}
+
+/// How to fill bridges.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BridgeFill {
+    /// The lines; their direction is used when it is not aimed, or there
+    /// is nothing below to aim at.
+    pub settings: InfillSettings,
+    /// Aim each bridge's lines across its gap, so they rest on what the
+    /// layer below prints solid at both ends. Only
+    /// [`generate_layer_infill`] sees the layer below.
+    pub aim: bool,
+    /// Fraction of the flow's normal amount laid along bridge lines.
+    pub flow_ratio: f64,
+}
+
+impl BridgeFill {
+    /// Bridges filled like `solid`, with straight lines in one direction,
+    /// aimed, at full flow.
+    #[must_use]
+    pub fn like(solid: InfillSettings) -> Self {
+        Self {
+            settings: InfillSettings {
+                pattern: InfillPattern::Monotonic,
+                alternate: false,
+                ..solid
+            },
+            aim: true,
+            flow_ratio: 1.0,
+        }
+    }
 }
 
 /// Which layer is being filled.
@@ -559,6 +593,10 @@ struct Job {
     area: Vec<ExPolygon>,
     settings: InfillSettings,
     ironing: IroningSettings,
+    /// Fraction of the flow's normal amount laid.
+    flow_ratio: f64,
+    /// Whether to aim the lines across each island's gap.
+    aim: bool,
 }
 
 /// The surfaces of one layer to fill, by role: sparse, then internal
@@ -574,7 +612,7 @@ fn layer_jobs(
     let mut jobs: Vec<_> = surfaces
         .iter()
         .zip(fills)
-        .flat_map(|(layer, fill)| surface_jobs(layer, fill).map(|job| (job, fill.ironing)))
+        .flat_map(|(layer, fill)| surface_jobs(layer, fill).map(|job| (job, fill)))
         .filter(|((_, surface, _), _)| !surface.is_empty())
         .collect();
     // `sort_by_key` is stable, so regions keep their order within a role.
@@ -583,7 +621,7 @@ fn layer_jobs(
     // into the walls is offset once per layer. `(grow, opening)` keys it.
     let mut reaches: Vec<((i64, i64), Vec<ExPolygon>)> = Vec::new();
     jobs.into_iter()
-        .map(|((role, surface, settings), ironing)| {
+        .map(|((role, surface, settings), fill)| {
             // Line centres stay half a width inside the walls' inner edge,
             // less the overlap.
             let width = settings.flow.width().units();
@@ -607,11 +645,14 @@ fn layer_jobs(
                 reaches.len() - 1
             };
             let area = intersection(surface, &reaches[index].1);
+            let bridge = role == InfillRole::Bridge;
             Job {
                 role,
                 area,
                 settings,
-                ironing,
+                ironing: fill.ironing,
+                flow_ratio: if bridge { fill.bridge.flow_ratio } else { 1.0 },
+                aim: bridge && fill.bridge.aim,
             }
         })
         .collect()
@@ -645,7 +686,15 @@ fn fill_jobs(jobs: &[Job], layer: LayerPlace, cross: &CrossLayer) -> Vec<Extrusi
         // of its area, lay almost nothing but still cost a travel.
         let long_enough =
             |path: &ExtrusionPath| path.length_mm() * 2.0 >= settings.flow.width().to_mm();
-        paths.extend(lines.into_iter().filter(long_enough));
+        paths.extend(
+            lines
+                .into_iter()
+                .filter(long_enough)
+                .map(|path| ExtrusionPath {
+                    flow_ratio: path.flow_ratio * job.flow_ratio,
+                    ..path
+                }),
+        );
         if job.ironing.irons(job.role, layer.last) {
             ironing.extend(
                 iron(&job.area, &job.ironing, settings, layer)
@@ -658,8 +707,7 @@ fn fill_jobs(jobs: &[Job], layer: LayerPlace, cross: &CrossLayer) -> Vec<Extrusi
     paths
 }
 
-/// Each surface of a region with its role and settings. Bridges use the
-/// internal solid settings until they get their own.
+/// Each surface of a region with its role and settings.
 fn surface_jobs<'a>(
     layer: &'a LayerSurfaces,
     fill: &SurfaceFill,
@@ -671,10 +719,64 @@ fn surface_jobs<'a>(
             &layer.internal_solid,
             fill.internal_solid,
         ),
-        (InfillRole::Bridge, &layer.bridge, fill.internal_solid),
+        (InfillRole::Bridge, &layer.bridge, fill.bridge.settings),
         (InfillRole::Bottom, &layer.bottom, fill.bottom),
         (InfillRole::Top, &layer.top, fill.top),
     ]
+}
+
+/// What a layer prints solid, for the layer above to rest bridges on: its
+/// solid surfaces, and its walls, which take up the part of its sparse
+/// surface outside its infill area.
+fn support_below(surfaces: &[LayerSurfaces], infill_area: &[ExPolygon]) -> Vec<ExPolygon> {
+    let gather = |pick: fn(&LayerSurfaces) -> [&Vec<ExPolygon>; 4]| -> Vec<ExPolygon> {
+        surfaces
+            .iter()
+            .flat_map(|layer| pick(layer).into_iter().flatten().cloned())
+            .collect()
+    };
+    let solid = gather(|layer| {
+        [
+            &layer.top,
+            &layer.bottom,
+            &layer.bridge,
+            &layer.internal_solid,
+        ]
+    });
+    let sparse: Vec<ExPolygon> = surfaces
+        .iter()
+        .flat_map(|layer| layer.sparse.iter().cloned())
+        .collect();
+    union_regions(&solid, &difference(&sparse, infill_area))
+}
+
+/// Split each aimed bridge job into one job per island, its lines turned
+/// to rest on `support` at both ends where it can.
+fn aim_bridges(jobs: Vec<Job>, support: &[ExPolygon]) -> Vec<Job> {
+    let mut aimed = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        if !job.aim {
+            aimed.push(job);
+            continue;
+        }
+        for island in &job.area {
+            let angle_deg = bridge_angle(island, support, job.settings.flow.width())
+                .unwrap_or(job.settings.angle_deg);
+            aimed.push(Job {
+                role: job.role,
+                area: vec![island.clone()],
+                settings: InfillSettings {
+                    angle_deg,
+                    alternate: false,
+                    ..job.settings
+                },
+                ironing: job.ironing,
+                flow_ratio: job.flow_ratio,
+                aim: true,
+            });
+        }
+    }
+    aimed
 }
 
 /// What the layers around one layer ask of its sparse infill.
@@ -794,8 +896,14 @@ pub fn generate_layer_infill(
         z: layers[index].top,
         last: index + 1 == layers.len(),
     };
-    let jobs =
-        |index: usize| layer_jobs(&walls[index].infill_area, &surfaces[index], &fills[index]);
+    let jobs = |index: usize| {
+        let jobs = layer_jobs(&walls[index].infill_area, &surfaces[index], &fills[index]);
+        if index == 0 || !jobs.iter().any(|job| job.aim) {
+            return jobs;
+        }
+        let support = support_below(&surfaces[index - 1], &walls[index - 1].infill_area);
+        aim_bridges(jobs, &support)
+    };
     let spans_layers = fills[..count].iter().flatten().any(|fill| {
         matches!(
             fill.sparse.pattern,
@@ -1426,6 +1534,7 @@ mod tests {
         let fill = SurfaceFill {
             sparse: settings(InfillPattern::Rectilinear, 0.2, 90.0),
             internal_solid: top,
+            bridge: BridgeFill::like(top),
             bottom: top,
             top,
             ironing: IroningSettings::default(),
@@ -1466,6 +1575,7 @@ mod tests {
         let fill = SurfaceFill {
             sparse: settings(InfillPattern::Rectilinear, 0.2, 45.0),
             internal_solid: solid,
+            bridge: BridgeFill::like(solid),
             bottom: solid,
             top: solid,
             ironing: IroningSettings::default(),
@@ -1561,6 +1671,7 @@ mod tests {
         let fill = SurfaceFill {
             sparse,
             internal_solid: sparse,
+            bridge: BridgeFill::like(sparse),
             bottom: sparse,
             top: sparse,
             ironing: IroningSettings::default(),
@@ -1755,6 +1866,7 @@ mod tests {
         let fill = SurfaceFill {
             sparse: settings(pattern, 0.2, 45.0),
             internal_solid: solid,
+            bridge: BridgeFill::like(solid),
             bottom: solid,
             top: solid,
             ironing: IroningSettings::default(),
@@ -1790,11 +1902,76 @@ mod tests {
         let fill = SurfaceFill {
             sparse: settings(InfillPattern::Lightning, 0.2, 45.0),
             internal_solid: settings(InfillPattern::Monotonic, 1.0, 0.0),
+            bridge: BridgeFill::like(settings(InfillPattern::Monotonic, 1.0, 0.0)),
             bottom: settings(InfillPattern::Monotonic, 1.0, 0.0),
             top: settings(InfillPattern::Monotonic, 1.0, 0.0),
             ironing: IroningSettings::default(),
         };
         assert_eq!(fill_surfaces(&square, &[surfaces], &[fill], at(0)), []);
+    }
+
+    #[test]
+    fn bridges_run_from_pillar_to_pillar() {
+        // Two pillars, then a 20 by 6 mm deck spanning the 10 mm between
+        // them, its middle a bridge.
+        let layers = layerforge_core::fixed_layers(mm(0.4), mm(0.2), mm(0.2)).expect("valid");
+        let deck = rectangle(0.0, 0.0, 20.0, 6.0);
+        let pillars = union_regions(
+            &rectangle(0.0, 0.0, 5.0, 6.0),
+            &rectangle(15.0, 0.0, 20.0, 6.0),
+        );
+        let walls: Vec<Walls> = [&pillars, &deck]
+            .into_iter()
+            .map(|area| Walls {
+                infill_area: area.clone(),
+                ..Walls::default()
+            })
+            .collect();
+        let below = LayerSurfaces {
+            internal_solid: pillars.clone(),
+            ..LayerSurfaces::default()
+        };
+        let above = LayerSurfaces {
+            bridge: rectangle(5.0, 0.0, 15.0, 6.0),
+            internal_solid: pillars,
+            ..LayerSurfaces::default()
+        };
+        let solid = settings(InfillPattern::Monotonic, 1.0, 90.0);
+        let fill = SurfaceFill {
+            sparse: settings(InfillPattern::Rectilinear, 0.2, 45.0),
+            internal_solid: solid,
+            bridge: BridgeFill {
+                flow_ratio: 0.95,
+                ..BridgeFill::like(solid)
+            },
+            bottom: solid,
+            top: solid,
+            ironing: IroningSettings::default(),
+        };
+
+        let paths = generate_layer_infill(
+            &walls,
+            &[vec![below], vec![above.clone()]],
+            &[vec![fill], vec![fill]],
+            &layers,
+        );
+
+        // Aimed across the gap: along X, though solid infill runs along Y.
+        let bridges: Vec<&ExtrusionPath> = paths[1]
+            .iter()
+            .filter(|path| path.role == InfillRole::Bridge)
+            .collect();
+        assert!(bridges.len() > 5, "{}", bridges.len());
+        for path in &bridges {
+            assert!((path.flow_ratio - 0.95).abs() < 1e-12);
+            let (first, last) = (path.points[0], path.points[path.points.len() - 1]);
+            assert_eq!(first.y, last.y, "{path:?}");
+        }
+        // Alone, with nothing below to aim at, a bridge keeps its angle.
+        let alone = fill_surfaces(&deck, &[above], &[fill], at(1));
+        for path in alone.iter().filter(|path| path.role == InfillRole::Bridge) {
+            assert_eq!(path.points[0].x, path.points[path.points.len() - 1].x);
+        }
     }
 
     #[test]

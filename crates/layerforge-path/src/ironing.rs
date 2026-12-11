@@ -128,7 +128,7 @@ mod tests {
     use layerforge_core::{LayerSurfaces, Point2, Polygon, union};
 
     use super::*;
-    use crate::{Flow, SurfaceFill, fill_surfaces};
+    use crate::{BridgeFill, Flow, SurfaceFill, fill_surfaces};
 
     fn mm(value: f64) -> Coord {
         Coord::from_mm(value).expect("in range")
@@ -246,6 +246,7 @@ mod tests {
         let fill = SurfaceFill {
             sparse: solid(),
             internal_solid: solid(),
+            bridge: BridgeFill::like(solid()),
             bottom: solid(),
             top: solid(),
             ironing: ironing(IroningType::Topmost),

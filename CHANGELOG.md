@@ -8,6 +8,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Bridges run across their gap (`BridgeFill`): `generate_layer_infill`
+  takes what the layer below prints solid (its solid surfaces and walls)
+  and, for each bridge island, tries every 5 degrees, choosing the
+  direction in which the most lines rest on it at both ends and, among
+  those about as good, the shortest. Bridges are straight lines in one
+  direction, with their own density and flow ratio. The `slice` command
+  reads `bridge_angle` (0 aims), `bridge_density` and `bridge_flow`, and
+  notes that `thick_bridges` is not supported yet.
+
 - Fuzzy skin (`apply_fuzzy_skin`, `FuzzySkinSettings`): once seams are
   placed, the chosen walls (outer walls round outlines, round holes too,
   or every wall) gain a point at least every `point_distance`, and each
@@ -37,6 +46,9 @@ All notable changes to this project are documented here. The format follows
   changes piece by piece, and the summary reports open wall lines.
 
 ### Changed
+
+- `SurfaceFill` gains `bridge`; bridges no longer use the internal solid
+  settings.
 
 - Random seams draw from a shared hash, so their positions differ from
   before.
