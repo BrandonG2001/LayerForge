@@ -29,7 +29,7 @@ shared doc: https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt. Tick items there 
 - [x] Phase 2: offsetting, region detection (top, bottom, internal, bridges, overhangs)
 - [x] Phase 2: modifier meshes and per-region setting overrides
 - [x] Phase 3: classic perimeters and Arachne variable-width perimeters
-- [ ] Phase 3: seam placement (aligned, nearest, rear, random done; scarf needs G-code)
+- [x] Phase 3: seam placement (aligned, nearest, rear, random) and scarf seams
 - [x] Phase 3: infill patterns (rectilinear, grid, monotonic, zig-zag, gyroid,
       concentric, honeycomb, cubic, adaptive and support cubic, lightning)
 - [x] Phase 3: top and bottom solid infill, ironing

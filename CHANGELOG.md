@@ -8,6 +8,26 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Scarf seams (`ScarfSettings`):
+  - **Shape:** a scarfed wall loop starts with the nozzle low and a thin
+    bead, rising in even steps along a ramp to the layer's top. After going
+    round, it passes over the ramp again at the top with a bead thinning as
+    the ramp's thickens.
+  - **Volume:** a thinner bead lays its share of the full one, so the
+    ramp and the pass over it feed exactly one layer.
+  - **Which loops:** loops round the part, or round holes too; inner walls
+    optionally; and, when conditional, only loops whose seam corner is
+    smoother than a threshold.
+  - **Settings read:** `seam_slope_type`, `seam_slope_min_length` or
+    `seam_slope_entire_loop`, `seam_slope_steps`,
+    `seam_slope_start_height` (mm or percent), `seam_slope_inner_walls`,
+    `seam_slope_conditional` and `scarf_angle_threshold`.
+  - **Noted:** `scarf_joint_speed`, `scarf_joint_flow_ratio` and
+    `scarf_overhang_threshold`.
+- `Extrusion` gains per-point bead `heights` and nozzle `lowered`, written
+  as Z moves.
+- `ObjectLayer` gains `scarf`.
+
 - Avoid crossing walls (`GcodeSettings::avoid_crossing_walls`):
   - **Routing:** a travel that would leave the part and come back in, or
     cross a hole, goes along the outer wall it would cross, the shorter
