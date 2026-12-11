@@ -105,7 +105,7 @@ pub struct SeamSettings {
 /// ```
 /// use layerforge_core::{Coord, Point2, Polygon, union};
 /// use layerforge_path::{
-///     Flow, SeamPosition, SeamSettings, WallSettings, generate_walls, place_layer_seams,
+///     ThinSettings, Flow, SeamPosition, SeamSettings, WallSettings, generate_walls, place_layer_seams,
 /// };
 ///
 /// let mm = |value| Coord::from_mm(value).expect("in range");
@@ -114,7 +114,7 @@ pub struct SeamSettings {
 ///     corner(0.0, 0.0), corner(10.0, 0.0), corner(10.0, 10.0), corner(0.0, 10.0),
 /// ])]);
 /// let flow = Flow::new(mm(0.4), mm(0.2))?;
-/// let walls = WallSettings { loops: 1, outer: flow, inner: flow };
+/// let walls = WallSettings { loops: 1, outer: flow, inner: flow, thin: ThinSettings::default() };
 /// let mut layers = vec![generate_walls(&square, &walls)];
 ///
 /// let seams = SeamSettings { position: SeamPosition::Rear, staggered_inner: false };
@@ -550,7 +550,7 @@ mod tests {
     use layerforge_core::{ExPolygon, union};
 
     use super::*;
-    use crate::{Flow, WallSettings, generate_walls};
+    use crate::{Flow, ThinSettings, WallSettings, generate_walls};
 
     fn point(x: f64, y: f64) -> Point2 {
         Point2::from_mm(x, y).expect("in range")
@@ -597,6 +597,7 @@ mod tests {
             loops,
             outer: Flow::new(mm(0.42), mm(0.2)).expect("valid"),
             inner: Flow::new(mm(0.45), mm(0.2)).expect("valid"),
+            thin: ThinSettings::default(),
         };
         generate_walls(area, &settings)
     }

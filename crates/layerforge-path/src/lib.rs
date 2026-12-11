@@ -11,6 +11,7 @@ mod honeycomb;
 mod infill;
 mod ironing;
 mod lightning;
+mod medial;
 mod seams;
 mod walls;
 
@@ -21,5 +22,8 @@ pub use infill::{
     fill_surfaces, generate_layer_infill,
 };
 pub use ironing::{IroningSettings, IroningType};
+pub use medial::VariableWidthLine;
 pub use seams::{SeamPosition, SeamSettings, place_layer_seams};
-pub use walls::{WallLoop, WallSettings, Walls, generate_layer_walls, generate_walls};
+pub use walls::{
+    ThinSettings, WallLoop, WallSettings, Walls, generate_layer_walls, generate_walls,
+};

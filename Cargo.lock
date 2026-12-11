@@ -688,6 +688,7 @@ dependencies = [
  "criterion",
  "layerforge-core",
  "rayon",
+ "spade",
  "thiserror 2.0.21",
 ]
 

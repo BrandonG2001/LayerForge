@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- `WallSettings` gains `thin: ThinSettings`, and `Walls` gains
+  `thin_walls` and `gap_fill`.
 - `generate_layer_infill` lays out lightning and graded cubic from every
   layer's surfaces before filling; `fill_lines` and `fill_surfaces`, which
   see one layer only, give lightning no lines and graded cubic its
@@ -15,6 +17,19 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Thin walls and gap fill (`ThinSettings`): parts too narrow for the outer
+  wall, and gaps between walls too narrow for the next one, get a line
+  down their middle as wide as they are (`VariableWidthLine`). Centre
+  lines come from a constrained Delaunay triangulation (the `spade`
+  crate) joining the midpoints of the chords across the area, with stubs
+  into corners pruned. An area check (each loop shrinks by exactly
+  `area - perimeter d + d^2 sum tan(turn / 2)` while nothing is lost)
+  skips the costly outline subtraction on the usual layer with no gaps:
+  20% over plain walls on the 550-layer benchmark instead of 8 times.
+  `layerforge slice` reads `detect_thin_wall`, `gap_fill_target`,
+  `min_feature_size` and `filter_out_gap_fill`, turns thin walls on for
+  the default `wall_generator` (Arachne, noted as approximated), reports
+  both lengths and draws them in the SVG.
 - Lightning infill (`lightning`): trees of lines grown from the walls only
   under the solid surfaces they must hold up. Each layer joins every point
   of the surface above that no tree reaches to the nearest tree, or to the

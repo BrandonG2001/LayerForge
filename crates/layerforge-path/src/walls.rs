@@ -1,10 +1,11 @@
 //! Classic walls: closed loops of constant width, each an inward offset of
 //! the one outside it.
 
-use layerforge_core::{Coord, ExPolygon, OffsetJoin, Point2, Polygon, offset};
+use layerforge_core::{Coord, ExPolygon, OffsetJoin, Point2, Polygon, difference, offset};
 use rayon::prelude::*;
 
 use crate::Flow;
+use crate::medial::{Limits, VariableWidthLine, centre_lines};
 
 /// How many walls to print and with which flows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,6 +16,23 @@ pub struct WallSettings {
     pub outer: Flow,
     /// Flow of every wall inside it.
     pub inner: Flow,
+    /// What to print where walls do not fit.
+    pub thin: ThinSettings,
+}
+
+/// What to print in parts too narrow for a wall, as lines whose width
+/// follows the part's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ThinSettings {
+    /// Print parts too narrow for the outer wall as one line down their
+    /// middle.
+    pub thin_walls: bool,
+    /// Fill the gaps between walls that are too narrow for another wall.
+    pub gap_fill: bool,
+    /// Narrowest line printed: narrower parts stay empty.
+    pub min_width: Coord,
+    /// Shortest gap fill line printed.
+    pub min_gap_length: Coord,
 }
 
 /// One closed wall line.
@@ -49,6 +67,11 @@ pub struct Walls {
     pub loops: Vec<WallLoop>,
     /// The area inside the innermost wall's bead.
     pub infill_area: Vec<ExPolygon>,
+    /// Lines down the middle of parts too narrow for the outer wall,
+    /// printed as outer wall.
+    pub thin_walls: Vec<VariableWidthLine>,
+    /// Lines filling the gaps between walls.
+    pub gap_fill: Vec<VariableWidthLine>,
 }
 
 /// Generate the walls of one region of one layer.
@@ -56,6 +79,12 @@ pub struct Walls {
 /// The outer wall's bead touches the region's outline; each further wall
 /// is one spacing further in. Parts too narrow for a wall get none, and
 /// walls stop early where the region runs out of room.
+///
+/// With [`ThinSettings::thin_walls`], parts the outer wall cannot reach
+/// get a line down their middle as wide as they are. With
+/// [`ThinSettings::gap_fill`], so do the gaps left between neighbouring
+/// walls where the next wall does not fit, and a part with no room for the
+/// next wall at all is filled that way instead of with infill.
 ///
 /// # Arguments
 ///
@@ -70,7 +99,7 @@ pub struct Walls {
 ///
 /// ```
 /// use layerforge_core::{Coord, Point2, Polygon, union};
-/// use layerforge_path::{Flow, WallSettings, generate_walls};
+/// use layerforge_path::{Flow, ThinSettings, WallSettings, generate_walls};
 ///
 /// let mm = |value| Coord::from_mm(value).expect("in range");
 /// let corner = |x, y| Point2::from_mm(x, y).expect("in range");
@@ -78,7 +107,12 @@ pub struct Walls {
 ///     corner(0.0, 0.0), corner(10.0, 0.0), corner(10.0, 10.0), corner(0.0, 10.0),
 /// ])]);
 /// let flow = Flow::new(mm(0.4), mm(0.2))?;
-/// let settings = WallSettings { loops: 2, outer: flow, inner: flow };
+/// let settings = WallSettings {
+///     loops: 2,
+///     outer: flow,
+///     inner: flow,
+///     thin: ThinSettings::default(),
+/// };
 ///
 /// let walls = generate_walls(&square, &settings);
 ///
@@ -91,30 +125,36 @@ pub struct Walls {
 pub fn generate_walls(area: &[ExPolygon], settings: &WallSettings) -> Walls {
     if settings.loops == 0 {
         return Walls {
-            loops: Vec::new(),
             infill_area: area.to_vec(),
+            ..Walls::default()
         };
     }
-    let mut loops = Vec::new();
+    let thin = settings.thin;
+    let limits = |min_length: Coord| Limits {
+        min_width: thin.min_width.units().max(1),
+        min_length: min_length.units(),
+        step: half(settings.outer.width()).units(),
+    };
+    let mut walls = Walls::default();
     let mut flow = settings.outer;
     // The centre line of the current wall: the outer wall's bead edge
     // touches the outline.
     let mut centre = inset(area, half(flow.width()));
-    for depth in 0..settings.loops {
-        if depth > 0 {
-            // Neighbouring walls sit half of each one's spacing apart.
-            let step = half(flow.spacing()).units() + half(settings.inner.spacing()).units();
-            let next = inset(&centre, Coord::from_units(step));
-            if next.is_empty() {
-                break;
-            }
-            centre = next;
-            flow = settings.inner;
+    if thin.thin_walls {
+        // Whatever the outer wall's bead does not reach. Lines shorter
+        // than a width are only crumbs from sharp corners.
+        let reach = half(flow.width());
+        if !kept_everything(area, &centre, reach, thin.min_width) {
+            let unreached = uncovered(area, &grow(&centre, reach), thin.min_width);
+            walls.thin_walls = centre_lines(&unreached, limits(flow.width()));
         }
+    }
+    let mut gaps = Vec::new();
+    for depth in 0..settings.loops {
         if centre.is_empty() {
             break;
         }
-        loops.extend(centre.iter().flat_map(|region| {
+        walls.loops.extend(centre.iter().flat_map(|region| {
             // `move` copies `depth` and `flow` (both `Copy`) into the closure.
             std::iter::once(&region.contour)
                 .chain(&region.holes)
@@ -124,14 +164,36 @@ pub fn generate_walls(area: &[ExPolygon], settings: &WallSettings) -> Walls {
                     flow,
                 })
         }));
+        // Neighbouring walls sit half of each one's spacing apart.
+        let more = depth + 1 < settings.loops;
+        let inner_half = half(settings.inner.spacing());
+        let step = Coord::from_units(half(flow.spacing()).units() + inner_half.units());
+        let next = if more {
+            inset(&centre, step)
+        } else {
+            Vec::new()
+        };
+        if thin.gap_fill && more {
+            // Gaps are what the next wall's bead (and everything inside
+            // it) leaves of the area inside this one: all of it, with no
+            // infill, if no wall fits. Usually the step loses nothing and
+            // there are none.
+            if !kept_everything(&centre, &next, step, thin.min_width) {
+                let inside = inset(&centre, half(flow.spacing()));
+                gaps.extend(uncovered(&inside, &grow(&next, inner_half), thin.min_width));
+            }
+        } else if next.is_empty() {
+            // Infill starts at the inner edge of the innermost bead.
+            walls.infill_area = inset(&centre, half(flow.spacing()));
+            break;
+        }
+        centre = next;
+        flow = settings.inner;
     }
-    // Infill starts at the inner edge of the innermost wall's bead.
-    let infill_area = if loops.is_empty() {
-        Vec::new()
-    } else {
-        inset(&centre, half(flow.spacing()))
-    };
-    Walls { loops, infill_area }
+    if !gaps.is_empty() {
+        walls.gap_fill = centre_lines(&gaps, limits(thin.min_gap_length));
+    }
+    walls
 }
 
 /// Generate the walls of every layer in parallel.
@@ -161,6 +223,92 @@ fn inset(regions: &[ExPolygon], distance: Coord) -> Vec<ExPolygon> {
         Coord::from_units(-distance.units()),
         OffsetJoin::Miter,
     )
+}
+
+/// Whether shrinking `regions` by `distance` into `shrunk` lost no part
+/// narrower than twice the distance, judged by loop count and area.
+///
+/// A loop that vanishes or splits in two changes the count. Otherwise,
+/// while nothing is lost, each loop's signed area shrinks to exactly
+/// `area - perimeter * distance + distance^2 * sum(tan(turn / 2))` over
+/// its corners' turning angles (the offset's mitred corners included). A
+/// shortfall of more than a square of `min_width` means something went;
+/// so may a corner too sharp to mitre, in which case the caller simply
+/// checks properly.
+fn kept_everything(
+    regions: &[ExPolygon],
+    shrunk: &[ExPolygon],
+    distance: Coord,
+    min_width: Coord,
+) -> bool {
+    let loops = |regions: &[ExPolygon]| {
+        regions
+            .iter()
+            .map(|region| 1 + region.holes.len())
+            .sum::<usize>()
+    };
+    if loops(regions) != loops(shrunk) {
+        return false;
+    }
+    let distance = distance.to_mm();
+    let expected: f64 = regions
+        .iter()
+        .flat_map(|region| std::iter::once(&region.contour).chain(&region.holes))
+        .map(|polygon| {
+            let points = polygon.points();
+            let count = points.len();
+            let corner_sum: f64 = (0..count)
+                .map(|index| {
+                    let [before, here, after] =
+                        [count + index - 1, index, index + 1].map(|at| points[at % count]);
+                    let incoming = (
+                        here.x.to_mm() - before.x.to_mm(),
+                        here.y.to_mm() - before.y.to_mm(),
+                    );
+                    let outgoing = (
+                        after.x.to_mm() - here.x.to_mm(),
+                        after.y.to_mm() - here.y.to_mm(),
+                    );
+                    // Half the signed turn from one edge to the next:
+                    // tan(turn / 2) = sin / (1 + cos) = cross / (|a||b| + dot).
+                    let cross = incoming.0 * outgoing.1 - incoming.1 * outgoing.0;
+                    let dot = incoming.0 * outgoing.0 + incoming.1 * outgoing.1;
+                    // |a||b| with one square root. A hairpin turn or a
+                    // repeated point divides by zero, which never matches
+                    // and so falls back to the full check.
+                    let lengths = ((incoming.0 * incoming.0 + incoming.1 * incoming.1)
+                        * (outgoing.0 * outgoing.0 + outgoing.1 * outgoing.1))
+                        .sqrt();
+                    cross / (lengths + dot)
+                })
+                .sum();
+            polygon.signed_area_mm2() - polygon.length_mm() * distance
+                + distance * distance * corner_sum
+        })
+        .sum();
+    let actual: f64 = shrunk.iter().map(ExPolygon::area_mm2).sum();
+    let width = min_width.to_mm();
+    // `NaN` compares false, so an undefined turn means "check properly".
+    (expected - actual).abs() <= width * width
+}
+
+/// What `cover`, which lies inside `regions`, leaves of them.
+///
+/// Subtracting two nearly equal outlines is slow, and usually leaves
+/// nothing but slivers. If the two areas differ by less than a square of
+/// `min_width`, nothing printable is left and the subtraction is skipped.
+fn uncovered(regions: &[ExPolygon], cover: &[ExPolygon], min_width: Coord) -> Vec<ExPolygon> {
+    let area = |regions: &[ExPolygon]| regions.iter().map(ExPolygon::area_mm2).sum::<f64>();
+    let width = min_width.to_mm();
+    if area(regions) - area(cover) <= width * width {
+        return Vec::new();
+    }
+    difference(regions, cover)
+}
+
+/// Grow regions by `distance`, keeping sharp corners.
+fn grow(regions: &[ExPolygon], distance: Coord) -> Vec<ExPolygon> {
+    offset(regions, distance, OffsetJoin::Miter)
 }
 
 /// Half of a length, rounded towards zero.
@@ -193,6 +341,7 @@ mod tests {
             loops,
             outer: Flow::new(mm(0.42), mm(0.2)).expect("valid"),
             inner: Flow::new(mm(0.45), mm(0.2)).expect("valid"),
+            thin: ThinSettings::default(),
         }
     }
 
@@ -274,6 +423,106 @@ mod tests {
         assert_eq!(walls[0].loops.len(), 1);
         assert_eq!(walls[1].loops.len(), 2);
         assert_eq!(walls[1], generate_walls(&layers[1], &settings(2)));
+    }
+
+    fn thin(thin_walls: bool, gap_fill: bool) -> ThinSettings {
+        ThinSettings {
+            thin_walls,
+            gap_fill,
+            min_width: mm(0.1),
+            min_gap_length: Coord::default(),
+        }
+    }
+
+    fn length(lines: &[VariableWidthLine]) -> f64 {
+        lines.iter().map(VariableWidthLine::length_mm).sum()
+    }
+
+    #[test]
+    fn thin_parts_get_a_line_of_their_own_width() {
+        // A 0.3 mm fin, too thin for the 0.42 mm outer wall, standing 5 mm
+        // off a square.
+        let corner = |x, y| Point2::from_mm(x, y).expect("in range");
+        let shape = union(&[
+            rectangle(10.0, 10.0)[0].contour.clone(),
+            Polygon::new(vec![
+                corner(4.85, 9.0),
+                corner(5.15, 9.0),
+                corner(5.15, 15.0),
+                corner(4.85, 15.0),
+            ]),
+        ]);
+        let mut with_thin = settings(2);
+        with_thin.thin = thin(true, false);
+
+        let plain = generate_walls(&shape, &settings(2));
+        let walls = generate_walls(&shape, &with_thin);
+
+        assert_eq!(plain.thin_walls, []);
+        assert_eq!(walls.loops, plain.loops);
+        // The fin's line runs from the outer wall's bead to 0.15 mm short
+        // of its tip.
+        assert!(
+            (length(&walls.thin_walls) - 4.85).abs() < 0.3,
+            "{}",
+            length(&walls.thin_walls)
+        );
+        for width in walls.thin_walls.iter().flat_map(|line| &line.widths) {
+            assert!(width.to_mm() <= 0.31, "{width:?}");
+        }
+    }
+
+    #[test]
+    fn gaps_too_narrow_for_the_next_wall_are_filled() {
+        // 1 mm leaves a 0.2 mm strip inside the outer wall: too narrow for
+        // an inner wall.
+        let strip = rectangle(1.0, 10.0);
+        let mut with_gaps = settings(3);
+        with_gaps.thin = thin(false, true);
+
+        let plain = generate_walls(&strip, &settings(3));
+        let walls = generate_walls(&strip, &with_gaps);
+
+        assert_eq!(plain.gap_fill, []);
+        assert_ne!(plain.infill_area, []);
+        // The gap is filled instead of left for infill.
+        assert_eq!(walls.infill_area, []);
+        assert_eq!(walls.gap_fill.len(), 1);
+        let line = &walls.gap_fill[0];
+        assert!((line.length_mm() - 9.0).abs() < 0.3, "{}", line.length_mm());
+        let gap = 1.0 - 0.42 - settings(3).outer.spacing().to_mm();
+        for width in &line.widths {
+            assert!((width.to_mm() - gap).abs() < 0.02, "{width:?}");
+        }
+    }
+
+    #[test]
+    fn area_tells_whether_shrinking_lost_anything() {
+        let square = rectangle(10.0, 10.0);
+        let mut holed = rectangle(10.0, 10.0);
+        let corner = |x, y| Point2::from_mm(x, y).expect("in range");
+        holed[0].holes.push(Polygon::new(vec![
+            corner(3.0, 3.0),
+            corner(3.0, 7.0),
+            corner(7.0, 7.0),
+            corner(7.0, 3.0),
+        ]));
+        let strip = rectangle(0.5, 10.0);
+        let check = |regions: &[ExPolygon], by: f64| {
+            kept_everything(regions, &inset(regions, mm(by)), mm(by), mm(0.1))
+        };
+
+        assert!(check(&square, 1.0));
+        assert!(check(&holed, 1.0));
+        // Shrinking a 0.5 mm strip by 0.3 mm loses all of it.
+        assert!(!check(&strip, 0.3));
+        // A square standing for what is left after losing a 1 mm bump.
+        assert!(!kept_everything(
+            &square,
+            &inset(&rectangle(10.0, 9.0), mm(1.0)),
+            mm(1.0),
+            mm(0.1)
+        ));
     }
 
     #[test]
