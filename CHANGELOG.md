@@ -8,6 +8,17 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Gyroid infill: the curves where each layer cuts the gyroid surface,
+  traced with marching squares on a grid fixed to the bed, with the period
+  that gives the density on average (period = 2.43 line pitches, from the
+  gyroid's surface area per volume). About 280 ms for 550 layers of a
+  4,000-point ring, against 165 ms for grid.
+- Concentric infill: loops stepping inwards from the outline, one pitch
+  apart.
+- `clip_polylines` in `layerforge-core`: the pieces of open lines inside
+  some regions.
+- `LayerPlace` (layer index and height) for patterns that change with
+  height.
 - Zig-zag infill (`InfillPattern::ZigZag`, `zig-zag` in project files):
   rectilinear lines joined end to end along the outline, where the two
   ends are on neighbouring scanlines with no other crossing between them
@@ -140,6 +151,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- `fill_lines` and `fill_surfaces` take a `LayerPlace` instead of a layer
+  index, and `generate_layer_infill` takes the layers.
 - Sparse infill leaves out parts narrower than a line, which held only
   stubs. On the Creality door hanger this removed a 0.2 mm strip along
   the walls; it costs one more offset per layer.

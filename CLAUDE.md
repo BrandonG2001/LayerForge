@@ -30,7 +30,8 @@ shared doc: https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt. Tick items there 
 - [x] Phase 2: modifier meshes and per-region setting overrides
 - [ ] Phase 3: classic perimeters (done) and Arachne variable-width perimeters
 - [ ] Phase 3: seam placement (aligned, nearest, rear, random done; scarf needs G-code)
-- [ ] Phase 3: infill patterns (rectilinear, grid, monotonic, zig-zag done), top and bottom solid
+- [ ] Phase 3: infill patterns (rectilinear, grid, monotonic, zig-zag, gyroid,
+      concentric done), top and bottom solid
       infill (done), ironing
 - [ ] Phase 3: gap fill and thin-wall detection, fuzzy skin
 - [x] Simplify slice outlines (Douglas-Peucker at the project's `resolution`)

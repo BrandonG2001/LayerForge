@@ -5,7 +5,7 @@ use std::f64::consts::TAU;
 use std::hint::black_box;
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
-use layerforge_core::{Coord, ExPolygon, LayerSurfaces, Point2, Polygon, union};
+use layerforge_core::{Coord, ExPolygon, LayerSurfaces, Point2, Polygon, fixed_layers, union};
 use layerforge_path::{
     Flow, InfillPattern, InfillSettings, SeamPosition, SeamSettings, SurfaceFill, WallSettings,
     generate_layer_infill, generate_layer_walls, generate_walls, place_layer_seams,
@@ -77,11 +77,18 @@ fn bench_paths(criterion: &mut Criterion) {
         flow: settings.inner,
         wall_overlap: 0.25,
     };
+    let heights = fixed_layers(mm(110.0), mm(0.2), mm(0.2)).expect("valid");
+    assert_eq!(heights.len(), LAYERS);
     for (name, sparse_pattern, solid) in [
         ("sparse_grid_infill_550_layers", InfillPattern::Grid, false),
         (
             "sparse_zig_zag_infill_550_layers",
             InfillPattern::ZigZag,
+            false,
+        ),
+        (
+            "sparse_gyroid_infill_550_layers",
+            InfillPattern::Gyroid,
             false,
         ),
         ("solid_infill_550_layers", InfillPattern::Grid, true),
@@ -106,9 +113,12 @@ fn bench_paths(criterion: &mut Criterion) {
             })
             .collect();
         // Timing infill that silently came out empty would be meaningless.
-        assert_ne!(generate_layer_infill(&walls, &surfaces, &fills)[0], []);
+        assert_ne!(
+            generate_layer_infill(&walls, &surfaces, &fills, &heights)[0],
+            []
+        );
         group.bench_function(name, |bencher| {
-            bencher.iter(|| generate_layer_infill(black_box(&walls), &surfaces, &fills));
+            bencher.iter(|| generate_layer_infill(black_box(&walls), &surfaces, &fills, &heights));
         });
     }
     group.finish();

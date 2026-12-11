@@ -145,7 +145,7 @@ pub fn slice_model(model: &Model, args: &SliceArgs) -> Result<Vec<ObjectSlices>>
                         .collect::<Result<Vec<_>>>()
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let infill = generate_layer_infill(&walls, &surfaces, &fills);
+            let infill = generate_layer_infill(&walls, &surfaces, &fills, &layers);
             let mut notes: Vec<String> = region_settings
                 .iter()
                 .flat_map(unsupported_patterns)
@@ -955,7 +955,7 @@ mod tests {
         };
         for (key, value) in [
             ("sparse_infill_density", "0%"),
-            ("sparse_infill_pattern", "gyroid"),
+            ("sparse_infill_pattern", "honeycomb"),
         ] {
             model
                 .settings
@@ -974,7 +974,7 @@ mod tests {
                 .all(|line| line.role != InfillRole::Sparse)
         );
         assert!(describe_slices(&slices).contains(
-            "Note: sparse_infill_pattern \"gyroid\" is not supported yet; using rectilinear"
+            "Note: sparse_infill_pattern \"honeycomb\" is not supported yet; using rectilinear"
         ));
     }
 
