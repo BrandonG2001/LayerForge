@@ -42,6 +42,7 @@ shared doc: https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt. Tick items there 
 - [x] Phase 5: path ordering (nearest neighbour then 2-opt), streaming G-code writer,
       per-feature speeds
 - [x] Phase 5: retraction, wipe, z-hop
+- [x] Phase 5: Klipper and Marlin flavours, start/end/layer-change templates, temperatures
 - [ ] Phase 5: avoid crossing perimeters; acceleration and pressure advance; cooling;
-      flavours and start/end templates; arcs; time estimate; thumbnails
+      arcs; time estimate; thumbnails
 - [x] Simplify slice outlines (Douglas-Peucker at the project's `resolution`)
