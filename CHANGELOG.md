@@ -28,6 +28,9 @@ All notable changes to this project are documented here. The format follows
     checked with naga.
   - The window and the executable carry the LayerForge icon, and the
     Linux desktop entry starts `layerforge-gui`.
+- Benchmarks build with line tables only instead of full debug info, so
+  their fat-LTO link fits in CI runners' memory with the GUI's
+  dependencies.
 - `Settings::bed_bounds` and `DEFAULT_BED` in `layerforge-core` read the
   bed from `printable_area`, for the prime tower and the 3D view alike;
   `Aabb::union` is public.

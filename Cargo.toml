@@ -56,7 +56,9 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 
-# Benchmarks build with release settings plus debug info for profilers.
+# Benchmarks build with release settings plus line tables for profilers.
+# Full debug info for the GUI's dependencies (wgpu, naga, winit) makes the
+# fat-LTO link run CI runners out of memory.
 [profile.bench]
-debug = true
+debug = "line-tables-only"
 strip = "none"
