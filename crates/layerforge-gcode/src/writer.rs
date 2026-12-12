@@ -122,7 +122,7 @@ impl PerFeature {
             Feature::OuterWall => self.outer_wall,
             Feature::InnerWall => self.inner_wall,
             Feature::GapFill => self.gap_fill,
-            Feature::Sparse => self.sparse,
+            Feature::Sparse | Feature::PrimeTower => self.sparse,
             Feature::InternalSolid | Feature::Bottom => self.internal_solid,
             Feature::Top => self.top,
             Feature::Bridge => self.bridge,
@@ -247,6 +247,9 @@ pub struct GcodeSettings {
     pub overhang_speeds: Option<[f64; 4]>,
     /// How fast the sloped parts of scarf seams print.
     pub scarf_speed: ScarfSpeed,
+    /// The fastest the prime tower prints, in mm/s; otherwise it prints
+    /// like sparse infill.
+    pub purge_speed: f64,
     /// Retraction, wipe and lift between lines.
     pub retraction: RetractionSettings,
     /// The part-cooling fan and slowing down quick layers.
@@ -274,6 +277,7 @@ impl Default for GcodeSettings {
             slow_down_layers: 0,
             overhang_speeds: None,
             scarf_speed: ScarfSpeed::default(),
+            purge_speed: 90.0,
             retraction: RetractionSettings::default(),
             cooling: CoolingSettings::default(),
             flavor: Flavor::default(),
@@ -319,9 +323,13 @@ impl GcodeSettings {
 
     /// The speed `line` prints at on layer `number` (from 0) in mm/s: its
     /// feature's, or for an overhanging wall the speed of the quarter of
-    /// its width hanging out, when [`Self::overhang_speeds`] gives one.
+    /// its width hanging out, when [`Self::overhang_speeds`] gives one;
+    /// the prime tower no faster than [`Self::purge_speed`].
     pub(crate) fn line_speed(&self, line: &Extrusion, number: usize) -> f64 {
         let speed = self.print_speed(line.feature, number);
+        if line.feature == Feature::PrimeTower {
+            return speed.min(self.purge_speed);
+        }
         match (line.overhang, self.overhang_speeds) {
             (Some(share), Some(speeds)) => {
                 // `share` is the least hanging out, so a quarter's own
@@ -623,7 +631,7 @@ fn short_number(value: f64) -> String {
 /// Area of a bead's cross-section in mm^2: a rectangle with half-round
 /// ends, like [`layerforge_path::Flow::cross_section_mm2`], or an ellipse
 /// for a bead narrower than it is tall.
-fn bead_area(width: f64, height: f64) -> f64 {
+pub(crate) fn bead_area(width: f64, height: f64) -> f64 {
     if width >= height {
         (width - height) * height + PI * height * height / 4.0
     } else {

@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
+use super::tower::add_prime_tower;
 use super::{DEFAULT_RESOLUTION, ObjectSlices, SlicedPlate, line_width, number};
 use anyhow::Result;
 use layerforge_core::{
@@ -132,7 +133,7 @@ pub fn write_plate_gcode(
                 .min()
         })
         .unwrap_or(0);
-    let layers: Vec<PlannedLayer> = levels
+    let mut layers: Vec<PlannedLayer> = levels
         .into_iter()
         .map(|(top, level)| {
             let extrusions = plan_layer(&level.content, at, filament);
@@ -155,6 +156,7 @@ pub fn write_plate_gcode(
             }
         })
         .collect();
+    add_prime_tower(settings, plate, &mut layers)?;
     let initial_filament = layers
         .iter()
         .find_map(|layer| layer.extrusions.first())
@@ -501,6 +503,7 @@ fn gcode_settings(
         slow_down_layers: number(settings, "slow_down_layers").unwrap_or(defaults.slow_down_layers),
         overhang_speeds: overhang_speeds(settings),
         scarf_speed: scarf_speed(settings),
+        purge_speed: read("wipe_tower_max_purge_speed", defaults.purge_speed),
         speeds: PerFeature {
             outer_wall: read("outer_wall_speed", speed.outer_wall),
             inner_wall: read("inner_wall_speed", speed.inner_wall),
