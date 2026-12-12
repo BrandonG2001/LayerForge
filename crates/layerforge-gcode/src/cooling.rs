@@ -32,6 +32,9 @@ pub struct CoolingSettings {
     /// Fan speed while printing walls over unsupported area, if they get
     /// their own.
     pub overhang_fan_speed: Option<f64>,
+    /// Least share of a wall's width hanging out, from 0 to 1, for the
+    /// overhang fan to come on.
+    pub overhang_fan_threshold: f64,
     /// Fan speed while printing support interfaces, if they get their
     /// own.
     pub support_interface_fan_speed: Option<f64>,
@@ -61,6 +64,7 @@ impl Default for CoolingSettings {
             full_fan_layer: 0,
             bridge_fan_speed: Some(100.0),
             overhang_fan_speed: Some(100.0),
+            overhang_fan_threshold: 0.25,
             support_interface_fan_speed: None,
             slow_down: true,
             slow_down_layer_time: 5.0,
@@ -87,7 +91,7 @@ impl CoolingSettings {
         &self,
         number: usize,
         lines: &[Extrusion],
-        speed: impl Fn(Feature) -> f64,
+        speed: impl Fn(&Extrusion) -> f64,
         travel_speed: f64,
     ) -> LayerCooling {
         let (mut printing, mut fixed, mut travel) = (0.0, 0.0, 0.0);
@@ -96,7 +100,7 @@ impl CoolingSettings {
             if let Some(end) = at {
                 travel += length(end, line.start());
             }
-            let time = line_length(line) / speed(line.feature);
+            let time = line_length(line) / speed(line);
             if self.keep_outer_wall_speed && line.feature == Feature::OuterWall {
                 fixed += time;
             } else {
@@ -149,7 +153,12 @@ impl CoolingSettings {
         if number < self.fan_off_layers {
             return layer_fan;
         }
-        if line.overhang {
+        // Shares come from the thresholds themselves, so a hair under
+        // still counts.
+        let hangs_out = line
+            .overhang
+            .is_some_and(|share| share >= self.overhang_fan_threshold - 1e-9);
+        if hangs_out {
             return self.overhang_fan_speed.unwrap_or(layer_fan);
         }
         match line.feature {
@@ -189,7 +198,7 @@ mod tests {
             lowered: Vec::new(),
             feature,
             flow_ratio: 1.0,
-            overhang: false,
+            overhang: None,
         }
     }
 
@@ -202,7 +211,7 @@ mod tests {
         let cooling = settings.layer(
             5,
             &lines,
-            |feature| SPEEDS.of(feature, false),
+            |line| SPEEDS.of(line.feature, false),
             SPEEDS.travel,
         );
 
@@ -225,7 +234,7 @@ mod tests {
         let cooling = settings.layer(
             5,
             &lines,
-            |feature| SPEEDS.of(feature, false),
+            |line| SPEEDS.of(line.feature, false),
             SPEEDS.travel,
         );
 
@@ -273,7 +282,7 @@ mod tests {
         };
         let bridge = line(1.0, Feature::Bridge);
         let overhang = Extrusion {
-            overhang: true,
+            overhang: Some(0.5),
             ..line(1.0, Feature::OuterWall)
         };
 

@@ -2127,6 +2127,31 @@ mod tests {
         assert!(!most.contains(";TYPE:Overhang wall"));
     }
 
+    #[test]
+    fn overhanging_walls_slow_down_by_the_quarter_hanging_out() {
+        let model = upside_down_tetrahedron(&[
+            ("enable_support", "0"),
+            ("enable_overhang_speed", "1"),
+            ("overhang_1_4_speed", "0"),
+            ("overhang_2_4_speed", "11"),
+            ("overhang_3_4_speed", "13"),
+            ("overhang_4_4_speed", "17"),
+            // The tiny part's layers would otherwise slow everything down.
+            ("slow_down_for_layer_cooling", "0"),
+        ]);
+        let slices = slice_model(&model, &args()).expect("valid");
+        let mut out = Vec::new();
+
+        write_plate_gcode(&slices, &model, &mut out).expect("writes");
+
+        // The outer wall's centre sits about 0.07 mm inside the layer
+        // below, so about a third of its 0.42 mm hangs out: the second
+        // quarter's speed.
+        let text = String::from_utf8(out).expect("ASCII");
+        assert!(text.contains(" F660\n"), "{text}");
+        assert!(!text.contains(" F1020\n"));
+    }
+
     /// The 6 mm tetrahedron flipped point down: its sloping face leans
     /// 54.7 degrees from horizontal. Supports are on, with `settings`.
     fn upside_down_tetrahedron(settings: &[(&str, &str)]) -> Model {
