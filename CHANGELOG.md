@@ -8,6 +8,16 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Flushing into the print (`Purges::absorb`, `FlushInto`,
+  `ObjectLayer::flush_into`, `Extrusion::flushable`): with the prime
+  tower on, an object's `flush_into_infill` (its sparse infill),
+  `flush_into_objects` (all of it) and `flush_into_support` (its support
+  body) lines take purges. After each change, those of the new
+  filament's stretch of the layer print first in the new filament, and
+  for a layer's first change so may support printed before it, until
+  they hold the change's flush volume; the tower purges only the rest,
+  and is left out when nothing is. `flush_into_skeleton` and
+  `flush_into_solid_skeleton` are noted as not supported yet.
 - Prime tower (`enable_prime_tower`):
   - **Purging:** after each filament change the new filament purges its
     flush volume on the tower (`PrimeTower`, `FlushVolumes`): the

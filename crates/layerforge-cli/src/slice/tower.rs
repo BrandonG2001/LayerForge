@@ -3,7 +3,7 @@
 
 use anyhow::{Result, bail};
 use layerforge_core::{Coord, Point2, SettingValue, Settings};
-use layerforge_gcode::{FlushVolumes, PlannedLayer, PrimeTower};
+use layerforge_gcode::{FlushVolumes, PlannedLayer, PrimeTower, Purges};
 
 use super::{SlicedPlate, line_width, number};
 
@@ -23,8 +23,11 @@ const DEFAULT_BED: [f64; 4] = [0.0, 0.0, 220.0, 220.0];
 /// Add a prime tower to the planned layers when `enable_prime_tower` is
 /// on and some layer changes filament: `prime_tower_width` wide with a
 /// `prime_tower_brim_width` brim, purging the `flush_volumes_matrix`
-/// (times `flush_multiplier`) after each change, at `wipe_tower_x` and
-/// `wipe_tower_y`, or when both are 0, where [`tower_corner`] finds room.
+/// (times `flush_multiplier`) after each change, less what the objects'
+/// `flush_into_infill`, `flush_into_objects` and `flush_into_support`
+/// lines take, at `wipe_tower_x` and `wipe_tower_y`, or when both are 0,
+/// where [`tower_corner`] finds room. With nothing left to purge there is
+/// no tower.
 ///
 /// # Errors
 ///
@@ -49,11 +52,13 @@ pub(super) fn add_prime_tower(
             number(settings, "prime_tower_brim_width").unwrap_or(DEFAULT_TOWER_BRIM),
         )?,
     };
-    let Some(depth) = tower.depth(layers, &flush) else {
+    let mut purges = Purges::new(layers, &flush);
+    purges.absorb(layers);
+    let Some(depth) = tower.depth(layers, &purges) else {
         return Ok(());
     };
     tower.corner = tower_corner(settings, plate, &tower, depth)?;
-    tower.add_to(layers, depth, &flush);
+    tower.add_to(layers, depth, &purges);
     Ok(())
 }
 
