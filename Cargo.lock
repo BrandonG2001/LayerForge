@@ -1962,9 +1962,8 @@ dependencies = [
  "anyhow",
  "clap",
  "layerforge-core",
- "layerforge-gcode",
  "layerforge-io",
- "layerforge-path",
+ "layerforge-slicer",
  "winresource",
 ]
 
@@ -2006,7 +2005,9 @@ dependencies = [
  "egui_kittest",
  "glam",
  "layerforge-core",
+ "layerforge-gcode",
  "layerforge-io",
+ "layerforge-slicer",
  "naga",
  "rayon",
  "rfd",
@@ -2037,6 +2038,16 @@ dependencies = [
  "layerforge-core",
  "rayon",
  "spade",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "layerforge-slicer"
+version = "0.1.0"
+dependencies = [
+ "layerforge-core",
+ "layerforge-gcode",
+ "layerforge-path",
  "thiserror 2.0.21",
 ]
 

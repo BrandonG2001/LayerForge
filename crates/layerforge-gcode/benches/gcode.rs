@@ -14,7 +14,8 @@ use layerforge_core::{Coord, ExPolygon, Point2, Polygon, TriangleMesh};
 use layerforge_gcode::{
     DetourLimit, Feature, Filament, FlushInto, FlushVolumes, GcodeSettings, LayerContent,
     ObjectLayer, OverhangBand, Piece, PlannedLayer, PrimeTower, Purges, RetractionSettings,
-    ThumbnailFormat, WallOrder, order_pieces, plan_layer, render_thumbnail, write_gcode,
+    ThumbnailFormat, WallOrder, order_pieces, plan_layer, read_toolpaths, render_thumbnail,
+    write_gcode,
 };
 use layerforge_path::{ExtrusionPath, Flow, InfillRole, WallLoop, Walls};
 use rayon::prelude::*;
@@ -265,6 +266,12 @@ fn bench_gcode(criterion: &mut Criterion) {
         bencher.iter(|| plan_all(&overhanging));
     });
     bench_writes(&mut group, &layers);
+    let mut written = Vec::new();
+    write_gcode(&mut written, &layers, &GcodeSettings::default()).expect("writes to memory");
+    let text = String::from_utf8(written).expect("G-code is text");
+    group.bench_function("read_back_300_layers", |bencher| {
+        bencher.iter(|| read_toolpaths(black_box(&text), 1.75));
+    });
     let mesh = surface();
     group.bench_function("thumbnail_300px_80k_triangles", |bencher| {
         bencher.iter(|| {

@@ -32,7 +32,9 @@ eframe = { version = "0.38", default-features = false, features = [
 ] }
 glam = { version = "0.34", features = ["bytemuck"] }
 layerforge-core.workspace = true
+layerforge-gcode.workspace = true
 layerforge-io.workspace = true
+layerforge-slicer.workspace = true
 rayon.workspace = true
 # Native open dialogs; on Linux through the desktop portal, with no GTK.
 rfd = "0.18"

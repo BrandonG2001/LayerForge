@@ -8,6 +8,7 @@ use eframe::wgpu;
 use eframe::wgpu::util::DeviceExt;
 use layerforge_core::glam::{Mat4, Vec3};
 
+use crate::preview::PathInstance;
 use crate::scene::{LineVertex, MeshVertex};
 use crate::theme::Theme;
 
@@ -24,6 +25,8 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const NO_SELECTION: u32 = u32::MAX;
 /// Printed parts, linear RGB: a light blue gray.
 const PART_COLOUR: [f32; 4] = [0.45, 0.55, 0.68, 1.0];
+/// Vertices of one move's tube: four faces of two triangles.
+const PATH_VERTICES: u32 = 24;
 /// The selected object, linear RGB: orange.
 const SELECTED_COLOUR: [f32; 4] = [0.95, 0.42, 0.08, 1.0];
 
@@ -58,11 +61,23 @@ pub struct FrameView {
     pub moving: Mat4,
     /// The interface theme, for the background and grid colours.
     pub theme: Theme,
+    /// In the layer preview, the printed moves to draw as the first and
+    /// one past the last instance, drawn in place of the model; `None`
+    /// draws the model.
+    pub paths: Option<(u32, u32)>,
 }
 
 /// A vertex buffer and how many vertices it holds.
 struct VertexBuffer {
     buffer: wgpu::Buffer,
+    count: u32,
+}
+
+/// The layer preview's moves: their shapes and colours, one each per
+/// instance.
+struct PathBuffers {
+    shapes: wgpu::Buffer,
+    colours: wgpu::Buffer,
     count: u32,
 }
 
@@ -81,10 +96,12 @@ pub struct SceneRenderer {
     render_state: RenderState,
     mesh_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
+    path_pipeline: wgpu::RenderPipeline,
     uniforms: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     mesh: Option<VertexBuffer>,
     bed: Option<VertexBuffer>,
+    paths: Option<PathBuffers>,
     target: Option<Target>,
 }
 
@@ -144,22 +161,42 @@ impl SceneRenderer {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &wgpu::vertex_attr_array![0 => Float32x3],
         };
-        let pipeline = |name, layout_of_vertices, topology| {
-            pipeline(
-                device,
-                &layout,
-                &module,
-                (name, layout_of_vertices, topology),
-            )
+        // One step per instance: every vertex of a move's tube reads the
+        // same shape and colour.
+        let path_shape_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<PathInstance>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![
+                0 => Float32x3, 1 => Float32, 2 => Float32x3, 3 => Float32
+            ],
+        };
+        let path_colour_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<[u8; 4]>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![4 => Unorm8x4],
+        };
+        let triangles = wgpu::PrimitiveTopology::TriangleList;
+        let pipeline = |name, layouts: &[Option<wgpu::VertexBufferLayout<'_>>], topology| {
+            pipeline(device, &layout, &module, (name, layouts, topology))
         };
         Self {
-            mesh_pipeline: pipeline("mesh", mesh_layout, wgpu::PrimitiveTopology::TriangleList),
-            line_pipeline: pipeline("line", line_layout, wgpu::PrimitiveTopology::LineList),
+            mesh_pipeline: pipeline("mesh", &[Some(mesh_layout)], triangles),
+            line_pipeline: pipeline(
+                "line",
+                &[Some(line_layout)],
+                wgpu::PrimitiveTopology::LineList,
+            ),
+            path_pipeline: pipeline(
+                "path",
+                &[Some(path_shape_layout), Some(path_colour_layout)],
+                triangles,
+            ),
             render_state: render_state.clone(),
             uniforms,
             bind_group,
             mesh: None,
             bed: None,
+            paths: None,
             target: None,
         }
     }
@@ -180,6 +217,44 @@ impl SceneRenderer {
     /// * `vertices` - Two per line, from `scene::bed_lines`.
     pub fn set_bed(&mut self, vertices: &[LineVertex]) {
         self.bed = self.vertex_buffer("bed", vertices);
+    }
+
+    /// Replace the layer preview's moves.
+    ///
+    /// # Arguments
+    ///
+    /// * `shapes` - One per move, from `preview::path_instances`.
+    /// * `colours` - One per move, from `Preview::colours`.
+    pub fn set_paths(&mut self, shapes: &[PathInstance], colours: &[[u8; 4]]) {
+        self.paths = self
+            .vertex_buffer("path shapes", shapes)
+            .zip(self.vertex_buffer("path colours", colours))
+            .map(|(shapes, colours)| PathBuffers {
+                count: shapes.count.min(colours.count),
+                shapes: shapes.buffer,
+                colours: colours.buffer,
+            });
+    }
+
+    /// Recolour the layer preview's moves in place.
+    ///
+    /// # Arguments
+    ///
+    /// * `colours` - One per move, as many as [`SceneRenderer::set_paths`]
+    ///   was given; other counts are ignored.
+    pub fn set_path_colours(&mut self, colours: &[[u8; 4]]) {
+        if let Some(paths) = &self.paths
+            && u32::try_from(colours.len()) == Ok(paths.count)
+        {
+            self.render_state
+                .queue
+                .write_buffer(&paths.colours, 0, bytemuck::cast_slice(colours));
+        }
+    }
+
+    /// Forget the layer preview's moves.
+    pub fn clear_paths(&mut self) {
+        self.paths = None;
     }
 
     /// Draw a frame and hand back the texture egui shows it with.
@@ -232,15 +307,26 @@ impl SceneRenderer {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, &self.bind_group, &[]);
+            let mesh = if view.paths.is_some() {
+                None
+            } else {
+                self.mesh.as_ref()
+            };
             for (pipeline, buffer) in [
-                (&self.line_pipeline, &self.bed),
-                (&self.mesh_pipeline, &self.mesh),
+                (&self.line_pipeline, self.bed.as_ref()),
+                (&self.mesh_pipeline, mesh),
             ] {
                 if let Some(buffer) = buffer {
                     pass.set_pipeline(pipeline);
                     pass.set_vertex_buffer(0, buffer.buffer.slice(..));
                     pass.draw(0..buffer.count, 0..1);
                 }
+            }
+            if let (Some((first, end)), Some(paths)) = (view.paths, &self.paths) {
+                pass.set_pipeline(&self.path_pipeline);
+                pass.set_vertex_buffer(0, paths.shapes.slice(..));
+                pass.set_vertex_buffer(1, paths.colours.slice(..));
+                pass.draw(0..PATH_VERTICES, first..end.min(paths.count));
             }
         }
         queue.submit([encoder.finish()]);
@@ -341,7 +427,11 @@ fn pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     module: &wgpu::ShaderModule,
-    (name, vertices, topology): (&str, wgpu::VertexBufferLayout<'_>, wgpu::PrimitiveTopology),
+    (name, buffers, topology): (
+        &str,
+        &[Option<wgpu::VertexBufferLayout<'_>>],
+        wgpu::PrimitiveTopology,
+    ),
 ) -> wgpu::RenderPipeline {
     let (vertex_entry, fragment_entry) = (format!("vs_{name}"), format!("fs_{name}"));
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -351,7 +441,7 @@ fn pipeline(
             module,
             entry_point: Some(&vertex_entry),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[Some(vertices)],
+            buffers,
         },
         primitive: wgpu::PrimitiveState {
             topology,
@@ -438,7 +528,9 @@ mod tests {
             .iter()
             .map(|entry| entry.name.as_str())
             .collect();
-        for name in ["vs_mesh", "fs_mesh", "vs_line", "fs_line"] {
+        for name in [
+            "vs_mesh", "fs_mesh", "vs_line", "fs_line", "vs_path", "fs_path",
+        ] {
             assert!(entry_points.contains(&name), "{name} missing");
         }
     }
@@ -452,6 +544,7 @@ mod tests {
             selected: None,
             moving: Mat4::IDENTITY,
             theme: Theme::Light,
+            paths: None,
         };
 
         assert_eq!(uniforms(&view).selected, NO_SELECTION);

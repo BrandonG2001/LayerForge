@@ -670,3 +670,88 @@ fn the_settings_panel_switches_views_searches_and_undoes_an_edit() {
     harness.run();
     assert_eq!(enabled(&harness), None);
 }
+
+/// Step the window until the plate has been sliced.
+fn wait_for_slice(harness: &mut Harness<'static, LayerForgeApp>) {
+    // One frame takes in the queued input that starts slicing.
+    harness.step();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while harness.state().is_slicing() {
+        assert!(Instant::now() < deadline, "slicing took too long");
+        harness.step();
+    }
+    harness.run();
+}
+
+#[test]
+fn slicing_shows_the_layer_preview_to_step_through_and_export() {
+    use egui::accesskit::Role;
+    use layerforge_gui::app::Mode;
+    use layerforge_gui::preview::{ColourScheme, Preview};
+
+    let file = TemporaryFile::new("layerforge-gui-ui-preview.stl", &cube_stl());
+    let mut harness = with_cube(&file);
+
+    harness.key_press_modifiers(Modifiers::COMMAND, egui::Key::R);
+    wait_for_slice(&mut harness);
+
+    assert_eq!(harness.state().mode(), Mode::Preview);
+    assert!(
+        harness
+            .state()
+            .status()
+            .starts_with("Sliced Plate 1: 100 layers")
+    );
+    let preview = harness.state().preview().expect("the plate was sliced");
+    // The 20 mm cube in 0.2 mm layers, all of it shown.
+    assert_eq!(preview.layer_count(), 100);
+    assert_eq!(preview.layer(), 99);
+    let all = preview.visible();
+    assert_eq!(all.end as usize, preview.sliced().toolpaths.moves.len());
+    harness.get_by_role_and_label(Role::CheckBox, "Outer wall");
+
+    // Down a layer, then back one move on it.
+    harness.key_press(egui::Key::ArrowDown);
+    harness.key_press(egui::Key::ArrowLeft);
+    harness.run();
+    let preview = harness.state().preview().expect("still sliced");
+    assert_eq!(preview.layer(), 98);
+    assert_eq!(preview.step(), preview.steps() - 1);
+    let line = preview.current_line().expect("a move is shown").to_owned();
+    assert!(line.starts_with("G1 "), "{line}");
+    harness.get_by_label(&line);
+
+    harness
+        .get_by_role_and_label(Role::ComboBox, "Colour by")
+        .click();
+    harness.run();
+    // The settings panel has a Speed group too; the open list is drawn last.
+    harness
+        .get_all_by_label("Speed")
+        .last()
+        .expect("the list offers Speed")
+        .click();
+    harness.run();
+    assert_eq!(
+        harness.state().preview().map(Preview::scheme),
+        Some(ColourScheme::Speed)
+    );
+
+    let gcode = std::env::temp_dir().join("layerforge-gui-ui-preview.gcode");
+    harness
+        .state_mut()
+        .export_gcode(&gcode)
+        .expect("the G-code saves");
+    let saved = std::fs::read_to_string(&gcode).expect("the G-code reads back");
+    std::fs::remove_file(&gcode).expect("temporary file is removable");
+    assert!(saved.contains(";LAYER_CHANGE"));
+
+    // Back in Prepare, moving the cube leaves the preview out of date.
+    harness.get_by_label("Prepare").click();
+    harness.run();
+    let grab = Vec3::new(110.0, 110.0, 20.0);
+    drag(&mut harness, grab, grab + Vec3::new(20.0, 0.0, 0.0));
+    harness.get_by_label("Preview").click();
+    harness.run();
+    harness.get_by_label_contains("slice it again");
+}

@@ -55,6 +55,24 @@ pub enum Feature {
 }
 
 impl Feature {
+    /// Every feature, in the order a layer usually prints them.
+    pub const ALL: [Self; 14] = [
+        Self::Skirt,
+        Self::Brim,
+        Self::PrimeTower,
+        Self::Support,
+        Self::SupportInterface,
+        Self::OuterWall,
+        Self::InnerWall,
+        Self::GapFill,
+        Self::Sparse,
+        Self::InternalSolid,
+        Self::Bottom,
+        Self::Top,
+        Self::Bridge,
+        Self::Ironing,
+    ];
+
     /// The name G-code viewers know the feature by, as slicers write it
     /// after `;TYPE:`.
     ///

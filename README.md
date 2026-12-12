@@ -44,6 +44,12 @@ To arrange the plate:
 - Ctrl+Z undoes a change (setting edits included); Ctrl+Y or Ctrl+Shift+Z redoes it.
 - File > Save as writes the arranged plate as a 3MF project or an STL mesh.
 
+To preview a print:
+- Slice plate (Ctrl+R) slices the active plate in the background and opens the Preview tab.
+- The layer slider on the right, or the Up and Down keys, picks the top layer shown. The Move slider at the bottom, or Left and Right, steps the nozzle through that layer's moves, and the G-code line it has reached shows under the slider.
+- The legend colours the lines by feature, speed, flow or line width. Its checkboxes hide features, and "This layer only" leaves out the layers below.
+- File > Export G-code saves the sliced plate. If the plate changes after slicing, the legend says to slice it again.
+
 The 3D view draws with wgpu: Direct3D 12 or Vulkan on Windows, Vulkan or OpenGL on Linux. Linux file dialogs go through the desktop portal (`xdg-desktop-portal`), with no GTK needed.
 
 On Windows the build embeds `assets/icon.ico` into `layerforge.exe` and `layerforge-gui.exe`. That needs the Windows SDK resource compiler (`rc.exe`), which comes with the Visual Studio Build Tools.
@@ -65,11 +71,12 @@ cargo doc --workspace --no-deps --open                   # API docs
 | `crates/layerforge-core` | Triangle meshes, transforms, mesh checks, repair, plane cut, fixed-point coordinates, polygon clipping and slicing |
 | `crates/layerforge-io` | Model import (STL, OBJ, 3MF, STEP) and export (STL, 3MF). STEP support is the default `step` feature; build with `--no-default-features` to leave out its CAD kernel |
 | `crates/layerforge-path` | Extrusion paths: line flows, walls (classic and Arachne), seams, infill, ironing, normal and tree supports, rafts, brims and skirts |
-| `crates/layerforge-gcode` | Toolpath ordering (nearest neighbour then 2-opt) and the streaming G-code writer |
+| `crates/layerforge-gcode` | Toolpath ordering (nearest neighbour then 2-opt), the streaming G-code writer, and reading G-code back for the preview |
+| `crates/layerforge-slicer` | Slices a model into layers, toolpaths and G-code from its settings; the command line and the window both use it |
 | `crates/layerforge-cli` | The `layerforge` executable |
 | `crates/layerforge-gui` | The `layerforge-gui` desktop window (egui, with a wgpu 3D view) |
 
-Slicing lives in `layerforge-core`. New crates (`profiles`, `connect`) are added when their roadmap phase starts.
+Geometric slicing lives in `layerforge-core`; `layerforge-slicer` drives the whole pipeline. New crates (`profiles`, `connect`) are added when their roadmap phase starts.
 
 ## Clean-room policy
 

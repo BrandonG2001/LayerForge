@@ -1,16 +1,18 @@
 //! `layerforge` command-line entry point.
 
-mod slice;
-
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use layerforge_core::glam::Vec3;
 use layerforge_core::{
     Model, ModelObject, ObjectPart, PartKind, Plate, RepairReport, TriangleMesh,
+};
+use layerforge_slicer::{
+    SliceOptions, SlicedPlate, describe_slices, gcode_notes, layer_svg, slice_model,
+    write_plate_gcode,
 };
 
 /// LayerForge 3D print slicer.
@@ -49,7 +51,48 @@ enum Command {
     },
     /// Slice every object into layers, summarise them and optionally draw
     /// one layer as SVG.
-    Slice(slice::SliceArgs),
+    Slice(SliceArgs),
+}
+
+/// Options of `layerforge slice`. Doc comments become `--help` text.
+#[derive(Debug, Args)]
+struct SliceArgs {
+    /// Model file to slice (.stl, .obj, .3mf or .step).
+    input: PathBuf,
+    /// Layer height in mm [default: the project's, else 0.2].
+    #[arg(long)]
+    layer_height: Option<f64>,
+    /// First layer height in mm [default: the project's, else the layer height].
+    #[arg(long)]
+    first_layer_height: Option<f64>,
+    /// Use adaptive layer heights, keeping the stair-step on sloped surfaces
+    /// under this many mm (for example 0.05). Layers stay within the
+    /// project's minimum and maximum layer heights, else 0.08 to 0.32 mm.
+    #[arg(long)]
+    adaptive: Option<f64>,
+    /// Draw one layer of every object to this SVG file.
+    #[arg(long)]
+    svg: Option<PathBuf>,
+    /// Height in mm of the layer to draw [default: half the tallest object].
+    #[arg(long, requires = "svg")]
+    svg_z: Option<f64>,
+    /// Write G-code for the whole plate to this file.
+    #[arg(long)]
+    gcode: Option<PathBuf>,
+    /// Slice this plate of a project, counting from 1 [default: the first].
+    #[arg(long, default_value_t = 1)]
+    plate: usize,
+}
+
+impl SliceArgs {
+    /// The layer heights asked for, as the slicer takes them.
+    fn options(&self) -> SliceOptions {
+        SliceOptions {
+            layer_height: self.layer_height,
+            first_layer_height: self.first_layer_height,
+            adaptive: self.adaptive,
+        }
+    }
 }
 
 /// Parse the command line and run the chosen subcommand.
@@ -84,12 +127,12 @@ fn main() -> Result<()> {
             let mut model = plate_model(load(&args.input)?, args.plate)?;
             // What the settings panel shows for anything left unset.
             model.settings = layerforge_core::catalogue::with_defaults(&model.settings);
-            let slices = slice::slice_model(&model, &args)?;
+            let slices = slice_model(&model, &args.options())?;
             if let Some(path) = &args.svg {
-                fs::write(path, slice::layer_svg(&slices, args.svg_z)?)
+                fs::write(path, layer_svg(&slices, args.svg_z)?)
                     .with_context(|| format!("could not write {}", path.display()))?;
             }
-            let mut report = slice::describe_slices(&slices);
+            let mut report = describe_slices(&slices);
             if let Some(path) = &args.gcode {
                 report.push_str(&write_gcode(&slices, &model, path)?);
             }
@@ -102,10 +145,10 @@ fn main() -> Result<()> {
 
 /// Write a sliced plate's G-code to `path` and describe it: totals, then
 /// a note for each setting not followed.
-fn write_gcode(slices: &slice::SlicedPlate, model: &Model, path: &Path) -> Result<String> {
+fn write_gcode(slices: &SlicedPlate, model: &Model, path: &Path) -> Result<String> {
     let file =
         fs::File::create(path).with_context(|| format!("could not create {}", path.display()))?;
-    let summary = slice::write_plate_gcode(slices, model, file)
+    let summary = write_plate_gcode(slices, model, file)
         .with_context(|| format!("could not write {}", path.display()))?;
     let mut report = format!(
         "G-code: {} layers, about {}, {:.2} m ({:.1} g) of filament, {:.1} m printed, \
@@ -118,7 +161,7 @@ fn write_gcode(slices: &slice::SlicedPlate, model: &Model, path: &Path) -> Resul
         summary.travel_mm / 1000.0,
         path.display()
     );
-    for note in slice::gcode_notes(&model.settings) {
+    for note in gcode_notes(&model.settings) {
         // Writing to a `String` cannot fail.
         let _ = writeln!(report, "  Note: {note}");
     }
@@ -359,41 +402,6 @@ mod tests {
     fn tetrahedron(triangles: &[[u32; 3]]) -> TriangleMesh {
         let vertices = vec![Vec3::ZERO, Vec3::X * 6.0, Vec3::Y * 6.0, Vec3::Z * 6.0];
         TriangleMesh::new(vertices, triangles.to_vec()).expect("valid tetrahedron")
-    }
-
-    /// A one-object model holding a closed 6 mm tetrahedron named `tet`.
-    pub(crate) fn tetrahedron_model() -> Model {
-        model(tetrahedron(&CLOSED))
-    }
-
-    /// A one-object model holding a closed 10 mm cube named `cube`.
-    pub(crate) fn cube_model() -> Model {
-        let size = 10.0;
-        let vertices: Vec<Vec3> = [0.0, size]
-            .iter()
-            .flat_map(|&z| {
-                [(0.0, 0.0), (size, 0.0), (size, size), (0.0, size)]
-                    .map(|(x, y)| Vec3::new(x, y, z))
-            })
-            .collect();
-        // Two triangles per face, wound anticlockwise seen from outside.
-        let triangles = vec![
-            [0, 2, 1],
-            [0, 3, 2],
-            [4, 5, 6],
-            [4, 6, 7],
-            [0, 1, 5],
-            [0, 5, 4],
-            [1, 2, 6],
-            [1, 6, 5],
-            [2, 3, 7],
-            [2, 7, 6],
-            [3, 0, 4],
-            [3, 4, 7],
-        ];
-        let mut cube = model(TriangleMesh::new(vertices, triangles).expect("valid cube"));
-        cube.objects[0].name = "cube".into();
-        cube
     }
 
     fn model(mesh: TriangleMesh) -> Model {

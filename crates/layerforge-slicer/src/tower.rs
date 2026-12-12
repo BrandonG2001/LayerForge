@@ -1,11 +1,11 @@
 //! The prime tower from the project's settings: its size, what each
 //! filament change purges into it, and where on the bed it stands.
 
-use anyhow::{Result, bail};
 use layerforge_core::{Coord, Point2, SettingValue, Settings};
 use layerforge_gcode::{FlushVolumes, PlannedLayer, PrimeTower, Purges};
 
-use super::{SlicedPlate, line_width, number};
+use crate::error::{Result, SliceError};
+use crate::{SlicedPlate, line_width, number};
 
 /// What a change purges when the project's flush matrix does not cover
 /// the filaments, in mm^3: Creality's default flush volume.
@@ -140,10 +140,7 @@ fn tower_corner(
         on_bed && clear
     };
     let Some((x, y)) = candidates.into_iter().find(fits) else {
-        bail!(
-            "the {width:.0} x {depth:.0} mm prime tower does not fit on the bed beside the \
-             objects; set wipe_tower_x and wipe_tower_y or move the objects"
-        );
+        return Err(SliceError::TowerDoesNotFit { width, depth });
     };
     Ok(Point2::from_mm(x, y)?)
 }

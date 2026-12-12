@@ -1,5 +1,6 @@
 //! The main window: menus, tool bar, object list, status bar and the 3D
-//! view.
+//! view, which shows the plates to arrange or, once sliced, the layer
+//! preview.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -11,6 +12,7 @@ use eframe::egui::{
 use eframe::egui_wgpu::RenderState;
 use layerforge_core::glam::{Affine3A, Mat4, Vec2, Vec3};
 use layerforge_core::{Aabb, DEFAULT_BED, Model, Plate, Settings};
+use layerforge_gcode::LineKind;
 use layerforge_io::IoError;
 
 use crate::camera::OrbitCamera;
@@ -20,8 +22,10 @@ use crate::gpu::{FrameView, SceneRenderer};
 use crate::loader::{Loaded, Loading};
 use crate::pick::{Ray, pick};
 use crate::placement::Placement;
+use crate::preview::{ColourScheme, Preview, kind_colour, path_instances, scale_colour};
 use crate::scene::{bed_lines, model_vertices, view_bounds};
 use crate::settings_panel::SettingsPanel;
+use crate::slicing::{Sliced, Slicing};
 use crate::theme::Theme;
 
 /// The smallest and largest interface zoom Ctrl+scroll reaches.
@@ -38,6 +42,39 @@ const UNDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z)
 const REDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
 const REDO_SHIFTED: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z);
+const SLICE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::R);
+/// Width of the preview's legend, in points.
+const LEGEND_WIDTH: f32 = 230.0;
+/// Room the preview's sliders keep from the 3D view's edges, in points.
+const SLIDER_MARGIN: f32 = 16.0;
+
+/// What the 3D view is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    /// Arranging objects on the plates.
+    #[default]
+    Prepare,
+    /// Looking through a sliced plate layer by layer.
+    Preview,
+}
+
+impl Mode {
+    /// Both modes, in tab order.
+    pub const ALL: [Self; 2] = [Self::Prepare, Self::Preview];
+
+    /// The mode's name for its tab.
+    ///
+    /// # Returns
+    ///
+    /// The name.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Prepare => "Prepare",
+            Self::Preview => "Preview",
+        }
+    }
+}
 
 /// The application's state between frames.
 pub struct LayerForgeApp {
@@ -49,6 +86,11 @@ pub struct LayerForgeApp {
     /// The plate arranging and orienting work on.
     plate: usize,
     settings_panel: SettingsPanel,
+    mode: Mode,
+    /// A plate being sliced in the background.
+    slicing: Option<Slicing>,
+    /// The last slice, to look through.
+    preview: Option<Preview>,
     loading: Option<Loading>,
     selected: Option<usize>,
     tool: Tool,
@@ -85,6 +127,9 @@ impl LayerForgeApp {
             document: None,
             plate: 0,
             settings_panel: SettingsPanel::default(),
+            mode: Mode::default(),
+            slicing: None,
+            preview: None,
             loading: None,
             selected: None,
             tool: Tool::default(),
@@ -146,6 +191,69 @@ impl LayerForgeApp {
     #[must_use]
     pub fn plate(&self) -> usize {
         self.plate
+    }
+
+    /// What the 3D view is for.
+    #[must_use]
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// The last slice, as the layer preview shows it.
+    #[must_use]
+    pub fn preview(&self) -> Option<&Preview> {
+        self.preview.as_ref()
+    }
+
+    /// Whether a plate is being sliced.
+    #[must_use]
+    pub fn is_slicing(&self) -> bool {
+        self.slicing.is_some()
+    }
+
+    /// Start slicing the active plate in the background; the layer preview
+    /// shows it once done.
+    ///
+    /// # Arguments
+    ///
+    /// * `ctx` - egui's context, repainted when slicing ends.
+    pub fn slice_plate(&mut self, ctx: &Context) {
+        let Some(document) = &self.document else {
+            return;
+        };
+        if self.slicing.is_some() {
+            return;
+        }
+        let name = plate_label(self.plate, &document.plates()[self.plate].name);
+        let model = document.plate_model(self.plate);
+        if model.objects.is_empty() {
+            self.status = format!("{name} has nothing to slice.");
+            return;
+        }
+        self.status = format!("Slicing {name}...");
+        self.slicing = Some(Slicing::start(model, self.plate, document.revision(), ctx));
+    }
+
+    /// Save the last slice's G-code.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Where to write it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from writing, or [`std::io::ErrorKind::NotFound`]
+    /// when nothing has been sliced.
+    pub fn export_gcode(&mut self, path: &Path) -> std::io::Result<()> {
+        let preview = self.preview.as_ref().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "nothing has been sliced")
+        })?;
+        let result = std::fs::write(path, &preview.sliced().gcode);
+        self.status = match &result {
+            Ok(()) => format!("Saved {}", file_name(path)),
+            Err(error) => format!("Could not save {}: {error}", file_name(path)),
+        };
+        result
     }
 
     /// The index of the selected object.
@@ -257,6 +365,7 @@ impl LayerForgeApp {
         self.keyboard(&ctx);
         self.receive_dropped_file(&ctx);
         self.receive_loaded(&ctx);
+        self.receive_sliced();
 
         Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         Panel::top("tools").show(ui, |ui| self.tool_bar(ui));
@@ -285,11 +394,18 @@ impl LayerForgeApp {
             .show(ui, |ui| self.viewport(ui));
     }
 
-    /// Tool keys (M, R, S), arrange (A), orient (O), and undo and redo
-    /// shortcuts.
+    /// Tool keys (M, R, S), arrange (A), orient (O), undo and redo, and
+    /// slicing (Ctrl+R); in the preview, the arrow keys step through
+    /// layers (up and down) and moves (left and right).
     fn keyboard(&mut self, ctx: &Context) {
         if ctx.egui_wants_keyboard_input() {
             return;
+        }
+        if ctx.input_mut(|input| input.consume_shortcut(&SLICE)) {
+            self.slice_plate(ctx);
+        }
+        if self.mode == Mode::Preview {
+            self.preview_keys(ctx);
         }
         // Ctrl+Shift+Z first: Ctrl+Z also matches it with Shift held.
         let (undo, redo, tool, arrange, orient) = ctx.input_mut(|input| {
@@ -322,6 +438,71 @@ impl LayerForgeApp {
         if orient {
             self.orient();
         }
+    }
+
+    /// Step through the preview's layers and moves with the arrow keys.
+    fn preview_keys(&mut self, ctx: &Context) {
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
+        let [up, down, left, right] = [
+            Key::ArrowUp,
+            Key::ArrowDown,
+            Key::ArrowLeft,
+            Key::ArrowRight,
+        ]
+        .map(|key| ctx.input_mut(|input| input.consume_key(Modifiers::NONE, key)));
+        if up {
+            preview.set_layer(preview.layer() + 1);
+        }
+        if down {
+            preview.set_layer(preview.layer().saturating_sub(1));
+        }
+        if left {
+            preview.set_step(preview.step().saturating_sub(1));
+        }
+        if right {
+            preview.set_step(preview.step() + 1);
+        }
+    }
+
+    /// Take the slice from the slicing thread once it has finished, and
+    /// show it in the preview.
+    fn receive_sliced(&mut self) {
+        let Some(slicing) = &self.slicing else {
+            return;
+        };
+        let Some(result) = slicing.poll() else {
+            return;
+        };
+        let (plate, revision) = (slicing.plate(), slicing.revision());
+        self.slicing = None;
+        let name = self.document.as_ref().map_or_else(String::new, |document| {
+            plate_label(
+                plate,
+                &document.plates()[plate.min(document.plates().len() - 1)].name,
+            )
+        });
+        match result {
+            Ok(sliced) => {
+                self.status = slice_report(&name, &sliced);
+                self.show_preview(Preview::new(sliced, plate, revision));
+            }
+            Err(error) => self.status = format!("Could not slice {name}: {}", chain(&error)),
+        }
+    }
+
+    /// Look through a new slice.
+    fn show_preview(&mut self, preview: Preview) {
+        if let (Some(renderer), Some(document)) = (&mut self.renderer, &self.document) {
+            let moves = &preview.sliced().toolpaths.moves;
+            renderer.set_paths(
+                &path_instances(moves, document.plate_shift(preview.plate())),
+                &preview.colours(),
+            );
+        }
+        self.preview = Some(preview);
+        self.mode = Mode::Preview;
     }
 
     /// Open the first file dropped on the window.
@@ -376,6 +557,12 @@ impl LayerForgeApp {
         self.selected = None;
         self.drag = None;
         self.plate = 0;
+        self.mode = Mode::Prepare;
+        self.slicing = None;
+        self.preview = None;
+        if let Some(renderer) = &mut self.renderer {
+            renderer.clear_paths();
+        }
         let mut document = Document::new(path, loaded);
         // Loose meshes (an STL in its own coordinates, say) are laid out on
         // the bed; an arranged project is left as it was saved.
@@ -541,6 +728,22 @@ impl LayerForgeApp {
             }
         }
         if ui
+            .add_enabled(
+                self.preview.is_some(),
+                egui::Button::new("Export G-code..."),
+            )
+            .clicked()
+        {
+            let picked = rfd::FileDialog::new()
+                .add_filter("G-code", &["gcode"])
+                .set_file_name("plate.gcode")
+                .save_file();
+            if let Some(path) = picked {
+                // The status bar reports the outcome either way.
+                let _ = self.export_gcode(&path);
+            }
+        }
+        if ui
             .add_enabled(self.document.is_some(), egui::Button::new("Save as..."))
             .clicked()
         {
@@ -561,25 +764,40 @@ impl LayerForgeApp {
 
     fn tool_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            for tool in Tool::ALL {
-                ui.selectable_value(&mut self.tool, tool, tool.label());
+            for mode in Mode::ALL {
+                ui.selectable_value(&mut self.mode, mode, mode.label());
             }
             ui.separator();
             let open = self.document.is_some();
-            if ui
-                .add_enabled(open, egui::Button::new("Arrange (A)"))
-                .clicked()
-            {
-                self.arrange();
+            if self.mode == Mode::Prepare {
+                for tool in Tool::ALL {
+                    ui.selectable_value(&mut self.tool, tool, tool.label());
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(open, egui::Button::new("Arrange (A)"))
+                    .clicked()
+                {
+                    self.arrange();
+                }
+                if ui
+                    .add_enabled(open, egui::Button::new("Orient (O)"))
+                    .clicked()
+                {
+                    self.orient();
+                }
+                ui.separator();
             }
-            if ui
-                .add_enabled(open, egui::Button::new("Orient (O)"))
-                .clicked()
-            {
-                self.orient();
-            }
-            ui.separator();
             self.plate_bar(ui);
+            ui.separator();
+            let slice =
+                egui::Button::new("Slice plate").shortcut_text(ui.ctx().format_shortcut(&SLICE));
+            if ui
+                .add_enabled(open && self.slicing.is_none(), slice)
+                .clicked()
+            {
+                self.slice_plate(ui.ctx());
+            }
         });
     }
 
@@ -682,7 +900,7 @@ impl LayerForgeApp {
 
     fn status_bar(&self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            if self.loading.is_some() {
+            if self.loading.is_some() || self.slicing.is_some() {
                 ui.spinner();
             }
             ui.label(&self.status);
@@ -792,7 +1010,8 @@ impl LayerForgeApp {
     fn viewport(&mut self, ui: &mut Ui) {
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         self.view_rect = rect;
-        if response.drag_started_by(PointerButton::Primary) {
+        let preparing = self.mode == Mode::Prepare;
+        if preparing && response.drag_started_by(PointerButton::Primary) {
             let press = ui.input(|input| input.pointer.press_origin());
             self.drag = press.and_then(|press| self.start_drag(press));
         }
@@ -819,7 +1038,8 @@ impl LayerForgeApp {
             let scroll = ui.input(|input| input.smooth_scroll_delta.y);
             self.camera.zoom(scroll);
         }
-        if response.clicked_by(PointerButton::Primary)
+        if preparing
+            && response.clicked_by(PointerButton::Primary)
             && let Some(pointer) = response.interact_pointer_pos()
         {
             self.select_at(pointer);
@@ -829,11 +1049,133 @@ impl LayerForgeApp {
         }
         self.hovered = match &self.drag {
             Some((drag, _)) => Some(drag.handle),
-            None => response
+            None if preparing => response
                 .hover_pos()
                 .and_then(|pointer| self.handle_at(pointer)),
+            None => None,
         };
         self.paint_viewport(ui, rect);
+        if self.mode == Mode::Preview {
+            self.preview_controls(ui, rect);
+        }
+    }
+
+    /// The preview's legend, layer and move sliders, and the G-code line
+    /// the nozzle has reached, over the 3D view.
+    fn preview_controls(&mut self, ui: &mut Ui, rect: Rect) {
+        let Some(preview) = &self.preview else {
+            let note = if self.slicing.is_some() {
+                "Slicing..."
+            } else {
+                "Slice the plate to see its layers (Slice plate in the tool bar)."
+            };
+            ui.put(
+                Rect::from_center_size(rect.center(), egui::vec2(rect.width(), 24.0)),
+                egui::Label::new(egui::RichText::new(note).weak()).selectable(false),
+            );
+            return;
+        };
+        let stale = self.document.as_ref().is_none_or(|document| {
+            document.revision() != preview.revision() || self.plate != preview.plate()
+        });
+        let mut changed = PreviewChange::default();
+        let legend = Rect::from_min_size(
+            rect.min + egui::vec2(8.0, 8.0),
+            egui::vec2(LEGEND_WIDTH, rect.height() - 16.0),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(legend), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                changed = legend_ui(ui, preview, stale);
+            });
+        });
+        let mut layer = preview.layer() + 1;
+        let layer_slider = Rect::from_min_max(
+            pos2(rect.max.x - 90.0, rect.min.y + SLIDER_MARGIN),
+            pos2(rect.max.x - SLIDER_MARGIN, rect.max.y - 90.0),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(layer_slider), |ui| {
+            ui.spacing_mut().slider_width = layer_slider.height() - 40.0;
+            ui.vertical_centered(|ui| {
+                let label = ui.label("Layer");
+                let count = preview.layer_count().max(1);
+                if ui
+                    .add(egui::Slider::new(&mut layer, 1..=count).vertical())
+                    .labelled_by(label.id)
+                    .changed()
+                {
+                    changed.layer = Some(layer - 1);
+                }
+                if let Some(z) = preview.layer_z() {
+                    ui.label(format!("{z:.2} mm"));
+                }
+            });
+        });
+        let mut step = preview.step();
+        let move_slider = Rect::from_min_max(
+            pos2(legend.max.x + SLIDER_MARGIN, rect.max.y - 64.0),
+            pos2(layer_slider.min.x - SLIDER_MARGIN, rect.max.y - 8.0),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(move_slider), |ui| {
+            ui.horizontal(|ui| {
+                let label = ui.label("Move");
+                ui.spacing_mut().slider_width = (ui.available_width() - 80.0).max(40.0);
+                if ui
+                    .add(egui::Slider::new(&mut step, 0..=preview.steps()))
+                    .labelled_by(label.id)
+                    .changed()
+                {
+                    changed.step = Some(step);
+                }
+            });
+            let line = preview.current_line().unwrap_or("");
+            ui.add(egui::Label::new(egui::RichText::new(line).monospace()).truncate());
+        });
+        self.paint_nozzle(ui, rect);
+        self.apply_preview_change(changed);
+    }
+
+    /// Mark where the nozzle has got to in the preview.
+    fn paint_nozzle(&self, ui: &Ui, rect: Rect) {
+        let (Some(preview), Some(document)) = (&self.preview, &self.document) else {
+            return;
+        };
+        let Some(point) = preview.current_move().and_then(|printed| {
+            self.screen_position(printed.to + document.plate_shift(preview.plate()))
+        }) else {
+            return;
+        };
+        let painter = ui.painter_at(rect);
+        painter.circle_filled(point, 5.0, Color32::WHITE);
+        painter.circle_stroke(point, 5.0, egui::Stroke::new(1.5, Color32::BLACK));
+    }
+
+    /// Apply what the preview's controls changed, recolouring the moves
+    /// when the colours changed.
+    fn apply_preview_change(&mut self, changed: PreviewChange) {
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
+        if let Some(layer) = changed.layer {
+            preview.set_layer(layer);
+        }
+        if let Some(step) = changed.step {
+            preview.set_step(step);
+        }
+        if let Some(only_layer) = changed.only_layer {
+            preview.set_only_layer(only_layer);
+        }
+        let mut recolour = false;
+        if let Some(scheme) = changed.scheme {
+            preview.set_scheme(scheme);
+            recolour = true;
+        }
+        if let Some((kind, hidden)) = changed.hidden {
+            preview.set_hidden(kind, hidden);
+            recolour = true;
+        }
+        if recolour && let Some(renderer) = &mut self.renderer {
+            renderer.set_path_colours(&preview.colours());
+        }
     }
 
     /// Select the object under the pointer, or nothing over empty space.
@@ -906,6 +1248,7 @@ impl LayerForgeApp {
     }
 
     fn paint_viewport(&mut self, ui: &mut Ui, rect: Rect) {
+        let paths = self.drawn_paths();
         let Some(renderer) = &mut self.renderer else {
             ui.painter()
                 .rect_filled(rect, 0.0, self.theme.viewport_background());
@@ -946,6 +1289,7 @@ impl LayerForgeApp {
             selected: self.selected.and_then(|index| u32::try_from(index).ok()),
             moving,
             theme: self.theme,
+            paths,
         });
         let whole_texture = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         ui.painter()
@@ -953,9 +1297,21 @@ impl LayerForgeApp {
         self.paint_gizmo(ui, rect);
     }
 
+    /// The preview's moves to draw, in the preview with a slice.
+    fn drawn_paths(&self) -> Option<(u32, u32)> {
+        if self.mode != Mode::Preview {
+            return None;
+        }
+        let visible = self.preview.as_ref().map_or(0..0, Preview::visible);
+        Some((visible.start, visible.end))
+    }
+
     /// Draw the selected object's handles over the 3D view, where the
     /// object is (mid-drag) or stands.
     fn paint_gizmo(&self, ui: &Ui, rect: Rect) {
+        if self.mode != Mode::Prepare {
+            return;
+        }
         let Some(object) = self.selected else {
             return;
         };
@@ -1000,6 +1356,122 @@ fn zoom_interface(ctx: &Context) {
     if command && (zoom - 1.0).abs() > f32::EPSILON {
         ctx.set_zoom_factor((ctx.zoom_factor() * zoom).clamp(ZOOM_RANGE.0, ZOOM_RANGE.1));
     }
+}
+
+/// What the preview's controls changed in one frame.
+#[derive(Debug, Clone, Copy, Default)]
+struct PreviewChange {
+    layer: Option<usize>,
+    step: Option<usize>,
+    only_layer: Option<bool>,
+    scheme: Option<ColourScheme>,
+    hidden: Option<(LineKind, bool)>,
+}
+
+/// The preview's legend: what the colours mean, which features show, and
+/// the print's totals.
+fn legend_ui(ui: &mut Ui, preview: &Preview, stale: bool) -> PreviewChange {
+    let mut changed = PreviewChange::default();
+    ui.set_width(LEGEND_WIDTH - 16.0);
+    if stale {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            "The plate has changed since it was sliced; slice it again.",
+        );
+    }
+    let mut scheme = preview.scheme();
+    ui.horizontal(|ui| {
+        let label = ui.label("Colour by");
+        egui::ComboBox::from_id_salt("colour scheme")
+            .selected_text(scheme.label())
+            .show_ui(ui, |ui| {
+                for option in ColourScheme::ALL {
+                    ui.selectable_value(&mut scheme, option, option.label());
+                }
+            })
+            .response
+            .labelled_by(label.id);
+    });
+    if scheme != preview.scheme() {
+        changed.scheme = Some(scheme);
+    }
+    ui.separator();
+    for kind in preview.kinds() {
+        let mut shown = !preview.is_hidden(kind);
+        ui.horizontal(|ui| {
+            if preview.scheme() == ColourScheme::Feature {
+                let (swatch, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
+                ui.painter().rect_filled(swatch, 2.0, kind_colour(kind));
+            }
+            if ui.checkbox(&mut shown, kind.label()).changed() {
+                changed.hidden = Some((kind, !shown));
+            }
+        });
+    }
+    if preview.scheme() != ColourScheme::Feature {
+        ui.separator();
+        scale_ui(ui, preview);
+    }
+    ui.separator();
+    let mut only_layer = preview.only_layer();
+    if ui.checkbox(&mut only_layer, "This layer only").changed() {
+        changed.only_layer = Some(only_layer);
+    }
+    let summary = &preview.sliced().summary;
+    ui.label(format!(
+        "About {}, {:.2} m ({:.1} g) of filament",
+        summary.print_time(),
+        summary.filament_mm / 1000.0,
+        summary.filament_g
+    ));
+    let notes = &preview.sliced().notes;
+    if !notes.is_empty() {
+        egui::CollapsingHeader::new(format!("Settings not followed ({})", notes.len())).show(
+            ui,
+            |ui| {
+                for note in notes {
+                    ui.label(note);
+                }
+            },
+        );
+    }
+    changed
+}
+
+/// The colour scale of a speed, flow or width scheme, from its lowest
+/// value to its highest.
+fn scale_ui(ui: &mut Ui, preview: &Preview) {
+    const STEPS: u8 = 24;
+    let (low, high) = preview.range();
+    let unit = preview.scheme().unit();
+    let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 12.0), Sense::hover());
+    let width = bar.width() / f32::from(STEPS);
+    for step in 0..STEPS {
+        let left = bar.min.x + width * f32::from(step);
+        ui.painter().rect_filled(
+            Rect::from_min_size(pos2(left, bar.min.y), egui::vec2(width + 0.5, bar.height())),
+            0.0,
+            scale_colour(f32::from(step) / f32::from(STEPS - 1)),
+        );
+    }
+    ui.horizontal(|ui| {
+        ui.label(format!("{low:.1} {unit}"));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(format!("{high:.1} {unit}"));
+        });
+    });
+}
+
+/// The status bar's report on a finished slice.
+fn slice_report(name: &str, sliced: &Sliced) -> String {
+    let summary = &sliced.summary;
+    format!(
+        "Sliced {name}: {} layers, about {}, {:.2} m ({:.1} g) of filament",
+        summary.layers,
+        summary.print_time(),
+        summary.filament_mm / 1000.0,
+        summary.filament_g
+    )
 }
 
 /// A plate's name for buttons and messages: its own, else "Plate N".

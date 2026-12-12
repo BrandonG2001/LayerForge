@@ -8,9 +8,10 @@
 
 use std::path::{Path, PathBuf};
 
+use layerforge_core::catalogue::with_defaults;
 use layerforge_core::glam::{Affine3A, Vec2, Vec3};
 use layerforge_core::{
-    Aabb, Model, PartKind, Plate, SettingValue, Settings, TriangleMesh, plate_origin,
+    Aabb, Model, ModelObject, PartKind, Plate, SettingValue, Settings, TriangleMesh, plate_origin,
 };
 use layerforge_io::{IoError, write_model};
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
@@ -47,6 +48,8 @@ pub struct Document {
     plates: Vec<Plate>,
     bed: [f64; 4],
     history: History,
+    /// Counts changes, so a slice can tell whether it is still current.
+    revision: u64,
 }
 
 impl Document {
@@ -83,6 +86,7 @@ impl Document {
             objects: loaded.objects,
             model: loaded.model,
             history: History::default(),
+            revision: 0,
         }
     }
 
@@ -220,6 +224,57 @@ impl Document {
     pub fn shift_of(&self, object: usize) -> Vec3 {
         self.plate_of(object)
             .map_or(Vec3::ZERO, |plate| self.plate_shift(plate))
+    }
+
+    /// A number that changes with every edit, undo and redo.
+    ///
+    /// # Returns
+    ///
+    /// The revision; equal revisions mean the same plates, placements and
+    /// settings.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// One plate's objects where they stand on its bed, ready to slice.
+    ///
+    /// # Arguments
+    ///
+    /// * `plate` - The plate, from 0.
+    ///
+    /// # Returns
+    ///
+    /// A model of the plate's objects with their placements applied, one
+    /// plate holding them all, and the project's settings with every unset
+    /// one filled in from the catalogue. Empty for a plate that does not
+    /// exist.
+    #[must_use]
+    pub fn plate_model(&self, plate: usize) -> Model {
+        let Some(chosen) = self.plates.get(plate) else {
+            return Model::default();
+        };
+        // Each object's meshes are copied and moved on its own thread.
+        let objects: Vec<ModelObject> = chosen
+            .objects
+            .par_iter()
+            .filter_map(|&object| {
+                let mut placed = self.model.objects.get(object)?.clone();
+                let transform = self.placements.get(object)?.transform();
+                for part in &mut placed.parts {
+                    part.mesh.apply_transform(&transform);
+                }
+                Some(placed)
+            })
+            .collect();
+        Model {
+            plates: vec![Plate {
+                objects: (0..objects.len()).collect(),
+                ..chosen.clone()
+            }],
+            objects,
+            settings: with_defaults(&self.model.settings),
+        }
     }
 
     /// Every object's transform into the 3D view, in order: its placement
@@ -497,6 +552,7 @@ impl Document {
     /// setting.
     pub fn undo(&mut self) -> Option<usize> {
         let edit = self.history.undo()?;
+        self.revision += 1;
         for change in &edit.changes {
             self.placements[change.object] = change.before;
         }
@@ -519,6 +575,7 @@ impl Document {
     /// setting.
     pub fn redo(&mut self) -> Option<usize> {
         let edit = self.history.redo()?;
+        self.revision += 1;
         for change in &edit.changes {
             self.placements[change.object] = change.after;
         }
@@ -559,6 +616,7 @@ impl Document {
     /// Set or unset a setting without recording it, keeping the bed in
     /// step; returns the value it had.
     fn write_setting(&mut self, key: &str, value: Option<SettingValue>) -> Option<SettingValue> {
+        self.revision += 1;
         let settings = &mut self.model.settings;
         let before = match value {
             Some(value) => settings.insert(key, value),
@@ -569,7 +627,16 @@ impl Document {
     }
 
     /// Where a plate sits in the 3D view, from the first.
-    fn plate_shift(&self, plate: usize) -> Vec3 {
+    ///
+    /// # Arguments
+    ///
+    /// * `plate` - The plate, from 0.
+    ///
+    /// # Returns
+    ///
+    /// The shift in view mm from bed coordinates.
+    #[must_use]
+    pub fn plate_shift(&self, plate: usize) -> Vec3 {
         plate_origin(self.bed, plate, self.plates.len())
     }
 
@@ -611,6 +678,7 @@ impl Document {
             before: std::mem::replace(&mut self.plates, after.clone()),
             after,
         });
+        self.revision += 1;
         self.history.record(Edit {
             changes,
             plates,
@@ -1085,6 +1153,53 @@ mod tests {
         assert_eq!(document.settings().first("wall_loops"), Some("4"));
         document.set_setting("wall_loops", None);
         assert_eq!(document.settings().first("wall_loops"), None);
+    }
+
+    #[test]
+    fn a_plate_model_holds_that_plates_objects_where_they_stand_and_slices() {
+        let plates = vec![
+            Plate {
+                objects: vec![0],
+                ..Plate::default()
+            },
+            Plate {
+                objects: vec![1],
+                ..Plate::default()
+            },
+        ];
+        let mut document = document_with_plates(vec![cube_at(0.0), cube_at(50.0)], plates);
+        let start = document.placement(1).expect("two objects");
+        let before = document.revision();
+        document.place(1, moved(start, 100.0));
+        assert_ne!(document.revision(), before);
+
+        let model = document.plate_model(1);
+
+        assert_eq!(model.objects.len(), 1);
+        assert_eq!(model.plates[0].objects, [0]);
+        let bounds = model_bounds(&model).expect("the cube has vertices");
+        // Placements move objects from where they loaded.
+        assert_eq!(bounds.min.x, 150.0);
+        assert_eq!(model.settings.first("layer_height"), Some("0.2"));
+        assert_eq!(document.plate_model(2), Model::default());
+
+        let sliced = crate::slicing::slice(&model).expect("the cube slices");
+        // 10 mm of 0.2 mm layers.
+        assert_eq!(sliced.toolpaths.layers.len(), 50);
+        assert_eq!(sliced.summary.layers, 50);
+        let printed = &sliced.toolpaths.moves;
+        assert!(
+            printed
+                .iter()
+                .all(|line| line.to.x >= 149.0 && line.to.x <= 161.0)
+        );
+        assert!(sliced.gcode[printed[0].offset..].starts_with("G1 "));
+        // Every feature the writer labels reads back as itself.
+        assert!(
+            printed
+                .iter()
+                .all(|line| line.kind != layerforge_gcode::LineKind::Custom)
+        );
     }
 
     #[test]
