@@ -196,6 +196,10 @@ pub struct GcodeSettings {
     /// Layers over which print speeds rise evenly from the first layer's
     /// to their own; 0 or 1 for full speed from the second layer.
     pub slow_down_layers: usize,
+    /// Speeds in mm/s of walls hanging out by up to a quarter, a half,
+    /// three quarters and all of their width, if overhangs slow down;
+    /// zero keeps a quarter at the wall's own speed.
+    pub overhang_speeds: Option<[f64; 4]>,
     /// Retraction, wipe and lift between lines.
     pub retraction: RetractionSettings,
     /// The part-cooling fan and slowing down quick layers.
@@ -223,6 +227,7 @@ impl Default for GcodeSettings {
             thumbnails: Vec::new(),
             avoid_crossing_walls: None,
             slow_down_layers: 0,
+            overhang_speeds: None,
             retraction: RetractionSettings::default(),
             cooling: CoolingSettings::default(),
             flavor: Flavor::default(),
@@ -246,6 +251,25 @@ impl GcodeSettings {
         #[expect(clippy::cast_precision_loss)]
         let share = number as f64 / self.slow_down_layers.max(1) as f64;
         first + (full - first) * share
+    }
+
+    /// The speed `line` prints at on layer `number` (from 0) in mm/s: its
+    /// feature's, or for an overhanging wall the speed of the quarter of
+    /// its width hanging out, when [`Self::overhang_speeds`] gives one.
+    pub(crate) fn line_speed(&self, line: &Extrusion, number: usize) -> f64 {
+        let speed = self.print_speed(line.feature, number);
+        match (line.overhang, self.overhang_speeds) {
+            (Some(share), Some(speeds)) => {
+                // `share` is the least hanging out, so a quarter's own
+                // threshold falls in that quarter.
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let quarter = ((share * 4.0 + 1e-9).floor().max(0.0) as usize).min(3);
+                Some(speeds[quarter])
+                    .filter(|&overhang| overhang > 0.0)
+                    .unwrap_or(speed)
+            }
+            _ => speed,
+        }
     }
 }
 
@@ -367,7 +391,7 @@ impl GcodeSummary {
 ///     lowered: Vec::new(),
 ///     feature: Feature::Skirt,
 ///     flow_ratio: 1.0,
-///     overhang: false,
+///     overhang: None,
 /// };
 /// let layers = [PlannedLayer {
 ///     z: mm(0.2),
@@ -398,7 +422,7 @@ pub fn write_gcode<W: Write>(
             settings.cooling.layer(
                 number,
                 &layer.extrusions,
-                |feature| settings.print_speed(feature, number),
+                |line| settings.line_speed(line, number),
                 settings.speeds.travel,
             )
         })
@@ -659,7 +683,7 @@ fn format_layer(
     for line in &layer.extrusions {
         // The layer's first line moves the nozzle to the layer's height.
         head.travel(previous, line, label.is_none());
-        let line_label = if line.overhang {
+        let line_label = if line.overhang.is_some() {
             "Overhang wall"
         } else {
             line.feature.label()
@@ -667,8 +691,10 @@ fn format_layer(
         if label != Some(line_label) {
             label = Some(line_label);
             let _ = writeln!(head.text, ";TYPE:{line_label}");
-            head.set_fan(settings.cooling.feature_fan(line, layer_fan, number));
         }
+        // Overhangs of one label may differ in fan; unchanged speeds are
+        // not written again.
+        head.set_fan(settings.cooling.feature_fan(line, layer_fan, number));
         head.extrude(line);
         previous = Some(line);
     }
@@ -1017,7 +1043,7 @@ impl Head<'_> {
         self.set_motion(Some(line.feature));
         let feed_per_volume = settings.extrusion_multiplier / filament_area(settings);
         let cooling = settings.cooling;
-        let full_speed = settings.print_speed(line.feature, self.number);
+        let full_speed = settings.line_speed(line, self.number);
         let speed = if cooling.keep_outer_wall_speed && line.feature == Feature::OuterWall {
             full_speed
         } else {
@@ -1112,7 +1138,7 @@ mod tests {
             lowered: Vec::new(),
             feature,
             flow_ratio: 1.0,
-            overhang: false,
+            overhang: None,
         }
     }
 
@@ -1377,44 +1403,48 @@ mod tests {
     }
 
     #[test]
-    fn overhanging_walls_are_labelled_and_get_the_overhang_fan() {
+    fn overhanging_walls_are_labelled_slowed_and_get_the_overhang_fan() {
         let wall = |overhang| Extrusion {
             overhang,
             ..line(vec![at(0.0, 0.0), at(10.0, 0.0)], Feature::OuterWall)
         };
         let layers = [
-            layer(0.2, vec![wall(false)]),
-            layer(0.4, vec![wall(false), wall(true), wall(false)]),
+            layer(0.2, vec![wall(None)]),
+            layer(
+                0.4,
+                vec![wall(None), wall(Some(0.1)), wall(Some(0.5)), wall(None)],
+            ),
         ];
         let settings = GcodeSettings {
             cooling: CoolingSettings {
                 fan_min_speed: 40.0,
                 fan_max_speed: 40.0,
                 overhang_fan_speed: Some(100.0),
+                overhang_fan_threshold: 0.25,
+                slow_down: false,
                 ..CoolingSettings::default()
             },
+            overhang_speeds: Some([0.0, 20.0, 15.0, 10.0]),
             ..GcodeSettings::default()
         };
 
         let (text, _) = with(&layers, &settings);
 
         let second = &text[text.rfind(";LAYER_CHANGE").expect("two layers")..];
-        assert!(
-            second.contains(
-                ";TYPE:Overhang wall
-M106 S255
-"
-            ),
-            "{second}"
-        );
+        // A tenth hanging out: labelled, but under the fan's threshold and
+        // in the first quarter, whose speed of zero keeps the wall's.
+        // The fan stays as it was, so it is not set again.
+        let slight = &second[second.find(";TYPE:Overhang wall").expect("labelled")..];
+        assert!(slight.starts_with(";TYPE:Overhang wall\nG1 "), "{slight}");
+        assert!(slight.contains(" F12000\n"), "{slight}");
+        // Half hanging out: the overhang fan and the third quarter's speed.
+        assert!(second.contains("M106 S255\n"), "{second}");
+        let half = &second[second.find("M106 S255").expect("fan")..];
+        assert!(half.contains(" F900\n"), "{half}");
         // Back to the layer's fan after it.
-        let after = &second[second.find(";TYPE:Overhang wall").expect("labelled")..];
+        let after = &half[half.find(";TYPE:Outer wall").expect("back")..];
         assert!(
-            after.contains(
-                ";TYPE:Outer wall
-M106 S102
-"
-            ),
+            after.starts_with(";TYPE:Outer wall\nM106 S102\n"),
             "{after}"
         );
     }

@@ -8,20 +8,23 @@ use std::io::Write;
 use super::{DEFAULT_RESOLUTION, ObjectSlices, SlicedPlate, line_width, number};
 use anyhow::Result;
 use layerforge_core::{
-    Coord, ExPolygon, Layer, Model, PartKind, Point2, SettingValue, Settings, TriangleMesh,
-    unsupported_areas,
+    Coord, Layer, Model, PartKind, Point2, SettingValue, Settings, TriangleMesh, unsupported_areas,
 };
 use layerforge_gcode::{
     CoolingSettings, DetourLimit, Extrusion, Flavor, GcodeSettings, GcodeSummary, GcodeTemplates,
-    LayerContent, MachineLimits, MotionSettings, ObjectLayer, PerFeature, PlannedLayer,
-    RetractionMethod, RetractionSettings, ScarfSettings, Temperatures, Thumbnail, ThumbnailFormat,
-    WallOrder, ZHop, fill_template, placeholders, plan_layer, render_thumbnail, write_gcode,
+    LayerContent, MachineLimits, MotionSettings, ObjectLayer, OverhangBand, PerFeature,
+    PlannedLayer, RetractionMethod, RetractionSettings, ScarfSettings, Temperatures, Thumbnail,
+    ThumbnailFormat, WallOrder, ZHop, fill_template, placeholders, plan_layer, render_thumbnail,
+    write_gcode,
 };
 
 /// Share of an outer wall's width, in percent, that may hang past the
 /// layer below before the overhang fan comes on, when the project does
 /// not say.
-const DEFAULT_OVERHANG_FAN_THRESHOLD: f64 = 50.0;
+const DEFAULT_OVERHANG_FAN_THRESHOLD: f64 = 25.0;
+/// Least share of an outer wall's width that counts as hanging out: less
+/// is the noise of slicing and of walls a little narrower than set.
+const MIN_OVERHANG_SHARE: f64 = 0.1;
 
 /// Everything printed at one height, and how thick that layer is.
 struct Level<'a> {
@@ -61,10 +64,10 @@ pub fn write_plate_gcode(
     for (layer, loops) in &plate.skirt {
         level(&mut levels, layer).adhesion.push(loops);
     }
-    let unsupported = plate
+    let overhangs = plate
         .objects
         .iter()
-        .map(overhang_fan_areas)
+        .map(overhang_bands)
         .collect::<Result<Vec<_>>>()?;
     for (object_index, object) in plate.objects.iter().enumerate() {
         for (layer, raft) in &object.raft {
@@ -75,7 +78,7 @@ pub fn write_plate_gcode(
         }
         let wall_order = wall_order(&object.settings);
         let scarf = scarf_settings(&object.settings);
-        let unsupported = &unsupported[object_index];
+        let overhangs = &overhangs[object_index];
         for (index, ((layer, walls), infill)) in object
             .layers
             .iter()
@@ -93,7 +96,7 @@ pub fn write_plate_gcode(
                 height: layer.height(),
                 wall_order,
                 scarf,
-                unsupported: unsupported.get(index).map_or(&[], Vec::as_slice),
+                overhangs: overhangs.get(index).map_or(&[], Vec::as_slice),
             });
         }
     }
@@ -169,27 +172,64 @@ fn scarf_settings(settings: &Settings) -> Option<ScarfSettings> {
     })
 }
 
-/// Where each layer of `object` overhangs enough for the overhang fan,
-/// when `enable_overhang_bridge_fan` is on: where more than
-/// `overhang_fan_threshold` (in percent, [`DEFAULT_OVERHANG_FAN_THRESHOLD`]
-/// when not set) of an outer wall's width would hang past the layer
-/// below. Empty when the fan is off.
-fn overhang_fan_areas(object: &ObjectSlices) -> Result<Vec<Vec<ExPolygon>>> {
-    let settings = &object.settings;
-    if number::<u8>(settings, "enable_overhang_bridge_fan").is_some_and(|value| value == 0) {
-        return Ok(Vec::new());
-    }
-    let threshold = settings
+/// The share of a wall's width that must hang out for the overhang fan:
+/// `overhang_fan_threshold` in percent, [`DEFAULT_OVERHANG_FAN_THRESHOLD`]
+/// when not set.
+fn overhang_fan_threshold(settings: &Settings) -> f64 {
+    settings
         .first("overhang_fan_threshold")
         .and_then(percent)
         .unwrap_or(DEFAULT_OVERHANG_FAN_THRESHOLD)
-        / 100.0;
+        / 100.0
+}
+
+/// With `enable_overhang_speed` on, the speeds of walls hanging out by up
+/// to a quarter, a half, three quarters and all of their width, from
+/// `overhang_1_4_speed` to `overhang_4_4_speed`; zero keeps the wall's.
+fn overhang_speeds(settings: &Settings) -> Option<[f64; 4]> {
+    flag(settings, "enable_overhang_speed").then(|| {
+        ["1_4", "2_4", "3_4", "4_4"]
+            .map(|quarter| number(settings, &format!("overhang_{quarter}_speed")).unwrap_or(0.0))
+    })
+}
+
+/// Where the walls of each layer of `object` hang out past the layer
+/// below, by how much: a band at the overhang fan's threshold when
+/// `enable_overhang_bridge_fan` is on, and one at each quarter of the
+/// outer wall's width with [`overhang_speeds`] (the first only if its
+/// speed is set). Empty when neither is on.
+///
+/// Less than [`MIN_OVERHANG_SHARE`] of the width hanging out counts as
+/// held up.
+fn overhang_bands(object: &ObjectSlices) -> Result<Vec<Vec<OverhangBand>>> {
+    let settings = &object.settings;
+    let mut shares = Vec::new();
+    if number::<u8>(settings, "enable_overhang_bridge_fan").is_none_or(|value| value != 0) {
+        shares.push(overhang_fan_threshold(settings));
+    }
+    if let Some(speeds) = overhang_speeds(settings) {
+        // With no speed of its own, the first quarter prints like a wall
+        // that is held up, so it needs no band.
+        let first = (speeds[0] > 0.0).then_some(0.0);
+        shares.extend(first.into_iter().chain([0.25, 0.5, 0.75]));
+    }
+    shares.sort_by(f64::total_cmp);
+    shares.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
     let width = line_width(settings, "outer_wall_line_width", false)?.to_mm();
-    // A wall's centre more than this past the layer below leaves more
-    // than `threshold` of its width hanging.
-    let reach = Coord::from_mm((threshold - 0.5) * width)?;
-    let reach = vec![reach; object.layers.len()];
-    Ok(unsupported_areas(object.sliced.outline(), &reach))
+    let mut layers: Vec<Vec<OverhangBand>> = vec![Vec::new(); object.layers.len()];
+    for share in shares {
+        // A wall's centre more than this past the layer below leaves more
+        // than `share` of its width hanging.
+        let hanging = f64::max(share, MIN_OVERHANG_SHARE);
+        let reach = vec![Coord::from_mm((hanging - 0.5) * width)?; object.layers.len()];
+        for (bands, area) in layers
+            .iter_mut()
+            .zip(unsupported_areas(object.sliced.outline(), &reach))
+        {
+            bands.push(OverhangBand { share, area });
+        }
+    }
+    Ok(layers)
 }
 
 /// Whether a 0/1 setting is on.
@@ -320,21 +360,10 @@ fn wall_order(settings: &Settings) -> WallOrder {
 /// One line per setting, and one for what is not written yet.
 pub fn gcode_notes(settings: &Settings) -> Vec<String> {
     let mut notes = Vec::new();
-    overhang_notes(settings, &mut notes);
     template_notes(settings, &mut notes);
     motion_notes(settings, &mut notes);
     scarf_notes(settings, &mut notes);
     notes
-}
-
-/// Notes on overhanging walls.
-fn overhang_notes(settings: &Settings, notes: &mut Vec<String>) {
-    if flag(settings, "enable_overhang_speed") {
-        notes.push(
-            "overhang speeds are not supported yet; overhanging walls print at wall speed"
-                .to_owned(),
-        );
-    }
 }
 
 /// Notes on custom G-code placeholders and thumbnail formats.
@@ -421,6 +450,7 @@ fn gcode_settings(settings: &Settings, layer_count: usize) -> GcodeSettings {
         extrusion_multiplier: read("filament_flow_ratio", defaults.extrusion_multiplier),
         filament_density: read("filament_density", defaults.filament_density),
         slow_down_layers: number(settings, "slow_down_layers").unwrap_or(defaults.slow_down_layers),
+        overhang_speeds: overhang_speeds(settings),
         speeds: PerFeature {
             outer_wall: read("outer_wall_speed", speed.outer_wall),
             inner_wall: read("inner_wall_speed", speed.inner_wall),
@@ -480,6 +510,7 @@ fn cooling_settings(settings: &Settings) -> CoolingSettings {
         full_fan_layer: count("full_fan_speed_layer", defaults.full_fan_layer),
         bridge_fan_speed: overhang_fan,
         overhang_fan_speed: overhang_fan,
+        overhang_fan_threshold: overhang_fan_threshold(settings),
         support_interface_fan_speed: number(settings, "support_material_interface_fan_speed")
             .filter(|&speed: &f64| speed >= 0.0),
         slow_down: flag("slow_down_for_layer_cooling", defaults.slow_down),

@@ -10,8 +10,9 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use layerforge_core::glam::Vec3;
 use layerforge_core::{Coord, ExPolygon, Point2, Polygon, TriangleMesh};
 use layerforge_gcode::{
-    DetourLimit, GcodeSettings, LayerContent, ObjectLayer, Piece, PlannedLayer, RetractionSettings,
-    ThumbnailFormat, WallOrder, order_pieces, plan_layer, render_thumbnail, write_gcode,
+    DetourLimit, GcodeSettings, LayerContent, ObjectLayer, OverhangBand, Piece, PlannedLayer,
+    RetractionSettings, ThumbnailFormat, WallOrder, order_pieces, plan_layer, render_thumbnail,
+    write_gcode,
 };
 use layerforge_path::{ExtrusionPath, Flow, InfillRole, WallLoop, Walls};
 use rayon::prelude::*;
@@ -124,17 +125,20 @@ fn bench_gcode(criterion: &mut Criterion) {
         height: mm(0.2),
         wall_order: WallOrder::InnerFirst,
         scarf: None,
-        unsupported: &[],
+        overhangs: &[],
     };
     let content = LayerContent {
         adhesion: Vec::new(),
         objects: vec![object],
     };
-    let stripes = stripes();
+    let bands = [OverhangBand {
+        share: 0.5,
+        area: stripes(),
+    }];
     let overhanging = LayerContent {
         adhesion: Vec::new(),
         objects: vec![ObjectLayer {
-            unsupported: &stripes,
+            overhangs: &bands,
             ..object
         }],
     };

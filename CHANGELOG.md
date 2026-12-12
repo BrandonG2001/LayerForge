@@ -8,6 +8,19 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Overhang speeds:
+  - **Settings:** `enable_overhang_speed` with `overhang_1_4_speed` to
+    `overhang_4_4_speed` (`GcodeSettings::overhang_speeds`). A wall
+    hanging out by up to a quarter, half, three quarters or all of its
+    width prints at that quarter's speed; zero keeps the wall's own.
+  - **Bands:** walls are now split by nested overhang bands
+    (`OverhangBand`, given as `ObjectLayer::overhangs`).
+    `Extrusion::overhang` holds the least share hanging out.
+  - **Fan:** the fan follows `overhang_fan_threshold`
+    (`CoolingSettings::overhang_fan_threshold`) and is checked on every
+    line, so a deeper overhang after a slight one switches it on.
+  - **Noise:** less than a tenth of the wall's width hanging out counts as
+    held up.
 - More infill patterns, for sparse infill and surfaces:
   - **`triangles`:** three sets of lines 60 degrees apart meeting at
     common points.
@@ -25,14 +38,12 @@ All notable changes to this project are documented here. The format follows
   - **Still noted:** `3dhoneycomb`.
 - Overhanging walls get the overhang fan:
   - **Where:** a wall overhangs where more than `overhang_fan_threshold`
-    of an outer wall's width (50% when not set) would hang past the layer
+    of an outer wall's width (25% when not set) would hang past the layer
     below (`unsupported_areas`, given as `ObjectLayer::unsupported`).
   - **How:** wall lines are cut where they cross into that area, at the
     crossing found by halving. The pieces over it are marked
     `Extrusion::overhang`, labelled `;TYPE:Overhang wall` and cooled at
     `overhang_fan_speed` (`CoolingSettings::overhang_fan_speed`).
-  - **Noted:** overhang speeds (`enable_overhang_speed`); overhanging
-    walls print at wall speed.
 - Slicing settings the slicer used to note as unsupported:
   - **`brim_type` "auto_brim"**: an object standing taller than three
     times its footprint's typical width (four times its area over its

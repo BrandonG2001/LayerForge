@@ -10,11 +10,11 @@
 //! printed together; runs are ordered for short travel and may be printed
 //! backwards, last line first, which keeps monotonic lines monotonic.
 
-use layerforge_core::{Coord, ExPolygon, Point2, Polygon};
+use layerforge_core::{Coord, Point2, Polygon};
 use layerforge_path::{ExtrusionPath, InfillRole, VariableWidthLine, Walls};
 
 use crate::order::{Piece, Visit, order_pieces};
-use crate::overhang::{Unsupported, split_overhangs};
+use crate::overhang::{Bands, OverhangBand, split_overhangs};
 use crate::scarf::{ScarfSettings, scarf};
 
 /// Farthest, in coordinate units (2 mm), a line may start from the start
@@ -128,9 +128,10 @@ pub struct Extrusion {
     /// Fraction of the bead's full amount of plastic laid: 1 except for
     /// ironing.
     pub flow_ratio: f64,
-    /// Whether it is a wall over area the layer below does not hold up,
-    /// cooled with the overhang fan.
-    pub overhang: bool,
+    /// For a wall over area the layer below does not hold up, the least
+    /// share of its width hanging out (see [`OverhangBand`]): it may get
+    /// the overhang fan and an overhang speed. `None` when held up.
+    pub overhang: Option<f64>,
 }
 
 impl Extrusion {
@@ -189,7 +190,7 @@ impl Extrusion {
             lowered: Vec::new(),
             feature: Feature::of(path.role),
             flow_ratio: path.flow_ratio,
-            overhang: false,
+            overhang: None,
         }
     }
 
@@ -204,7 +205,7 @@ impl Extrusion {
             lowered: Vec::new(),
             feature,
             flow_ratio: 1.0,
-            overhang: false,
+            overhang: None,
         }
     }
 }
@@ -240,9 +241,10 @@ pub struct ObjectLayer<'a> {
     pub wall_order: WallOrder,
     /// Scarf seams on wall loops, if any.
     pub scarf: Option<ScarfSettings>,
-    /// Where the layer below does not hold this layer up: walls over it
-    /// are split off as overhangs. Empty for none.
-    pub unsupported: &'a [ExPolygon],
+    /// Where walls hang out past the layer below, by how much, smallest
+    /// share first: walls are split where they cross from one band to
+    /// another. Empty for none.
+    pub overhangs: &'a [OverhangBand],
 }
 
 /// Everything printed on one layer.
@@ -383,15 +385,15 @@ pub fn plan_layer(content: &LayerContent, from: Point2) -> Vec<Extrusion> {
             }
         }
         at = print_island(&mut plan, loose, object.wall_order, at);
-        let unsupported = Unsupported::new(object.unsupported);
-        if !unsupported.is_empty() {
+        let bands = Bands::new(object.overhangs);
+        if !bands.is_empty() {
             // `split_off` moves the object's lines out of `plan`, to be put
             // back split.
             let lines = plan.split_off(first);
             plan.extend(
                 lines
                     .into_iter()
-                    .flat_map(|line| split_overhangs(line, &unsupported)),
+                    .flat_map(|line| split_overhangs(line, &bands)),
             );
         }
     }
@@ -449,7 +451,7 @@ fn islands(object: &ObjectLayer) -> (Vec<Island>, Island) {
             lowered: Vec::new(),
             feature: Feature::wall(wall.depth),
             flow_ratio: 1.0,
-            overhang: false,
+            overhang: None,
         };
         let hole = wall.path.signed_area_mm2() < 0.0;
         let extrusion = object
@@ -691,7 +693,7 @@ mod tests {
                 height: mm(0.2),
                 wall_order,
                 scarf: None,
-                unsupported: &[],
+                overhangs: &[],
             }],
         }
     }
@@ -763,28 +765,31 @@ mod tests {
     fn walls_over_unsupported_area_are_split_off() {
         let (walls, infill) = two_squares();
         // Everything right of x = 25 mm hangs over air.
-        let unsupported = layerforge_core::union(&[Polygon::new(vec![
-            at(25.0, -5.0),
-            at(40.0, -5.0),
-            at(40.0, 15.0),
-            at(25.0, 15.0),
-        ])]);
+        let bands = [OverhangBand {
+            share: 0.25,
+            area: layerforge_core::union(&[Polygon::new(vec![
+                at(25.0, -5.0),
+                at(40.0, -5.0),
+                at(40.0, 15.0),
+                at(25.0, 15.0),
+            ])]),
+        }];
         let mut content = content(&walls, &infill, WallOrder::InnerFirst);
-        content.objects[0].unsupported = &unsupported;
+        content.objects[0].overhangs = &bands;
 
         let plan = plan_layer(&content, at(0.0, 0.0));
 
         // The left square is held up; each wall of the right one is split.
-        let overhangs = plan.iter().filter(|line| line.overhang).count();
+        let overhangs = plan.iter().filter(|line| line.overhang.is_some()).count();
         assert!(overhangs >= 2, "{overhangs}");
         assert!(
             plan.iter()
-                .filter(|line| line.overhang)
+                .filter(|line| line.overhang == Some(0.25))
                 .all(|line| { line.points.iter().all(|point| point.x.to_mm() >= 24.99) })
         );
         assert!(
             plan.iter()
-                .all(|line| line.feature != Feature::Top || !line.overhang)
+                .all(|line| line.feature != Feature::Top || line.overhang.is_none())
         );
         // Pieces of one wall follow on without a gap.
         assert!(

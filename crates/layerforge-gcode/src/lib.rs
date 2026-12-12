@@ -30,6 +30,7 @@ pub use cooling::CoolingSettings;
 pub use error::GcodeError;
 pub use motion::{MachineLimits, MotionSettings};
 pub use order::{Piece, Visit, order_pieces};
+pub use overhang::OverhangBand;
 pub use plan::{Extrusion, Feature, LayerContent, ObjectLayer, WallOrder, plan_layer};
 pub use scarf::ScarfSettings;
 pub use template::{GcodeTemplates, fill_template, placeholders};

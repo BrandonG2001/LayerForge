@@ -234,7 +234,7 @@ mod tests {
             height: Coord::from_mm(0.2).expect("in range"),
             feature: Feature::OuterWall,
             flow_ratio: 1.0,
-            overhang: false,
+            overhang: None,
         }
     }
 
