@@ -17,8 +17,6 @@ const DEFAULT_TOWER_BRIM: f64 = 3.0;
 /// Room kept between the tower's brim and the objects or the bed's edge,
 /// in mm, for skirts, brims and the nozzle's approach.
 const TOWER_CLEARANCE: f64 = 10.0;
-/// The bed when the project does not give `printable_area`, in mm.
-const DEFAULT_BED: [f64; 4] = [0.0, 0.0, 220.0, 220.0];
 
 /// Add a prime tower to the planned layers when `enable_prime_tower` is
 /// on and some layer changes filament: `prime_tower_width` wide with a
@@ -80,30 +78,6 @@ fn flush_volumes(settings: &Settings) -> FlushVolumes {
         .unwrap_or(FlushVolumes::Uniform(DEFAULT_FLUSH_VOLUME * multiplier))
 }
 
-/// The bed's lowest and highest X and Y in mm, from `printable_area`'s
-/// corners (`0x0`, `220x0` and so on).
-fn bed_bounds(settings: &Settings) -> [f64; 4] {
-    let corners: Vec<(f64, f64)> = match settings.get("printable_area") {
-        Some(SettingValue::List(corners)) => corners
-            .iter()
-            .filter_map(|corner| {
-                let (x, y) = corner.split_once('x')?;
-                Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    if corners.len() < 3 {
-        return DEFAULT_BED;
-    }
-    corners.iter().fold(
-        [f64::MAX, f64::MAX, f64::MIN, f64::MIN],
-        |[low_x, low_y, high_x, high_y], &(x, y)| {
-            [low_x.min(x), low_y.min(y), high_x.max(x), high_y.max(y)]
-        },
-    )
-}
-
 /// The lowest and highest X and Y in mm of every object's outline on
 /// every layer, or `None` for an empty plate.
 fn objects_bounds(plate: &SlicedPlate) -> Option<[f64; 4]> {
@@ -140,7 +114,7 @@ fn tower_corner(
     if x != 0.0 || y != 0.0 {
         return Ok(Point2::from_mm(x, y)?);
     }
-    let [bed_low_x, bed_low_y, bed_high_x, bed_high_y] = bed_bounds(settings);
+    let [bed_low_x, bed_low_y, bed_high_x, bed_high_y] = settings.bed_bounds();
     let (width, depth) = (tower.width.to_mm(), depth.to_mm());
     let margin = tower.brim_width.to_mm() + TOWER_CLEARANCE;
     let middle = f64::midpoint(bed_low_x, bed_high_x) - width / 2.0;
@@ -202,16 +176,5 @@ mod tests {
         // One filament's matrix covers no change.
         let single = flush_volumes(&settings(&[("flush_volumes_matrix", list(&["0"]))]));
         assert_eq!(single, FlushVolumes::Uniform(DEFAULT_FLUSH_VOLUME));
-    }
-
-    #[test]
-    fn the_bed_comes_from_its_corners() {
-        let bed = bed_bounds(&settings(&[(
-            "printable_area",
-            list(&["0x0", "300x0", "300x250", "0x250"]),
-        )]));
-
-        assert_eq!(bed, [0.0, 0.0, 300.0, 250.0]);
-        assert_eq!(bed_bounds(&Settings::default()), DEFAULT_BED);
     }
 }

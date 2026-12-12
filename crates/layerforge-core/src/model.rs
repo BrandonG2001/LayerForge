@@ -16,6 +16,10 @@ pub enum SettingValue {
     List(Vec<String>),
 }
 
+/// The bed's lowest and highest X and Y in mm when a project does not give
+/// `printable_area`: a 220 mm square.
+pub const DEFAULT_BED: [f64; 4] = [0.0, 0.0, 220.0, 220.0];
+
 /// Named print settings, in key order.
 ///
 /// Used for a project's full settings and for per-object or per-part
@@ -100,6 +104,47 @@ impl Settings {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
+    }
+
+    /// The bed's lowest and highest X and Y in mm, from the corners listed
+    /// in `printable_area` (`0x0`, `220x0` and so on).
+    ///
+    /// # Returns
+    ///
+    /// `[low_x, low_y, high_x, high_y]`, or [`DEFAULT_BED`] when the setting
+    /// is missing or names fewer than three readable corners.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use layerforge_core::{SettingValue, Settings};
+    ///
+    /// let mut settings = Settings::default();
+    /// let corners = ["0x0", "300x0", "300x250", "0x250"].map(String::from);
+    /// settings.insert("printable_area", SettingValue::List(corners.to_vec()));
+    /// assert_eq!(settings.bed_bounds(), [0.0, 0.0, 300.0, 250.0]);
+    /// ```
+    #[must_use]
+    pub fn bed_bounds(&self) -> [f64; 4] {
+        let corners: Vec<(f64, f64)> = match self.get("printable_area") {
+            Some(SettingValue::List(corners)) => corners
+                .iter()
+                .filter_map(|corner| {
+                    let (x, y) = corner.split_once('x')?;
+                    Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        if corners.len() < 3 {
+            return DEFAULT_BED;
+        }
+        corners.iter().fold(
+            [f64::MAX, f64::MAX, f64::MIN, f64::MIN],
+            |[low_x, low_y, high_x, high_y], &(x, y)| {
+                [low_x.min(x), low_y.min(y), high_x.max(x), high_y.max(y)]
+            },
+        )
     }
 }
 
@@ -255,6 +300,19 @@ mod tests {
             vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
         )
         .expect("valid tetrahedron")
+    }
+
+    #[test]
+    fn a_bed_without_three_corners_is_the_default() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.bed_bounds(), DEFAULT_BED);
+
+        settings.insert(
+            "printable_area",
+            SettingValue::List(vec!["0x0".into(), "bad".into(), "300x250".into()]),
+        );
+
+        assert_eq!(settings.bed_bounds(), DEFAULT_BED);
     }
 
     #[test]
