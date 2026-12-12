@@ -2,7 +2,7 @@
 //! the model's printed parts and the bed's grid.
 
 use bytemuck::{Pod, Zeroable};
-use layerforge_core::glam::Vec3;
+use layerforge_core::glam::{Affine3A, Vec3};
 use layerforge_core::{Aabb, Model, PartKind};
 use rayon::prelude::{
     IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator, ParallelSliceMut,
@@ -47,32 +47,38 @@ pub struct LineVertex {
 /// # Arguments
 ///
 /// * `model` - The loaded model, in bed coordinates.
+/// * `transforms` - Each object's placement; objects past the end of the
+///   slice are drawn where they loaded.
 ///
 /// # Returns
 ///
 /// The vertices of a triangle list, built in parallel.
 #[must_use]
-pub fn model_vertices(model: &Model) -> Vec<MeshVertex> {
+pub fn model_vertices(model: &Model, transforms: &[Affine3A]) -> Vec<MeshVertex> {
     let parts = model
         .objects
         .iter()
         .zip(0_u32..)
         .flat_map(|(object, index)| {
+            let transform = transforms
+                .get(index as usize)
+                .copied()
+                .unwrap_or(Affine3A::IDENTITY);
             object
                 .parts
                 .iter()
                 .filter(|part| part.kind == PartKind::Normal)
-                .map(move |part| (index, &part.mesh))
+                .map(move |part| (index, transform, &part.mesh))
         });
     let total = parts
         .clone()
-        .map(|(_, mesh)| mesh.triangle_count() * 3)
+        .map(|(_, _, mesh)| mesh.triangle_count() * 3)
         .sum();
     // Allocated zeroed by the OS and filled in place in parallel: no
     // copying of pieces together afterwards.
     let mut vertices: Vec<MeshVertex> = bytemuck::zeroed_vec(total);
     let mut rest = vertices.as_mut_slice();
-    for (object, mesh) in parts {
+    for (object, transform, mesh) in parts {
         // `mem::take` swaps an empty slice into `rest` so its halves can
         // outlive this loop turn.
         let (part, after) = std::mem::take(&mut rest).split_at_mut(mesh.triangle_count() * 3);
@@ -82,7 +88,8 @@ pub fn model_vertices(model: &Model) -> Vec<MeshVertex> {
             .zip(mesh.triangles().par_iter())
             .with_min_len(PARALLEL_MIN_LEN)
             .for_each(|(out, triangle)| {
-                let [a, b, c] = triangle.map(|index| corners[index as usize]);
+                let [a, b, c] =
+                    triangle.map(|index| transform.transform_point3(corners[index as usize]));
                 // A degenerate triangle has no normal; zero leaves it unlit.
                 let normal = (b - a).cross(c - a).normalize_or_zero().to_array();
                 for (slot, corner) in out.iter_mut().zip([a, b, c]) {
@@ -233,7 +240,7 @@ mod tests {
 
     #[test]
     fn printed_parts_become_flat_shaded_triangles_tagged_with_their_object() {
-        let vertices = model_vertices(&two_cubes());
+        let vertices = model_vertices(&two_cubes(), &[]);
 
         // Two cubes of 12 triangles; the modifier is not drawn.
         assert_eq!(vertices.len(), 2 * 12 * 3);
@@ -251,6 +258,27 @@ mod tests {
         }
         // The bottom face points down.
         assert_eq!(vertices[0].normal, [0.0, 0.0, -1.0]);
+    }
+
+    #[test]
+    fn each_object_is_drawn_where_its_transform_puts_it() {
+        let lifted = Affine3A::from_translation(Vec3::new(0.0, 0.0, 7.0));
+
+        let vertices = model_vertices(&two_cubes(), &[Affine3A::IDENTITY, lifted]);
+
+        assert!(
+            (vertices[..36]
+                .iter()
+                .map(|vertex| vertex.position[2])
+                .fold(f32::MAX, f32::min))
+            .abs()
+                < 1e-6
+        );
+        let lowest = vertices[36..]
+            .iter()
+            .map(|vertex| vertex.position[2])
+            .fold(f32::MAX, f32::min);
+        assert!((lowest - 7.0).abs() < 1e-6);
     }
 
     #[test]

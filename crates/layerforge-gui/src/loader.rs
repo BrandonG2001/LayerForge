@@ -6,7 +6,6 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
 use eframe::egui::Context;
-use layerforge_core::glam::Vec3;
 use layerforge_core::{Aabb, Model, ModelObject, TriangleMesh};
 use layerforge_io::{IoError, read_model};
 
@@ -21,8 +20,8 @@ pub struct ObjectSummary {
     pub parts: usize,
     /// How many triangles its parts have.
     pub triangles: usize,
-    /// Width, depth and height in mm, or `None` with no vertices.
-    pub size: Option<Vec3>,
+    /// The box round its parts as loaded, or `None` with no vertices.
+    pub bounds: Option<Aabb>,
 }
 
 impl ObjectSummary {
@@ -42,10 +41,9 @@ impl ObjectSummary {
             name: object.name.clone(),
             parts: object.parts.len(),
             triangles: meshes().map(TriangleMesh::triangle_count).sum(),
-            size: meshes()
+            bounds: meshes()
                 .filter_map(TriangleMesh::bounding_box)
-                .reduce(Aabb::union)
-                .map(|bounds| bounds.size()),
+                .reduce(Aabb::union),
         }
     }
 }
@@ -80,7 +78,7 @@ pub fn load(path: &Path) -> Result<Loaded, IoError> {
     let model = read_model(path)?;
     Ok(Loaded {
         objects: model.objects.iter().map(ObjectSummary::new).collect(),
-        vertices: model_vertices(&model),
+        vertices: model_vertices(&model, &[]),
         bounds: model_bounds(&model),
         model,
     })
@@ -155,6 +153,8 @@ mod tests {
     use std::fs;
     use std::time::{Duration, Instant};
 
+    use layerforge_core::glam::Vec3;
+
     use super::*;
 
     const TRIANGLE_STL: &str = "solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\n\
@@ -185,7 +185,10 @@ mod tests {
         assert_eq!(loaded.vertices.len(), 3);
         assert_eq!(loaded.bounds.map(|bounds| bounds.max.x), Some(10.0));
         assert_eq!(loaded.objects[0].triangles, 1);
-        assert_eq!(loaded.objects[0].size, Some(Vec3::new(10.0, 10.0, 0.0)));
+        assert_eq!(
+            loaded.objects[0].bounds.map(|bounds| bounds.size()),
+            Some(Vec3::new(10.0, 10.0, 0.0))
+        );
     }
 
     #[test]

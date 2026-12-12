@@ -3,7 +3,9 @@
 
 use layerforge_core::glam::camera::rh::proj::directx::perspective;
 use layerforge_core::glam::camera::rh::view::look_at_mat4;
-use layerforge_core::glam::{Mat4, Vec2, Vec3};
+use layerforge_core::glam::{Mat4, Vec2, Vec3, Vec4};
+
+use crate::pick::Ray;
 
 /// Vertical field of view, in radians (45 degrees).
 const FIELD_OF_VIEW: f32 = std::f32::consts::FRAC_PI_4;
@@ -85,6 +87,50 @@ impl OrbitCamera {
         projection * look_at_mat4(self.eye(), self.target, Vec3::Z)
     }
 
+    /// The ray from the camera through a point of the view.
+    ///
+    /// # Arguments
+    ///
+    /// * `point` - The point as fractions of the view: (0, 0) top left,
+    ///   (1, 1) bottom right.
+    /// * `aspect` - The view's width divided by its height.
+    ///
+    /// # Returns
+    ///
+    /// A ray from the near plane, in mm.
+    #[must_use]
+    pub fn ray(&self, point: Vec2, aspect: f32) -> Ray {
+        let inverse = self.view_projection(aspect).inverse();
+        let device = Vec2::new(point.x * 2.0 - 1.0, 1.0 - point.y * 2.0);
+        let near = inverse.project_point3(device.extend(0.0));
+        let far = inverse.project_point3(device.extend(1.0));
+        Ray {
+            origin: near,
+            direction: far - near,
+        }
+    }
+
+    /// Where a point shows in the view.
+    ///
+    /// # Arguments
+    ///
+    /// * `point` - A position in mm.
+    /// * `aspect` - The view's width divided by its height.
+    ///
+    /// # Returns
+    ///
+    /// The point as fractions of the view, as [`OrbitCamera::ray`] takes
+    /// them (outside 0 to 1 when off screen), or `None` when it is behind
+    /// the camera.
+    #[must_use]
+    pub fn project(&self, point: Vec3, aspect: f32) -> Option<Vec2> {
+        let clip = self.view_projection(aspect) * Vec4::from((point, 1.0));
+        (clip.w > f32::EPSILON).then(|| {
+            let device = clip.truncate() / clip.w;
+            Vec2::new(f32::midpoint(device.x, 1.0), f32::midpoint(1.0, -device.y))
+        })
+    }
+
     /// Turn round the target, as when dragging with the left button.
     ///
     /// # Arguments
@@ -139,8 +185,6 @@ impl OrbitCamera {
 
 #[cfg(test)]
 mod tests {
-    use layerforge_core::glam::Vec4;
-
     use super::*;
 
     fn clip(camera: &OrbitCamera, point: Vec3) -> Vec3 {
@@ -181,6 +225,29 @@ mod tests {
                 "{point} off screen"
             );
         }
+    }
+
+    #[test]
+    fn a_ray_through_a_projected_point_passes_through_it() {
+        let camera = OrbitCamera::default();
+        let point = Vec3::new(40.0, 150.0, 12.0);
+
+        let on_screen = camera.project(point, 1.5).expect("the point is in front");
+        let ray = camera.ray(on_screen, 1.5);
+
+        let nearest = ray.origin
+            + ray.direction * (point - ray.origin).dot(ray.direction)
+                / ray.direction.length_squared();
+        assert!(
+            nearest.distance(point) < 1e-2,
+            "missed by {}",
+            nearest.distance(point)
+        );
+        assert!(
+            camera
+                .project(camera.eye() * 2.0 - camera.target(), 1.5)
+                .is_none()
+        );
     }
 
     #[test]

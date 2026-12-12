@@ -2,6 +2,10 @@
 
 struct Uniforms {
     view_projection: mat4x4<f32>,
+    // Extra transform of the selected object while it is dragged; the
+    // identity otherwise. A turn and an even scale, so it maps normals
+    // too once they are normalised again.
+    moving: mat4x4<f32>,
     // Camera position in mm; w is unused.
     eye: vec4<f32>,
     part_colour: vec4<f32>,
@@ -26,10 +30,16 @@ fn vs_mesh(
     @location(1) normal: vec3<f32>,
     @location(2) object: u32,
 ) -> MeshOutput {
+    var world = position;
+    var turned = normal;
+    if object == uniforms.selected {
+        world = (uniforms.moving * vec4<f32>(position, 1.0)).xyz;
+        turned = normalize((uniforms.moving * vec4<f32>(normal, 0.0)).xyz);
+    }
     var output: MeshOutput;
-    output.clip = uniforms.view_projection * vec4<f32>(position, 1.0);
-    output.world = position;
-    output.normal = normal;
+    output.clip = uniforms.view_projection * vec4<f32>(world, 1.0);
+    output.world = world;
+    output.normal = turned;
     output.object = object;
     return output;
 }

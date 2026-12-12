@@ -1,34 +1,35 @@
-//! The main window: menu bar, object list, status bar and the 3D view.
+//! The main window: menus, tool bar, object list, status bar and the 3D
+//! view.
 
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{
-    self, CentralPanel, Color32, Context, Panel, PointerButton, Rect, Sense, Ui, ViewportCommand,
-    pos2,
+    self, CentralPanel, Color32, Context, Key, KeyboardShortcut, Modifiers, Panel, PointerButton,
+    Pos2, Rect, Sense, Ui, ViewportCommand, pos2,
 };
 use eframe::egui_wgpu::RenderState;
-use layerforge_core::glam::Vec2;
-use layerforge_core::{Aabb, DEFAULT_BED, Model};
+use layerforge_core::glam::{Mat4, Vec2, Vec3};
+use layerforge_core::{DEFAULT_BED, Model};
+use layerforge_io::IoError;
 
 use crate::camera::OrbitCamera;
+use crate::document::Document;
+use crate::gizmo::{Drag, Gizmo, Handle, Tool, to_screen};
 use crate::gpu::{FrameView, SceneRenderer};
-use crate::loader::{Loaded, Loading, ObjectSummary};
-use crate::scene::{bed_lines, view_bounds};
+use crate::loader::{Loaded, Loading};
+use crate::pick::{Ray, pick};
+use crate::placement::Placement;
+use crate::scene::{bed_lines, model_vertices, view_bounds};
 use crate::theme::Theme;
 
 /// The smallest and largest interface zoom Ctrl+scroll reaches.
 pub const ZOOM_RANGE: (f32, f32) = (0.5, 3.0);
 /// File types the open dialog offers, as `read_model` knows them.
 const MODEL_EXTENSIONS: [&str; 5] = ["3mf", "stl", "obj", "step", "stp"];
-
-/// The open model file.
-#[derive(Debug)]
-struct Document {
-    path: PathBuf,
-    model: Model,
-    objects: Vec<ObjectSummary>,
-    bounds: Option<Aabb>,
-}
+const UNDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
+const REDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
+const REDO_SHIFTED: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z);
 
 /// The application's state between frames.
 pub struct LayerForgeApp {
@@ -40,6 +41,13 @@ pub struct LayerForgeApp {
     document: Option<Document>,
     loading: Option<Loading>,
     selected: Option<usize>,
+    tool: Tool,
+    /// A handle drag under way, with the placement it has reached.
+    drag: Option<(Drag, Placement)>,
+    /// The handle under the pointer, drawn brighter.
+    hovered: Option<Handle>,
+    /// Where the 3D view was last drawn, to place the pointer in it.
+    view_rect: Rect,
     status: String,
     /// The GPU side of the 3D view; `None` without a wgpu device, as in
     /// tests, where the view keeps its input handling but draws a plain
@@ -68,6 +76,10 @@ impl LayerForgeApp {
             document: None,
             loading: None,
             selected: None,
+            tool: Tool::default(),
+            drag: None,
+            hovered: None,
+            view_rect: Rect::NOTHING,
             status: "Open a model with File > Open, or drop one on the window.".into(),
             renderer: render_state.map(SceneRenderer::new),
         };
@@ -87,16 +99,62 @@ impl LayerForgeApp {
         &self.camera
     }
 
-    /// The open model, if one has loaded.
+    /// The open model as loaded, before any placement.
     #[must_use]
     pub fn model(&self) -> Option<&Model> {
-        self.document.as_ref().map(|document| &document.model)
+        self.document.as_ref().map(Document::model)
+    }
+
+    /// An object's placement on the bed.
+    ///
+    /// # Arguments
+    ///
+    /// * `object` - The object's index.
+    ///
+    /// # Returns
+    ///
+    /// The placement, or `None` with no model or no such object.
+    #[must_use]
+    pub fn placement(&self, object: usize) -> Option<Placement> {
+        self.document.as_ref()?.placement(object)
     }
 
     /// The index of the selected object.
     #[must_use]
     pub fn selected(&self) -> Option<usize> {
         self.selected
+    }
+
+    /// The tool the selected object's handles are for.
+    #[must_use]
+    pub fn tool(&self) -> Tool {
+        self.tool
+    }
+
+    /// The handles round the selected object, where it stands.
+    #[must_use]
+    pub fn gizmo(&self) -> Option<Gizmo> {
+        let bounds = self.document.as_ref()?.placed_bounds(self.selected?)?;
+        Some(Gizmo::new(&bounds))
+    }
+
+    /// Where a point in mm shows on screen, as the 3D view was last drawn.
+    ///
+    /// # Arguments
+    ///
+    /// * `point` - The point in mm.
+    ///
+    /// # Returns
+    ///
+    /// The screen position, or `None` behind the camera or before the view
+    /// has been drawn.
+    #[must_use]
+    pub fn screen_position(&self, point: Vec3) -> Option<Pos2> {
+        if !self.view_rect.is_positive() {
+            return None;
+        }
+        let fraction = self.camera.project(point, self.view_rect.aspect_ratio())?;
+        Some(to_screen(self.view_rect, fraction))
     }
 
     /// The status bar's message.
@@ -123,6 +181,29 @@ impl LayerForgeApp {
         self.loading = Some(Loading::start(path, ctx));
     }
 
+    /// Save the open model with every object where it now stands.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Where to write: a `3mf` project or an `stl` mesh.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IoError`] from writing, and
+    /// [`IoError::UnsupportedFormat`] with an empty extension when no
+    /// model is open.
+    pub fn save(&mut self, path: &Path) -> Result<(), IoError> {
+        let document = self.document.as_ref().ok_or(IoError::UnsupportedFormat {
+            extension: String::new(),
+        })?;
+        let result = document.save(path);
+        self.status = match &result {
+            Ok(()) => format!("Saved {}", file_name(path)),
+            Err(error) => format!("Could not save {}: {}", file_name(path), chain(error)),
+        };
+        result
+    }
+
     /// Draw the window and handle its input for one frame.
     ///
     /// # Arguments
@@ -144,10 +225,12 @@ impl LayerForgeApp {
             self.applied_theme = Some(self.theme);
         }
         zoom_interface(&ctx);
+        self.keyboard(&ctx);
         self.receive_dropped_file(&ctx);
         self.receive_loaded(&ctx);
 
         Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
+        Panel::top("tools").show(ui, |ui| self.tool_bar(ui));
         Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         Panel::left("objects")
             .default_size(220.0)
@@ -155,6 +238,36 @@ impl LayerForgeApp {
         CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.viewport(ui));
+    }
+
+    /// Tool keys (M, R, S) and undo and redo shortcuts.
+    fn keyboard(&mut self, ctx: &Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        // Ctrl+Shift+Z first: Ctrl+Z also matches it with Shift held.
+        let (undo, redo, tool) = ctx.input_mut(|input| {
+            let redo = input.consume_shortcut(&REDO_SHIFTED) || input.consume_shortcut(&REDO);
+            let undo = input.consume_shortcut(&UNDO);
+            let tool = [
+                (Key::M, Tool::Move),
+                (Key::R, Tool::Rotate),
+                (Key::S, Tool::Scale),
+            ]
+            .into_iter()
+            .find(|&(key, _)| input.consume_key(Modifiers::NONE, key))
+            .map(|(_, tool)| tool);
+            (undo, redo, tool)
+        });
+        if undo {
+            self.undo();
+        }
+        if redo {
+            self.redo();
+        }
+        if let Some(tool) = tool {
+            self.tool = tool;
+        }
     }
 
     /// Open the first file dropped on the window.
@@ -197,31 +310,21 @@ impl LayerForgeApp {
 
     /// Make a freshly read model the open one, and frame it.
     fn show_loaded(&mut self, path: PathBuf, loaded: Loaded) {
-        let Loaded {
-            model,
-            objects,
-            vertices,
-            bounds,
-        } = loaded;
         if let Some(renderer) = &mut self.renderer {
-            renderer.set_mesh(&vertices);
+            renderer.set_mesh(&loaded.vertices);
         }
-        self.set_bed(model.settings.bed_bounds());
-        let view = view_bounds(self.bed, bounds);
+        self.set_bed(loaded.model.settings.bed_bounds());
+        let view = view_bounds(self.bed, loaded.bounds);
         self.camera.frame(view.min, view.max);
         self.status = format!(
             "{}: {} objects, {} triangles",
             file_name(&path),
-            objects.len(),
-            vertices.len() / 3
+            loaded.objects.len(),
+            loaded.vertices.len() / 3
         );
         self.selected = None;
-        self.document = Some(Document {
-            path,
-            model,
-            objects,
-            bounds,
-        });
+        self.drag = None;
+        self.document = Some(Document::new(path, loaded));
     }
 
     /// Use a new bed size, and draw its grid.
@@ -232,28 +335,49 @@ impl LayerForgeApp {
         }
     }
 
+    /// Rebuild the drawn triangles after placements change.
+    fn refresh_mesh(&mut self) {
+        if let (Some(renderer), Some(document)) = (&mut self.renderer, &self.document) {
+            renderer.set_mesh(&model_vertices(document.model(), &document.transforms()));
+        }
+    }
+
+    fn undo(&mut self) {
+        if let Some(object) = self.document.as_mut().and_then(Document::undo) {
+            self.selected = Some(object);
+            self.refresh_mesh();
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some(object) = self.document.as_mut().and_then(Document::redo) {
+            self.selected = Some(object);
+            self.refresh_mesh();
+        }
+    }
+
     /// Point the camera at the bed and the model.
     fn frame_view(&mut self) {
-        let view = view_bounds(
-            self.bed,
-            self.document.as_ref().and_then(|document| document.bounds),
-        );
+        let view = view_bounds(self.bed, self.document.as_ref().and_then(Document::bounds));
         self.camera.frame(view.min, view.max);
     }
 
     fn menu_bar(&mut self, ui: &mut Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("File", |ui| {
-                if ui.button("Open...").clicked() {
-                    let picked = rfd::FileDialog::new()
-                        .add_filter("Models and projects", &MODEL_EXTENSIONS)
-                        .pick_file();
-                    if let Some(path) = picked {
-                        self.open(path, ui.ctx());
-                    }
+            ui.menu_button("File", |ui| self.file_menu(ui));
+            ui.menu_button("Edit", |ui| {
+                let (can_undo, can_redo) =
+                    self.document.as_ref().map_or((false, false), |document| {
+                        (document.history().can_undo(), document.history().can_redo())
+                    });
+                let shortcut = |shortcut: &KeyboardShortcut| ui.ctx().format_shortcut(shortcut);
+                let undo = egui::Button::new("Undo").shortcut_text(shortcut(&UNDO));
+                let redo = egui::Button::new("Redo").shortcut_text(shortcut(&REDO));
+                if ui.add_enabled(can_undo, undo).clicked() {
+                    self.undo();
                 }
-                if ui.button("Quit").clicked() {
-                    ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                if ui.add_enabled(can_redo, redo).clicked() {
+                    self.redo();
                 }
             });
             ui.menu_button("View", |ui| {
@@ -269,6 +393,42 @@ impl LayerForgeApp {
                     ui.ctx().set_zoom_factor(1.0);
                 }
             });
+        });
+    }
+
+    fn file_menu(&mut self, ui: &mut Ui) {
+        if ui.button("Open...").clicked() {
+            let picked = rfd::FileDialog::new()
+                .add_filter("Models and projects", &MODEL_EXTENSIONS)
+                .pick_file();
+            if let Some(path) = picked {
+                self.open(path, ui.ctx());
+            }
+        }
+        if ui
+            .add_enabled(self.document.is_some(), egui::Button::new("Save as..."))
+            .clicked()
+        {
+            let picked = rfd::FileDialog::new()
+                .add_filter("3MF project", &["3mf"])
+                .add_filter("STL mesh", &["stl"])
+                .set_file_name("plate.3mf")
+                .save_file();
+            if let Some(path) = picked {
+                // The status bar reports the outcome either way.
+                let _ = self.save(&path);
+            }
+        }
+        if ui.button("Quit").clicked() {
+            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+
+    fn tool_bar(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            for tool in Tool::ALL {
+                ui.selectable_value(&mut self.tool, tool, tool.label());
+            }
         });
     }
 
@@ -290,42 +450,82 @@ impl LayerForgeApp {
             ui.label("No model open.");
             return;
         };
-        ui.label(file_name(&document.path));
+        ui.label(file_name(document.path()));
         ui.separator();
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for (index, object) in document.objects.iter().enumerate() {
+            for (index, object) in document.objects().iter().enumerate() {
                 let selected = self.selected == Some(index);
                 if ui.selectable_label(selected, &object.name).clicked() {
                     self.selected = (!selected).then_some(index);
                 }
             }
         });
-        if let Some(object) = self.selected.and_then(|index| document.objects.get(index)) {
-            ui.separator();
-            ui.label(format!("Parts: {}", object.parts));
-            ui.label(format!("Triangles: {}", object.triangles));
-            if let Some(size) = object.size {
-                ui.label(format!(
-                    "Size: {:.1} x {:.1} x {:.1} mm",
-                    size.x, size.y, size.z
-                ));
-            }
+        let Some(index) = self.selected else {
+            return;
+        };
+        let Some(object) = document.objects().get(index) else {
+            return;
+        };
+        ui.separator();
+        ui.label(format!("Parts: {}", object.parts));
+        ui.label(format!("Triangles: {}", object.triangles));
+        if let Some(size) = document.placed_bounds(index).map(|bounds| bounds.size()) {
+            ui.label(format!(
+                "Size: {:.1} x {:.1} x {:.1} mm",
+                size.x, size.y, size.z
+            ));
+        }
+        if let Some(placement) = document.placement(index) {
+            ui.label(format!(
+                "Turned {:.1} deg, scaled {:.0}%",
+                placement.angle.to_degrees(),
+                placement.scale * 100.0
+            ));
         }
     }
 
-    /// The 3D view: left drag orbits, right or middle drag pans, scrolling
-    /// zooms and a double click frames everything.
+    /// The ray through a screen position in the 3D view.
+    fn ray_at(&self, position: Pos2) -> Ray {
+        let rect = self.view_rect;
+        let fraction = Vec2::new(
+            (position.x - rect.min.x) / rect.width(),
+            (position.y - rect.min.y) / rect.height(),
+        );
+        self.camera.ray(fraction, rect.aspect_ratio())
+    }
+
+    /// The handle under a screen position, for the selected object.
+    fn handle_at(&self, position: Pos2) -> Option<Handle> {
+        self.gizmo()?
+            .handle_at(self.tool, |point| self.screen_position(point), position)
+    }
+
+    /// The 3D view. Left drag moves the object or handle under the pointer
+    /// and otherwise orbits; right or middle drag pans; scrolling zooms; a
+    /// click selects; a double click frames everything.
     fn viewport(&mut self, ui: &mut Ui) {
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-        let drag = response.drag_delta();
-        let drag = Vec2::new(drag.x, drag.y);
+        self.view_rect = rect;
+        if response.drag_started_by(PointerButton::Primary) {
+            let press = ui.input(|input| input.pointer.press_origin());
+            self.drag = press.and_then(|press| self.start_drag(press));
+        }
+        let delta = response.drag_delta();
+        let delta = Vec2::new(delta.x, delta.y);
         if response.dragged_by(PointerButton::Primary) {
-            self.camera.orbit(drag);
+            match (&self.drag, response.interact_pointer_pos()) {
+                (Some(_), Some(pointer)) => self.continue_drag(pointer),
+                (Some(_), None) => {}
+                (None, _) => self.camera.orbit(delta),
+            }
+        }
+        if response.drag_stopped() {
+            self.finish_drag();
         }
         if response.dragged_by(PointerButton::Secondary)
             || response.dragged_by(PointerButton::Middle)
         {
-            self.camera.pan(drag, rect.height());
+            self.camera.pan(delta, rect.height());
         }
         if response.hovered() {
             // With Ctrl held egui turns scrolling into the interface zoom
@@ -333,10 +533,81 @@ impl LayerForgeApp {
             let scroll = ui.input(|input| input.smooth_scroll_delta.y);
             self.camera.zoom(scroll);
         }
+        if response.clicked_by(PointerButton::Primary)
+            && let Some(pointer) = response.interact_pointer_pos()
+        {
+            self.select_at(pointer);
+        }
         if response.double_clicked() {
             self.frame_view();
         }
+        self.hovered = match &self.drag {
+            Some((drag, _)) => Some(drag.handle),
+            None => response
+                .hover_pos()
+                .and_then(|pointer| self.handle_at(pointer)),
+        };
         self.paint_viewport(ui, rect);
+    }
+
+    /// Select the object under the pointer, or nothing over empty space.
+    fn select_at(&mut self, pointer: Pos2) {
+        let ray = self.ray_at(pointer);
+        self.selected = self
+            .document
+            .as_ref()
+            .and_then(|document| pick(document.model(), &document.transforms(), &ray))
+            .map(|(object, _)| object);
+    }
+
+    /// Begin dragging a handle of the selected object, or an object itself,
+    /// from where the button went down.
+    fn start_drag(&mut self, press: Pos2) -> Option<(Drag, Placement)> {
+        let document = self.document.as_ref()?;
+        let ray = self.ray_at(press);
+        // A handle wins over the object behind it.
+        let (object, handle, grab, centre) =
+            if let (Some(handle), Some(gizmo)) = (self.handle_at(press), self.gizmo()) {
+                let object = self.selected?;
+                (object, handle, ray.at_height(gizmo.centre.z)?, gizmo.centre)
+            } else {
+                let (object, t) = pick(document.model(), &document.transforms(), &ray)?;
+                let centre = Gizmo::new(&document.placed_bounds(object)?).centre;
+                (object, Handle::Body, ray.at(t), centre)
+            };
+        self.selected = Some(object);
+        let start = document.placement(object)?;
+        let drag = Drag {
+            object,
+            handle,
+            start,
+            grab,
+            centre,
+        };
+        Some((drag, start))
+    }
+
+    /// Follow the pointer with the dragged object.
+    fn continue_drag(&mut self, pointer: Pos2) {
+        let ray = self.ray_at(pointer);
+        if let Some((drag, placement)) = &mut self.drag
+            && let Some(point) = ray.at_height(drag.height())
+        {
+            *placement = drag.placement(point);
+        }
+    }
+
+    /// Keep where the drag left the object, as one edit.
+    fn finish_drag(&mut self) {
+        let Some((drag, placement)) = self.drag.take() else {
+            return;
+        };
+        if let Some(document) = &mut self.document {
+            document.place(drag.object, placement);
+        }
+        if placement != drag.start {
+            self.refresh_mesh();
+        }
     }
 
     fn paint_viewport(&mut self, ui: &mut Ui, rect: Rect) {
@@ -350,7 +621,18 @@ impl LayerForgeApp {
                 Rect::from_min_size(rect.min + egui::vec2(8.0, 8.0), egui::vec2(200.0, 20.0)),
                 note,
             );
+            self.paint_gizmo(ui, rect);
             return;
+        };
+        // While dragging, the GPU moves the object from where its vertices
+        // were built to where the drag has it.
+        let moving = match (&self.drag, &self.document) {
+            (Some((drag, placement)), Some(document)) => {
+                let built = document.transform_with(drag.object, &drag.start);
+                let now = document.transform_with(drag.object, placement);
+                Mat4::from(now * built.inverse())
+            }
+            _ => Mat4::IDENTITY,
         };
         let pixels_per_point = ui.ctx().pixels_per_point();
         // Sizes are small positive numbers, so the casts cannot wrap.
@@ -362,11 +644,42 @@ impl LayerForgeApp {
             view_projection: self.camera.view_projection(rect.aspect_ratio()),
             eye: self.camera.eye(),
             selected: self.selected.and_then(|index| u32::try_from(index).ok()),
+            moving,
             theme: self.theme,
         });
         let whole_texture = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         ui.painter()
             .image(texture, rect, whole_texture, Color32::WHITE);
+        self.paint_gizmo(ui, rect);
+    }
+
+    /// Draw the selected object's handles over the 3D view, where the
+    /// object is (mid-drag) or stands.
+    fn paint_gizmo(&self, ui: &Ui, rect: Rect) {
+        let (Some(document), Some(object)) = (&self.document, self.selected) else {
+            return;
+        };
+        let Some(loaded) = document
+            .objects()
+            .get(object)
+            .and_then(|summary| summary.bounds)
+        else {
+            return;
+        };
+        let placement = match &self.drag {
+            Some((drag, placement)) if drag.object == object => *placement,
+            _ => document.placement(object).unwrap_or_default(),
+        };
+        let bounds = crate::placement::transformed_bounds(
+            &loaded,
+            &document.transform_with(object, &placement),
+        );
+        Gizmo::new(&bounds).paint(
+            self.tool,
+            &ui.painter_at(rect),
+            |point| self.screen_position(point),
+            self.hovered,
+        );
     }
 }
 

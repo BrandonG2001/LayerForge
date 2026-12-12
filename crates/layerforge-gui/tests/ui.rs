@@ -2,20 +2,60 @@
 //! object list, the 3D view's mouse controls and Ctrl+scroll zoom. No GPU
 //! is needed: without one the 3D view keeps its input but draws no model.
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Event, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use layerforge_core::glam::Vec3;
 use layerforge_gui::LayerForgeApp;
 use layerforge_gui::app::ZOOM_RANGE;
+use layerforge_gui::gizmo::Tool;
 use layerforge_gui::theme::Theme;
 
 const TWO_TRIANGLES_STL: &str = "solid plate\n\
     facet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 30 0 0\nvertex 0 20 0\nendloop\nendfacet\n\
     facet normal 0 0 1\nouter loop\nvertex 30 0 0\nvertex 30 20 5\nvertex 0 20 0\nendloop\nendfacet\n\
     endsolid plate\n";
+
+/// A 20 mm cube standing in the middle of a 220 mm bed, as ASCII STL.
+fn cube_stl() -> String {
+    let corner = |index: usize| {
+        let bit = |mask: usize, low: f32, high: f32| if index & mask == 0 { low } else { high };
+        [
+            bit(1, 100.0, 120.0),
+            bit(2, 100.0, 120.0),
+            bit(4, 0.0, 20.0),
+        ]
+    };
+    let faces = [
+        [0, 2, 1],
+        [1, 2, 3],
+        [4, 5, 6],
+        [5, 7, 6],
+        [0, 1, 4],
+        [1, 5, 4],
+        [2, 6, 3],
+        [3, 6, 7],
+        [0, 4, 2],
+        [2, 4, 6],
+        [1, 3, 5],
+        [3, 7, 5],
+    ];
+    let mut stl = String::from("solid cube\n");
+    for face in faces {
+        stl.push_str("facet normal 0 0 0\nouter loop\n");
+        for index in face {
+            let [x, y, z] = corner(index);
+            writeln!(stl, "vertex {x} {y} {z}").expect("writing to a String cannot fail");
+        }
+        stl.push_str("endloop\nendfacet\n");
+    }
+    stl.push_str("endsolid cube\n");
+    stl
+}
 
 fn harness() -> Harness<'static, LayerForgeApp> {
     Harness::builder()
@@ -207,4 +247,201 @@ fn a_file_that_fails_to_load_says_why_and_keeps_the_old_model() {
             .starts_with("Could not open layerforge-gui-ui-bad.obj")
     );
     assert!(harness.state().model().is_some());
+}
+
+/// Press over one point of the bed's space, move over another in a few
+/// frames, and let go.
+fn drag(harness: &mut Harness<'static, LayerForgeApp>, from: Vec3, to: Vec3) {
+    let (from, to) = (screen(harness, from), screen(harness, to));
+    harness.hover_at(from);
+    harness.run();
+    harness.drag_at(from);
+    harness.run();
+    for step in 1..=4 {
+        #[allow(clippy::cast_precision_loss)]
+        harness.hover_at(from + (to - from) * (step as f32 / 4.0));
+        harness.run();
+    }
+    harness.drop_at(to);
+    harness.run();
+}
+
+fn screen(harness: &Harness<'static, LayerForgeApp>, point: Vec3) -> egui::Pos2 {
+    harness
+        .state()
+        .screen_position(point)
+        .expect("the point is in view")
+}
+
+/// Click the first object in the object list.
+fn select_first(harness: &mut Harness<'static, LayerForgeApp>) {
+    let name = harness
+        .state()
+        .model()
+        .map(|model| model.objects[0].name.clone())
+        .unwrap_or_default();
+    harness.get_by_label(&name).click();
+    harness.run();
+}
+
+/// A harness with the cube open and the 3D view drawn once.
+fn with_cube(file: &TemporaryFile) -> Harness<'static, LayerForgeApp> {
+    let mut harness = harness();
+    harness.run();
+    open(&mut harness, file);
+    harness
+}
+
+#[test]
+fn clicking_an_object_in_the_view_selects_it_and_clicking_the_bed_clears_it() {
+    let file = TemporaryFile::new("layerforge-gui-ui-pick.stl", &cube_stl());
+    let mut harness = with_cube(&file);
+
+    let top = screen(&harness, Vec3::new(110.0, 110.0, 20.0));
+    harness.hover_at(top);
+    harness.run();
+    harness.drag_at(top);
+    harness.drop_at(top);
+    harness.run();
+    assert_eq!(harness.state().selected(), Some(0));
+
+    let corner = screen(&harness, Vec3::new(10.0, 200.0, 0.0));
+    harness.hover_at(corner);
+    harness.run();
+    harness.drag_at(corner);
+    harness.drop_at(corner);
+    harness.run();
+    assert_eq!(harness.state().selected(), None);
+}
+
+#[test]
+fn dragging_an_object_moves_it_across_the_bed_and_undo_puts_it_back() {
+    let file = TemporaryFile::new("layerforge-gui-ui-move.stl", &cube_stl());
+    let mut harness = with_cube(&file);
+    let grab = Vec3::new(110.0, 110.0, 20.0);
+
+    drag(&mut harness, grab, grab + Vec3::new(30.0, -20.0, 0.0));
+
+    let offset = harness
+        .state()
+        .placement(0)
+        .expect("the cube is placed")
+        .offset;
+    assert!(
+        offset.distance(Vec3::new(30.0, -20.0, 0.0)) < 1.0,
+        "moved by {offset}"
+    );
+    assert_eq!(harness.state().selected(), Some(0));
+
+    harness.key_press_modifiers(Modifiers::COMMAND, egui::Key::Z);
+    harness.run();
+    assert_eq!(
+        harness
+            .state()
+            .placement(0)
+            .map(|placement| placement.offset),
+        Some(Vec3::ZERO)
+    );
+
+    harness.key_press_modifiers(Modifiers::COMMAND, egui::Key::Y);
+    harness.run();
+    assert_eq!(
+        harness
+            .state()
+            .placement(0)
+            .map(|placement| placement.offset),
+        Some(offset)
+    );
+}
+
+#[test]
+fn the_x_arrow_moves_along_x_only() {
+    let file = TemporaryFile::new("layerforge-gui-ui-arrow.stl", &cube_stl());
+    let mut harness = with_cube(&file);
+    select_first(&mut harness);
+    let gizmo = harness
+        .state()
+        .gizmo()
+        .expect("the selected cube has handles");
+    let tip = gizmo.centre + Vec3::X * gizmo.radius * 0.8;
+
+    drag(&mut harness, tip, tip + Vec3::new(15.0, 25.0, 0.0));
+
+    let offset = harness
+        .state()
+        .placement(0)
+        .expect("the cube is placed")
+        .offset;
+    assert!(
+        (offset.x - 15.0).abs() < 1.0 && offset.y == 0.0,
+        "moved by {offset}"
+    );
+}
+
+#[test]
+fn the_ring_turns_and_the_corner_scales_the_selected_object() {
+    let file = TemporaryFile::new("layerforge-gui-ui-turn.stl", &cube_stl());
+    let mut harness = with_cube(&file);
+    select_first(&mut harness);
+    let gizmo = harness
+        .state()
+        .gizmo()
+        .expect("the selected cube has handles");
+    let at =
+        |angle: f32, reach: f32| gizmo.centre + reach * Vec3::new(angle.cos(), angle.sin(), 0.0);
+
+    harness.key_press(egui::Key::R);
+    harness.run();
+    assert_eq!(harness.state().tool(), Tool::Rotate);
+    let quarter = std::f32::consts::FRAC_PI_2;
+    drag(
+        &mut harness,
+        at(0.0, gizmo.radius),
+        at(quarter, gizmo.radius),
+    );
+    let angle = harness
+        .state()
+        .placement(0)
+        .expect("the cube is placed")
+        .angle;
+    assert!((angle - quarter).abs() < 0.05, "turned by {angle}");
+
+    harness.get_by_label(Tool::Scale.label()).click();
+    harness.run();
+    let corner = -std::f32::consts::FRAC_PI_4;
+    let gizmo = harness
+        .state()
+        .gizmo()
+        .expect("the selected cube has handles");
+    let at = |reach: f32| gizmo.centre + reach * Vec3::new(corner.cos(), corner.sin(), 0.0);
+    drag(&mut harness, at(gizmo.radius), at(gizmo.radius * 1.5));
+    let scale = harness
+        .state()
+        .placement(0)
+        .expect("the cube is placed")
+        .scale;
+    assert!((scale - 1.5).abs() < 0.05, "scaled by {scale}");
+}
+
+#[test]
+fn saving_writes_the_plate_as_arranged() {
+    let file = TemporaryFile::new("layerforge-gui-ui-save.stl", &cube_stl());
+    let mut harness = with_cube(&file);
+    let grab = Vec3::new(110.0, 110.0, 20.0);
+    drag(&mut harness, grab, grab + Vec3::new(-40.0, 0.0, 0.0));
+    let saved = TemporaryFile(std::env::temp_dir().join("layerforge-gui-ui-saved.3mf"));
+
+    harness.state_mut().save(&saved.0).expect("the plate saves");
+
+    let model = layerforge_io::read_model(&saved.0).expect("the plate reads back");
+    let bounds = model.objects[0].parts[0]
+        .mesh
+        .bounding_box()
+        .expect("the cube has vertices");
+    assert!(
+        (bounds.min.x - 60.0).abs() < 1.0,
+        "saved at {}",
+        bounds.min.x
+    );
+    assert!(harness.state().status().starts_with("Saved"));
 }
