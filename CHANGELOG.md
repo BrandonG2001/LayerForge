@@ -8,6 +8,30 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Arranging objects in the desktop interface:
+  - **Picking:** clicking an object in the 3D view selects it, and
+    clicking empty space clears the selection. A ray from the camera is
+    tested against the printed parts' triangles in parallel; a million
+    triangles take under a millisecond.
+  - **Handles:**
+    - The tool bar (or M, R and S) picks the move arrows, a turning ring
+      or a scaling square. They are drawn on the bed round the selected
+      object.
+    - Dragging an object moves it across the bed.
+    - The X and Y arrows move it along one axis.
+    - The ring turns it about the vertical.
+    - The square scales it evenly about the middle of its bottom, so it
+      stays on the bed.
+  - **Placements:** each object keeps its mesh as loaded plus a placement
+    (move, turn, scale). While dragging, the GPU moves the object with
+    one matrix; the vertices are rebuilt only when the drag ends.
+  - **Undo and redo:** Edit > Undo and Redo, Ctrl+Z, and Ctrl+Y or
+    Ctrl+Shift+Z step through placement changes exactly.
+  - **Saving:** File > Save as writes the arranged plate as a 3MF
+    project or an STL mesh.
+  - The object list shows the selected object's placed size, turn and
+    scale.
+
 - Desktop interface (`layerforge-gui`, Phase 7):
   - **Window:** an egui window with a File and View menu, an object
     list, a status bar and a 3D view. Models and projects open from the

@@ -29,7 +29,14 @@ cargo build --release
 
 ### Desktop interface
 
-`layerforge-gui [FILE]` opens a window; give it a model or project, use File > Open, or drop a file on the window. In the 3D view, drag with the left button to orbit, with the right or middle button to pan, scroll to zoom and double-click to frame the bed and the model. Ctrl+scroll zooms the whole interface (between 50% and 300%), and View > Theme switches between the dark (default), light, dark blue and gray themes. Clicking an object in the list highlights it and shows its parts, triangles and size.
+`layerforge-gui [FILE]` opens a window; give it a model or project, use File > Open, or drop a file on the window. In the 3D view, drag with the left button to orbit, with the right or middle button to pan, scroll to zoom and double-click to frame the bed and the model. Ctrl+scroll zooms the whole interface (between 50% and 300%), and View > Theme switches between the dark (default), light, dark blue and gray themes. Clicking an object, in the list or in the view, selects it and shows its parts, triangles, size, turn and scale.
+
+To arrange the plate:
+- Drag an object to move it across the bed.
+- Pick a tool from the tool bar or with a key: Move (M), Rotate (R) or Scale (S).
+- Drag that tool's handles: the arrows move along X or Y, the ring turns about the vertical, and the square scales evenly.
+- Ctrl+Z undoes a change; Ctrl+Y or Ctrl+Shift+Z redoes it.
+- File > Save as writes the arranged plate as a 3MF project or an STL mesh.
 
 The 3D view draws with wgpu: Direct3D 12 or Vulkan on Windows, Vulkan or OpenGL on Linux. Linux file dialogs go through the desktop portal (`xdg-desktop-portal`), with no GTK needed.
 

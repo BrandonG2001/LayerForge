@@ -5,8 +5,12 @@
 
 pub mod app;
 pub mod camera;
+pub mod document;
+pub mod gizmo;
 pub mod gpu;
 pub mod loader;
+pub mod pick;
+pub mod placement;
 pub mod scene;
 pub mod theme;
 

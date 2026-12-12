@@ -32,6 +32,7 @@ const SELECTED_COLOUR: [f32; 4] = [0.95, 0.42, 0.08, 1.0];
 #[repr(C)]
 struct Uniforms {
     view_projection: [[f32; 4]; 4],
+    moving: [[f32; 4]; 4],
     eye: [f32; 4],
     part_colour: [f32; 4],
     selected_colour: [f32; 4],
@@ -52,6 +53,9 @@ pub struct FrameView {
     pub eye: Vec3,
     /// The highlighted object.
     pub selected: Option<u32>,
+    /// Where the selected object is being dragged, from where its
+    /// vertices were last built; the identity when it is not.
+    pub moving: Mat4,
     /// The interface theme, for the background and grid colours.
     pub theme: Theme,
 }
@@ -386,6 +390,7 @@ fn uniforms(view: &FrameView) -> Uniforms {
     };
     Uniforms {
         view_projection: view.view_projection.to_cols_array_2d(),
+        moving: view.moving.to_cols_array_2d(),
         eye: view.eye.extend(1.0).to_array(),
         part_colour: PART_COLOUR,
         selected_colour: SELECTED_COLOUR,
@@ -412,9 +417,9 @@ mod tests {
 
     #[test]
     fn the_uniform_block_matches_the_shader_layout() {
-        // 64 for the matrix, 4 x 16 for the vectors, 16 for the selection
-        // rounded up.
-        assert_eq!(std::mem::size_of::<Uniforms>(), 144);
+        // 64 for each matrix, 4 x 16 for the vectors, 16 for the
+        // selection rounded up.
+        assert_eq!(std::mem::size_of::<Uniforms>(), 208);
     }
 
     #[test]
@@ -445,6 +450,7 @@ mod tests {
             view_projection: Mat4::IDENTITY,
             eye: Vec3::ONE,
             selected: None,
+            moving: Mat4::IDENTITY,
             theme: Theme::Light,
         };
 

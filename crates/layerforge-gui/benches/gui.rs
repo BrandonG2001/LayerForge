@@ -9,6 +9,8 @@ use egui_kittest::Harness;
 use layerforge_core::glam::Vec3;
 use layerforge_core::{Model, ModelObject, TriangleMesh};
 use layerforge_gui::LayerForgeApp;
+use layerforge_core::glam::Affine3A;
+use layerforge_gui::pick::{Ray, pick};
 use layerforge_gui::scene::{bed_lines, model_vertices};
 
 /// A UV sphere of about a million triangles, as big as a detailed print.
@@ -46,7 +48,15 @@ fn bench_scene(criterion: &mut Criterion) {
         ..Model::default()
     };
     criterion.bench_function("model_vertices_1m_triangles", |bencher| {
-        bencher.iter(|| model_vertices(black_box(&model)));
+        bencher.iter(|| model_vertices(black_box(&model), &[]));
+    });
+    // A ray down through the sphere's middle: every triangle is tested.
+    let ray = Ray {
+        origin: Vec3::new(0.0, 0.0, 200.0),
+        direction: Vec3::NEG_Z,
+    };
+    criterion.bench_function("pick_1m_triangles", |bencher| {
+        bencher.iter(|| pick(black_box(&model), &[Affine3A::IDENTITY], black_box(&ray)));
     });
     criterion.bench_function("bed_lines_350mm", |bencher| {
         bencher.iter(|| bed_lines(black_box([0.0, 0.0, 350.0, 350.0])));
