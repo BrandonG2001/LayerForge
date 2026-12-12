@@ -8,7 +8,7 @@
 
 use rayon::prelude::*;
 
-use crate::expolygon::{difference, intersection, union_each};
+use crate::expolygon::{difference, intersection, union_each, union_regions};
 use crate::{Coord, CoreError, ExPolygon, Layer, ModelObject, PartKind, slice_mesh, slice_object};
 
 /// An object's layers, split into regions that share settings.
@@ -58,6 +58,54 @@ impl SlicedObject {
             self.areas.get(layer).and_then(|areas| areas.get(region))
         };
         area.map_or(&[], Vec::as_slice)
+    }
+
+    /// The area of every layer covered by some of the regions, merged.
+    ///
+    /// # Arguments
+    ///
+    /// * `keep` - Whether a region, by its index in
+    ///   [`SlicedObject::regions`], is taken.
+    ///
+    /// # Returns
+    ///
+    /// Each layer's merged area, bottom up.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use layerforge_core::{Coord, ModelObject, TriangleMesh, fixed_layers, slice_object_regions};
+    /// use layerforge_core::glam::Vec3;
+    ///
+    /// let mesh = TriangleMesh::new(
+    ///     vec![Vec3::ZERO, Vec3::X * 6.0, Vec3::Y * 6.0, Vec3::Z * 6.0],
+    ///     vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]],
+    /// )?;
+    /// let object = ModelObject::from_mesh("tet", mesh);
+    /// let mm = |value| Coord::from_mm(value).expect("in range");
+    /// let layers = fixed_layers(mm(6.0), mm(0.2), mm(0.2))?;
+    /// let sliced = slice_object_regions(&object, &layers, mm(0.0))?;
+    ///
+    /// assert_eq!(sliced.merged_areas(|_| true), sliced.outline());
+    /// assert!(sliced.merged_areas(|_| false).iter().all(Vec::is_empty));
+    /// # Ok::<(), layerforge_core::CoreError>(())
+    /// ```
+    #[must_use]
+    pub fn merged_areas(&self, keep: impl Fn(usize) -> bool) -> Vec<Vec<ExPolygon>> {
+        let picked: Vec<usize> = (0..self.regions.len())
+            .filter(|&index| keep(index))
+            .collect();
+        if picked.len() == self.regions.len() {
+            return self.outline.clone();
+        }
+        (0..self.outline.len())
+            .into_par_iter()
+            .map(|layer| {
+                picked.iter().fold(Vec::new(), |merged, &region| {
+                    union_regions(&merged, self.area(layer, region))
+                })
+            })
+            .collect()
     }
 }
 
@@ -282,6 +330,26 @@ mod tests {
         assert_eq!(sliced.area(4, 0), &[] as &[ExPolygon]);
         assert!((area(sliced.area(4, 1)) - 40.0).abs() < 1e-9);
         assert!((area(sliced.area(4, 2)) - 60.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn regions_merge_into_one_area_without_seams() {
+        let (mut object, layers) = block();
+        object.parts.push(part(
+            PartKind::Modifier,
+            Vec3::new(-1.0, -1.0, -1.0),
+            Vec3::new(6.0, 11.0, 3.0),
+            settings("wall_loops", "4"),
+        ));
+        object.parts[0].settings = settings("wall_loops", "2");
+        let sliced = slice_object_regions(&object, &layers, Coord::default()).expect("in range");
+
+        let merged = sliced.merged_areas(|region| region > 0);
+
+        // Both halves of the block, as one square.
+        assert_eq!(merged[4].len(), 1);
+        assert_eq!(merged[4][0].holes, Vec::<crate::Polygon>::new());
+        assert!((area(&merged[4]) - 100.0).abs() < 1e-9);
     }
 
     #[test]

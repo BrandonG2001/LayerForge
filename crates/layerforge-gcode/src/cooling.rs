@@ -199,6 +199,7 @@ mod tests {
             feature,
             flow_ratio: 1.0,
             overhang: None,
+            filament: 0,
         }
     }
 

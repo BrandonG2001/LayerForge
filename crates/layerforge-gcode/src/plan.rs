@@ -132,6 +132,8 @@ pub struct Extrusion {
     /// share of its width hanging out (see [`OverhangBand`]): it may get
     /// the overhang fan and an overhang speed. `None` when held up.
     pub overhang: Option<f64>,
+    /// The filament it prints with, from 0.
+    pub filament: usize,
 }
 
 impl Extrusion {
@@ -191,6 +193,7 @@ impl Extrusion {
             feature: Feature::of(path.role),
             flow_ratio: path.flow_ratio,
             overhang: None,
+            filament: 0,
         }
     }
 
@@ -206,6 +209,7 @@ impl Extrusion {
             feature,
             flow_ratio: 1.0,
             overhang: None,
+            filament: 0,
         }
     }
 }
@@ -245,6 +249,9 @@ pub struct ObjectLayer<'a> {
     /// share first: walls are split where they cross from one band to
     /// another. Empty for none.
     pub overhangs: &'a [OverhangBand],
+    /// The filament its walls and infill print with, from 0; its support
+    /// prints with whichever is loaded.
+    pub filament: usize,
 }
 
 /// Everything printed on one layer.
@@ -315,14 +322,20 @@ impl Island {
 
 /// Put everything printed on a layer in printing order.
 ///
+/// The skirt, brims, raft and support print first with the filament
+/// already loaded, then the objects filament by filament: the loaded one
+/// first, then the others in order, so each filament is loaded at most
+/// once a layer.
+///
 /// # Arguments
 ///
 /// * `content` - What the layer prints.
 /// * `from` - Where the nozzle is before the layer starts.
+/// * `filament` - The filament loaded before the layer starts, from 0.
 ///
 /// # Returns
 ///
-/// The layer's extrusions in printing order.
+/// The layer's extrusions in printing order, each naming its filament.
 ///
 /// # Examples
 ///
@@ -341,13 +354,14 @@ impl Island {
 /// }];
 /// let content = LayerContent { adhesion: vec![&skirt], objects: Vec::new() };
 ///
-/// let plan = plan_layer(&content, at(0.0));
+/// let plan = plan_layer(&content, at(0.0), 1);
 ///
 /// assert_eq!(plan.len(), 1);
+/// assert_eq!(plan[0].filament, 1);
 /// # Ok::<(), layerforge_path::PathError>(())
 /// ```
 #[must_use]
-pub fn plan_layer(content: &LayerContent, from: Point2) -> Vec<Extrusion> {
+pub fn plan_layer(content: &LayerContent, from: Point2, filament: usize) -> Vec<Extrusion> {
     let mut plan: Vec<Extrusion> = content
         .adhesion
         .iter()
@@ -364,7 +378,27 @@ pub fn plan_layer(content: &LayerContent, from: Point2) -> Vec<Extrusion> {
         .map(Extrusion::from_path)
         .collect();
     at = append_ordered(&mut plan, runs(support), at, |_| true);
-    for object in &content.objects {
+    for line in &mut plan {
+        line.filament = filament;
+    }
+    let mut filaments: Vec<usize> = content
+        .objects
+        .iter()
+        .map(|object| object.filament)
+        .collect();
+    filaments.sort_unstable();
+    filaments.dedup();
+    // The loaded filament moves to the front; the rest stay in order.
+    if let Some(loaded) = filaments.iter().position(|&known| known == filament) {
+        filaments[..=loaded].rotate_right(1);
+    }
+    let objects = filaments.iter().flat_map(|&filament| {
+        content
+            .objects
+            .iter()
+            .filter(move |object| object.filament == filament)
+    });
+    for object in objects {
         let first = plan.len();
         let bands = Bands::new(object.overhangs);
         let (islands, loose) = islands(object, &bands);
@@ -395,6 +429,9 @@ pub fn plan_layer(content: &LayerContent, from: Point2) -> Vec<Extrusion> {
                     .into_iter()
                     .flat_map(|line| split_overhangs(line, &bands)),
             );
+        }
+        for line in &mut plan[first..] {
+            line.filament = object.filament;
         }
     }
     plan
@@ -452,6 +489,7 @@ fn islands(object: &ObjectLayer, bands: &Bands) -> (Vec<Island>, Island) {
             feature: Feature::wall(wall.depth),
             flow_ratio: 1.0,
             overhang: None,
+            filament: 0,
         };
         let hole = wall.path.signed_area_mm2() < 0.0;
         // A seam hanging out too far gets no scarf: its ramp would print
@@ -703,6 +741,7 @@ mod tests {
                 wall_order,
                 scarf: None,
                 overhangs: &[],
+                filament: 0,
             }],
         }
     }
@@ -714,6 +753,7 @@ mod tests {
         let plan = plan_layer(
             &content(&walls, &infill, WallOrder::InnerFirst),
             at(0.0, 0.0),
+            0,
         );
 
         let features: Vec<Feature> = plan.iter().map(|line| line.feature).collect();
@@ -739,6 +779,7 @@ mod tests {
         let plan = plan_layer(
             &content(&walls, &infill, WallOrder::OuterFirst),
             at(0.0, 0.0),
+            0,
         );
 
         assert_eq!(plan[0].feature, Feature::OuterWall);
@@ -757,6 +798,7 @@ mod tests {
         let plan = plan_layer(
             &content(&walls, &[], WallOrder::InnerOuterInner),
             at(0.0, 0.0),
+            0,
         );
 
         // Each loop's inset tells its depth.
@@ -786,7 +828,7 @@ mod tests {
         let mut content = content(&walls, &infill, WallOrder::InnerFirst);
         content.objects[0].overhangs = &bands;
 
-        let plan = plan_layer(&content, at(0.0, 0.0));
+        let plan = plan_layer(&content, at(0.0, 0.0), 0);
 
         // The left square is held up; each wall of the right one is split.
         let overhangs = plan.iter().filter(|line| line.overhang.is_some()).count();
@@ -828,7 +870,7 @@ mod tests {
             ..ScarfSettings::default()
         });
 
-        let plan = plan_layer(&content, at(0.0, 0.0));
+        let plan = plan_layer(&content, at(0.0, 0.0), 0);
 
         let outer: Vec<&Extrusion> = plan
             .iter()
@@ -849,7 +891,7 @@ mod tests {
         content.adhesion.push(&skirt);
         content.objects[0].support = &support;
 
-        let plan = plan_layer(&content, at(0.0, 0.0));
+        let plan = plan_layer(&content, at(0.0, 0.0), 0);
 
         assert_eq!(plan[0].feature, Feature::Skirt);
         assert_eq!(plan[1].feature, Feature::Support);
@@ -871,6 +913,7 @@ mod tests {
         let plan = plan_layer(
             &content(&walls, &infill, WallOrder::InnerFirst),
             at(0.0, 1.0),
+            0,
         );
 
         // The near patch first, each patch's rows together and all
@@ -891,8 +934,41 @@ mod tests {
         let plan = plan_layer(
             &content(&walls, &infill, WallOrder::InnerFirst),
             at(0.0, 0.0),
+            0,
         );
 
         assert_eq!(plan.len(), 1);
+    }
+
+    #[test]
+    fn objects_print_filament_by_filament_starting_with_the_loaded_one() {
+        let walls = [0.0, 20.0, 40.0].map(|x0| Walls {
+            loops: vec![wall(x0, 0.2, 0)],
+            ..Walls::default()
+        });
+        let support = [line(60.0, 0.0, InfillRole::Support)];
+        let object = |walls, filament| ObjectLayer {
+            filament,
+            ..content(walls, &[], WallOrder::InnerFirst).objects[0]
+        };
+        let content = LayerContent {
+            adhesion: Vec::new(),
+            objects: vec![
+                object(&walls[0], 2),
+                ObjectLayer {
+                    support: &support,
+                    ..object(&walls[1], 0)
+                },
+                object(&walls[2], 1),
+            ],
+        };
+
+        let plan = plan_layer(&content, at(0.0, 0.0), 1);
+
+        // Support with what is loaded, then 1, then the others in order.
+        let filaments: Vec<usize> = plan.iter().map(|line| line.filament).collect();
+        assert_eq!(filaments, [1, 1, 0, 2]);
+        assert_eq!(plan[0].feature, Feature::Support);
+        assert!(plan[1].start().x > at(40.0, 0.0).x);
     }
 }

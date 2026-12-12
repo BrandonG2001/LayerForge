@@ -8,6 +8,28 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Multi-material, by part:
+  - **Filament per part:** each object's and part's `extruder` picks its
+    filament. An object whose parts use several gets walls and infill
+    round each filament's area (`SlicedObject::merged_areas`), and the
+    slice summary lists its filaments.
+  - **Planning:** `ObjectLayer::filament` and `Extrusion::filament`;
+    `plan_layer` takes the filament loaded and prints the skirt, brims,
+    raft and support with it, then the objects filament by filament,
+    the loaded one first, so each is loaded at most once a layer.
+  - **Changes:** the writer retracts (wiping), writes
+    `change_filament_gcode` (`GcodeTemplates::change_filament`, with
+    `[previous_extruder]`, `[next_extruder]` and `[toolchange_z]`; `T<n>`
+    when empty), waits for the new filament's nozzle temperature, travels
+    to the next line and pushes the filament back.
+    `[initial_extruder]` is the first filament printed.
+  - **Per filament** (`Filament`, `GcodeSettings::filaments`): diameter,
+    flow ratio, density and nozzle temperatures from the lists of
+    `filament_diameter`, `filament_flow_ratio`, `filament_density`,
+    `nozzle_temperature` and `nozzle_temperature_initial_layer`; the
+    weight used adds up filament by filament.
+  - **Notes:** there is no prime tower or flushing yet, and
+    `support_filament` and `support_interface_filament` are not followed.
 - **`3dhoneycomb` infill** (`InfillPattern::Honeycomb3d`): the walls of
   stacked truncated octahedra cut by each layer, so the octagons and
   diamonds grow, shrink and shift with height and repeat every cube
@@ -382,6 +404,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- `Temperatures` holds the bed's temperatures only; the nozzle's moved
+  to each `Filament`. `GcodeSettings::filament_diameter`,
+  `extrusion_multiplier` and `filament_density` moved there too.
 - `Flow::cross_section_mm2` is worked out from the width and height, so
   it also holds for round strands.
 - `SurfaceFill` gains `bridge`; bridges no longer use the internal solid

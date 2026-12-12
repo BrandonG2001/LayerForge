@@ -37,5 +37,6 @@ pub use template::{GcodeTemplates, fill_template, placeholders};
 pub use thumbnail::{Thumbnail, ThumbnailFormat, render_thumbnail};
 pub use travel::{RetractionMethod, RetractionSettings, ZHop};
 pub use writer::{
-    Flavor, GcodeSettings, GcodeSummary, PerFeature, PlannedLayer, Temperatures, write_gcode,
+    Filament, Flavor, GcodeSettings, GcodeSummary, PerFeature, PlannedLayer, Temperatures,
+    write_gcode,
 };

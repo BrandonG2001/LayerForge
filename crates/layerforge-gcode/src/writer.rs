@@ -145,14 +145,9 @@ pub enum Flavor {
     Klipper,
 }
 
-/// Nozzle and bed temperatures in degrees Celsius; zero leaves a heater
-/// off.
+/// Bed temperatures in degrees Celsius; zero leaves the heater off.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Temperatures {
-    /// The nozzle on the first layer.
-    pub nozzle_first_layer: f64,
-    /// The nozzle from the second layer on.
-    pub nozzle: f64,
     /// The bed on the first layer.
     pub bed_first_layer: f64,
     /// The bed from the second layer on.
@@ -163,23 +158,72 @@ impl Default for Temperatures {
     /// Creality Print's PLA temperatures on a high-temperature plate.
     fn default() -> Self {
         Self {
-            nozzle_first_layer: 220.0,
-            nozzle: 220.0,
             bed_first_layer: 50.0,
             bed: 50.0,
         }
     }
 }
 
+/// One filament the printer can load.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Filament {
+    /// Its diameter in mm.
+    pub diameter: f64,
+    /// Scales every extrusion, to calibrate its flow.
+    pub extrusion_multiplier: f64,
+    /// Its density in g/cm^3, to weigh what is used.
+    pub density: f64,
+    /// The nozzle's temperature for it on the first layer, in degrees
+    /// Celsius; zero leaves the heater as it is.
+    pub nozzle_first_layer: f64,
+    /// The nozzle's temperature for it from the second layer on.
+    pub nozzle: f64,
+}
+
+impl Filament {
+    /// 1.75 mm PLA at Creality Print's temperatures, fed as calculated.
+    pub const PLA: Self = Self {
+        diameter: 1.75,
+        extrusion_multiplier: 1.0,
+        density: 1.24,
+        nozzle_first_layer: 220.0,
+        nozzle: 220.0,
+    };
+
+    /// Cross-section in mm^2.
+    fn area(&self) -> f64 {
+        PI * self.diameter * self.diameter / 4.0
+    }
+
+    /// Grams in each mm fed.
+    fn grams_per_mm(&self) -> f64 {
+        self.area() * self.density / 1000.0
+    }
+
+    /// The nozzle's temperature for it, on the first layer or later.
+    fn nozzle_on(&self, first_layer: bool) -> f64 {
+        if first_layer {
+            self.nozzle_first_layer
+        } else {
+            self.nozzle
+        }
+    }
+}
+
+impl Default for Filament {
+    /// [`Filament::PLA`].
+    fn default() -> Self {
+        Self::PLA
+    }
+}
+
 /// How plastic is fed and how fast the nozzle moves.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GcodeSettings {
-    /// Filament diameter in mm.
-    pub filament_diameter: f64,
-    /// Scales every extrusion, to calibrate a filament's flow.
-    pub extrusion_multiplier: f64,
-    /// Filament density in g/cm^3, to weigh the filament used.
-    pub filament_density: f64,
+    /// The filaments lines print with, by [`Extrusion::filament`]; a
+    /// filament past the end is taken to be the first, and with none,
+    /// [`Filament::PLA`].
+    pub filaments: Vec<Filament>,
     /// Print and travel speeds in mm/s.
     pub speeds: PerFeature,
     /// Acceleration, jerk and pressure advance, and the printer's limits.
@@ -209,7 +253,7 @@ pub struct GcodeSettings {
     pub cooling: CoolingSettings,
     /// The firmware written for.
     pub flavor: Flavor,
-    /// Nozzle and bed temperatures.
+    /// Bed temperatures.
     pub temperatures: Temperatures,
     /// Custom G-code, with the settings' placeholders filled in; each
     /// layer's `[layer_num]` (from 0) and `[layer_z]` are filled in here.
@@ -221,9 +265,7 @@ impl Default for GcodeSettings {
     /// retraction, leaving acceleration and jerk to the firmware.
     fn default() -> Self {
         Self {
-            filament_diameter: 1.75,
-            extrusion_multiplier: 1.0,
-            filament_density: 1.24,
+            filaments: vec![Filament::PLA],
             speeds: PerFeature::default_speeds(),
             motion: MotionSettings::default(),
             arc_tolerance: None,
@@ -242,6 +284,24 @@ impl Default for GcodeSettings {
 }
 
 impl GcodeSettings {
+    /// The filament numbered `index` (from 0).
+    ///
+    /// # Arguments
+    ///
+    /// * `index` - The filament's number, as in [`Extrusion::filament`].
+    ///
+    /// # Returns
+    ///
+    /// The filament, the first one if there is no such filament, or
+    /// [`Filament::PLA`] if there are none.
+    #[must_use]
+    pub fn filament(&self, index: usize) -> &Filament {
+        self.filaments
+            .get(index)
+            .or_else(|| self.filaments.first())
+            .unwrap_or(&Filament::PLA)
+    }
+
     /// The speed `feature` prints at on layer `number` (from 0) in mm/s:
     /// the first layer's speed on the first layer, rising evenly to the
     /// feature's own over [`Self::slow_down_layers`].
@@ -396,6 +456,7 @@ impl GcodeSummary {
 ///     feature: Feature::Skirt,
 ///     flow_ratio: 1.0,
 ///     overhang: None,
+///     filament: 0,
 /// };
 /// let layers = [PlannedLayer {
 ///     z: mm(0.2),
@@ -417,7 +478,12 @@ pub fn write_gcode<W: Write>(
     settings: &GcodeSettings,
 ) -> Result<GcodeSummary, GcodeError> {
     let mut out = BufWriter::new(out);
-    out.write_all(prelude(layers.len(), settings).as_bytes())?;
+    // The filament loaded at the start: the first one printed with.
+    let mut filament = layers
+        .iter()
+        .find_map(|layer| layer.extrusions.first())
+        .map_or(0, |line| line.filament);
+    out.write_all(prelude(layers.len(), settings, filament).as_bytes())?;
     // How each layer is cooled, from its own lines alone.
     let coolings: Vec<LayerCooling> = layers
         .par_iter()
@@ -433,7 +499,8 @@ pub fn write_gcode<W: Write>(
         .collect();
     // Where each layer starts: the line printed last before it, whose end
     // the nozzle is at and which it wipes back along, the height it was
-    // printed at, and the fan speed and acceleration the layer before left.
+    // printed at, the filament loaded, and the fan speed and acceleration
+    // the layer before left.
     let mut line = None;
     let mut z = layers.first().map_or(0.0, |layer| layer.z.to_mm());
     let mut fan = None;
@@ -446,6 +513,7 @@ pub fn write_gcode<W: Write>(
             let entry = Entry {
                 line,
                 z,
+                filament,
                 fan,
                 commanded,
                 cooling: *cooling,
@@ -453,6 +521,7 @@ pub fn write_gcode<W: Write>(
             if let Some(last) = layer.extrusions.last() {
                 line = Some(last);
                 z = layer.z.to_mm();
+                filament = last.filament;
                 fan = Some(settings.cooling.feature_fan(last, cooling.fan, number));
                 commanded = settings.motion.commanded(Some(last.feature), number == 0);
             } else {
@@ -475,8 +544,6 @@ pub fn write_gcode<W: Write>(
             summary.add(totals);
         }
     }
-    summary.filament_g =
-        summary.filament_mm * filament_area(settings) * settings.filament_density / 1000.0;
     out.write_all(line_block(&settings.templates.end).as_bytes())?;
     writeln!(
         out,
@@ -493,10 +560,10 @@ pub fn write_gcode<W: Write>(
 }
 
 /// Everything before the first layer: a header, the thumbnails, the layer
-/// count for Klipper, heating unless the start G-code heats, the start
-/// G-code, pressure advance, then absolute positions and relative
-/// extrusion.
-fn prelude(layer_count: usize, settings: &GcodeSettings) -> String {
+/// count for Klipper, heating (for the `filament` loaded first) unless the
+/// start G-code heats, the start G-code, pressure advance, then absolute
+/// positions and relative extrusion.
+fn prelude(layer_count: usize, settings: &GcodeSettings, filament: usize) -> String {
     let mut text = format!("; generated by LayerForge {}\n", env!("CARGO_PKG_VERSION"));
     for thumbnail in &settings.thumbnails {
         text.push_str(&thumbnail_block(thumbnail));
@@ -510,23 +577,16 @@ fn prelude(layer_count: usize, settings: &GcodeSettings) -> String {
         .any(|command| start.contains(command));
     if !heated {
         let temperatures = settings.temperatures;
+        let nozzle = settings.filament(filament).nozzle_first_layer;
         for (command, value, note) in [
             ("M140", temperatures.bed_first_layer, "set bed temperature"),
-            (
-                "M104",
-                temperatures.nozzle_first_layer,
-                "set nozzle temperature",
-            ),
+            ("M104", nozzle, "set nozzle temperature"),
             (
                 "M190",
                 temperatures.bed_first_layer,
                 "wait for bed temperature",
             ),
-            (
-                "M109",
-                temperatures.nozzle_first_layer,
-                "wait for nozzle temperature",
-            ),
+            ("M109", nozzle, "wait for nozzle temperature"),
         ] {
             if value > 0.0 {
                 let _ = writeln!(text, "{command} S{value:.0} ; {note}");
@@ -554,11 +614,6 @@ fn line_block(block: &str) -> String {
     }
 }
 
-/// Cross-section of the filament in mm^2.
-fn filament_area(settings: &GcodeSettings) -> f64 {
-    PI * settings.filament_diameter * settings.filament_diameter / 4.0
-}
-
 /// A number as short as it can be written: `0.2`, not `0.200`.
 fn short_number(value: f64) -> String {
     let text = format!("{value:.3}");
@@ -583,6 +638,8 @@ struct Entry<'a> {
     line: Option<&'a Extrusion>,
     /// The height in mm that line was printed at.
     z: f64,
+    /// The filament loaded.
+    filament: usize,
     /// The fan speed before the layer, if set.
     fan: Option<f64>,
     /// The acceleration and jerk set before the layer.
@@ -616,6 +673,7 @@ fn format_layer(
         z: layer.z.to_mm(),
         first_layer: number == 0,
         number,
+        filament: entry.filament,
         cooling: entry.cooling,
         fan: entry.fan,
         commanded: entry.commanded,
@@ -636,14 +694,9 @@ fn format_layer(
         ),
     };
     let templates = &settings.templates;
-    let fill = |template: &str| {
-        line_block(&fill_template(template, |name, _| match name {
-            "layer_num" => Some(number.to_string()),
-            "layer_z" => Some(short_number(layer.z.to_mm())),
-            _ => None,
-        }))
-    };
-    head.text.push_str(&fill(&templates.before_layer_change));
+    let [before, after] = [&templates.before_layer_change, &templates.layer_change]
+        .map(|template| line_block(&head.fill(template, &[])));
+    head.text.push_str(&before);
     // Writing to a `String` cannot fail, so its results are dropped.
     let _ = writeln!(
         head.text,
@@ -651,7 +704,7 @@ fn format_layer(
         z = head.z,
         height = layer.height.to_mm(),
     );
-    head.text.push_str(&fill(&templates.layer_change));
+    head.text.push_str(&after);
     if settings.flavor == Flavor::Klipper {
         let _ = writeln!(
             head.text,
@@ -660,16 +713,7 @@ fn format_layer(
         );
     }
     if number == 1 {
-        // The second layer goes to the ordinary temperatures.
-        let temperatures = settings.temperatures;
-        for (command, first, later) in [
-            ("M104", temperatures.nozzle_first_layer, temperatures.nozzle),
-            ("M140", temperatures.bed_first_layer, temperatures.bed),
-        ] {
-            if later > 0.0 && (later - first).abs() > f64::EPSILON {
-                let _ = writeln!(head.text, "{command} S{later:.0}");
-            }
-        }
+        head.leave_first_layer_temperatures();
     }
     let layer_fan = head.cooling.fan;
     head.set_fan(layer_fan);
@@ -685,8 +729,18 @@ fn format_layer(
     let mut previous = entry.line;
     let mut label = None;
     for line in &layer.extrusions {
+        // After loading another filament the nozzle travels from wherever
+        // the change left it, and pushes the filament back.
+        let mut pulled_back = false;
+        if line.filament != head.filament {
+            pulled_back = head.change_filament(previous, line);
+            previous = None;
+        }
         // The layer's first line moves the nozzle to the layer's height.
         head.travel(previous, line, label.is_none());
+        if pulled_back {
+            head.unretract();
+        }
         let line_label = if line.overhang.is_some() {
             "Overhang wall"
         } else {
@@ -718,6 +772,8 @@ struct Head<'a> {
     first_layer: bool,
     /// The layer's number, from 0.
     number: usize,
+    /// The filament loaded.
+    filament: usize,
     /// How the layer is cooled.
     cooling: LayerCooling,
     /// The fan speed last set, in percent.
@@ -735,6 +791,78 @@ struct Head<'a> {
 }
 
 impl Head<'_> {
+    /// Fill in a template's layer number and height, and the `extra`
+    /// placeholders given by name.
+    fn fill(&self, template: &str, extra: &[(&str, String)]) -> String {
+        fill_template(template, |name, _| match name {
+            "layer_num" => Some(self.number.to_string()),
+            "layer_z" => Some(short_number(self.z)),
+            _ => extra
+                .iter()
+                .find(|(known, _)| *known == name)
+                .map(|(_, value)| value.clone()),
+        })
+    }
+
+    /// Go from the first layer's temperatures to the ordinary ones, for
+    /// the filament loaded.
+    fn leave_first_layer_temperatures(&mut self) {
+        let temperatures = self.settings.temperatures;
+        let filament = self.settings.filament(self.filament);
+        for (command, first, later) in [
+            ("M104", filament.nozzle_first_layer, filament.nozzle),
+            ("M140", temperatures.bed_first_layer, temperatures.bed),
+        ] {
+            if later > 0.0 && (later - first).abs() > f64::EPSILON {
+                let _ = writeln!(self.text, "{command} S{later:.0}");
+            }
+        }
+    }
+
+    /// Load `next`'s filament: retract (wiping back along `previous`),
+    /// write the change G-code, and heat the nozzle for the new filament
+    /// if it wants another temperature.
+    ///
+    /// Returns whether the filament was pulled back, to be pushed in again
+    /// once the nozzle reaches the next line.
+    fn change_filament(&mut self, previous: Option<&Extrusion>, next: &Extrusion) -> bool {
+        let settings = self.settings;
+        let retraction = settings.retraction;
+        let retracts = previous.is_some()
+            && (retraction.length > 0.0 || retraction.method == RetractionMethod::Firmware);
+        if retracts {
+            self.set_motion(None);
+            self.retract(previous);
+        }
+        let template = &settings.templates.change_filament;
+        let change = if template.trim().is_empty() {
+            format!("T{}", next.filament)
+        } else {
+            let z = short_number(self.z);
+            self.fill(
+                template,
+                &[
+                    ("previous_extruder", self.filament.to_string()),
+                    ("next_extruder", next.filament.to_string()),
+                    ("toolchange_z", z),
+                ],
+            )
+        };
+        let _ = writeln!(
+            self.text,
+            "; filament change {} to {}",
+            self.filament, next.filament
+        );
+        self.text.push_str(&line_block(&change));
+        let wanted = settings.filament(next.filament).nozzle_on(self.first_layer);
+        let had = settings.filament(self.filament).nozzle_on(self.first_layer);
+        if wanted > 0.0 && (wanted - had).abs() > f64::EPSILON {
+            let _ = writeln!(self.text, "M109 S{wanted:.0} ; wait for nozzle temperature");
+        }
+        self.filament = next.filament;
+        retracts
+    }
+
     /// End the move being written, adding an `F` word if the feedrate
     /// changes.
     fn end_move(&mut self, speed: f64) {
@@ -932,15 +1060,30 @@ impl Head<'_> {
         if lift > 0.0 {
             self.emit("G1", None, Some(self.z), None, retraction.lift_speed);
         }
-        if retract && retraction.method == RetractionMethod::Firmware {
+        if retract {
+            self.unretract();
+        }
+    }
+
+    /// Push the filament back after a retraction, with the extra amount
+    /// that makes up for ooze.
+    fn unretract(&mut self) {
+        let retraction = self.settings.retraction;
+        if retraction.method == RetractionMethod::Firmware {
             self.text.push_str("G11 ; unretract\n");
             self.planner
                 .extrude_only(retraction.length, retraction.deretraction_speed);
-        } else if retract {
+        } else {
             let feed = retraction.length + retraction.restart_extra;
-            self.totals.filament_mm += retraction.restart_extra;
+            self.add_feed(retraction.restart_extra);
             self.emit("G1", None, None, Some(feed), retraction.deretraction_speed);
         }
+    }
+
+    /// Count `feed` mm of the loaded filament as used.
+    fn add_feed(&mut self, feed: f64) {
+        self.totals.filament_mm += feed;
+        self.totals.filament_g += feed * self.settings.filament(self.filament).grams_per_mm();
     }
 
     /// Rise `lift` mm up a helix of two half turns from `start`, the first
@@ -1045,7 +1188,8 @@ impl Head<'_> {
     fn extrude(&mut self, line: &Extrusion) {
         let settings = self.settings;
         self.set_motion(Some(line.feature));
-        let feed_per_volume = settings.extrusion_multiplier / filament_area(settings);
+        let filament = settings.filament(line.filament);
+        let feed_per_volume = filament.extrusion_multiplier / filament.area();
         let cooling = settings.cooling;
         let full_speed = settings.line_speed(line, self.number);
         let speed_factor = self.cooling.speed_factor;
@@ -1114,7 +1258,7 @@ impl Head<'_> {
                 });
             if distance > 0.0 {
                 self.totals.extruded_mm += distance;
-                self.totals.filament_mm += feed;
+                self.add_feed(feed);
                 if let Some(arc) = arc {
                     self.emit_arc(&points[start..=end], arc, feed, speed);
                 } else {
@@ -1157,6 +1301,7 @@ mod tests {
             feature,
             flow_ratio: 1.0,
             overhang: None,
+            filament: 0,
         }
     }
 
@@ -1343,15 +1488,15 @@ mod tests {
     fn templates_frame_the_print_and_each_layer() {
         let settings = GcodeSettings {
             flavor: Flavor::Klipper,
-            temperatures: Temperatures {
+            filaments: vec![Filament {
                 nozzle: 210.0,
-                ..Temperatures::default()
-            },
+                ..Filament::PLA
+            }],
             templates: GcodeTemplates {
                 start: "START_PRINT".to_owned(),
                 end: "END_PRINT\n\n".to_owned(),
                 before_layer_change: ";BEFORE [layer_num] [layer_z] [other]".to_owned(),
-                layer_change: String::new(),
+                ..GcodeTemplates::default()
             },
             ..GcodeSettings::default()
         };
@@ -1862,5 +2007,59 @@ mod tests {
     fn thin_beads_are_elliptical() {
         assert!((bead_area(0.1, 0.2) - PI * 0.02 / 4.0).abs() < 1e-12);
         assert!((bead_area(0.2, 0.2) - PI * 0.04 / 4.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn another_filament_is_loaded_with_the_change_gcode_and_its_temperature() {
+        let second = Extrusion {
+            filament: 1,
+            ..line(vec![at(20.0, 0.0), at(30.0, 0.0)], Feature::Sparse)
+        };
+        let layers = [
+            layer(
+                0.2,
+                vec![
+                    line(vec![at(0.0, 0.0), at(10.0, 0.0)], Feature::Sparse),
+                    second.clone(),
+                ],
+            ),
+            layer(0.4, vec![second]),
+        ];
+        let settings = GcodeSettings {
+            filaments: vec![
+                Filament::PLA,
+                Filament {
+                    density: 2.48,
+                    nozzle_first_layer: 240.0,
+                    ..Filament::PLA
+                },
+            ],
+            templates: GcodeTemplates {
+                change_filament: "CHANGE [previous_extruder] [next_extruder] [toolchange_z]"
+                    .to_owned(),
+                ..GcodeTemplates::default()
+            },
+            ..GcodeSettings::default()
+        };
+
+        let (text, summary) = with(&layers, &settings);
+        let (plain_text, plain) = with(&layers, &GcodeSettings::default());
+
+        // Pulled back (wiping), changed, heated, then pushed back in at
+        // the next line's start.
+        let change = text.find("CHANGE 0 1 0.2\n").expect("changes once");
+        let before = &text[..change];
+        let after = &text[change..];
+        assert!(before.ends_with("; filament change 0 to 1\n"));
+        assert!(before.contains("G1 E-0.56"));
+        assert!(after.starts_with("CHANGE 0 1 0.2\nM109 S240"));
+        let unretract = after.find("G1 E0.8").expect("pushes back");
+        assert!(after[..unretract].contains("G0 X20.000 Y0.000"));
+        assert_eq!(text.matches("CHANGE 0").count(), 1);
+        // The default writes `T` and changes nothing else.
+        assert!(plain_text.contains("; filament change 0 to 1\nT1\nG0"));
+        // Two of the three lines are in a filament twice as dense.
+        assert!((summary.filament_g / plain.filament_g - 5.0 / 3.0).abs() < 1e-9);
+        assert!((summary.filament_mm - plain.filament_mm).abs() < 1e-9);
     }
 }

@@ -267,6 +267,7 @@ mod tests {
             feature: Feature::OuterWall,
             flow_ratio: 1.0,
             overhang: None,
+            filament: 0,
         }
     }
 
