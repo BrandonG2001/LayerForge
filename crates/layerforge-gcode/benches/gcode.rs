@@ -1,18 +1,20 @@
 //! Planning and writing 300 layers of 25 square islands, each with three
 //! walls and 40 infill lines: about 1,800 lines a layer, also with every
 //! island's walls half over unsupported area; and drawing a thumbnail of
-//! an 80,000-triangle surface.
+//! an 80,000-triangle surface. Writing is also timed with a filament
+//! change on every layer.
 
 use std::hint::black_box;
 use std::io::sink;
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::measurement::WallTime;
+use criterion::{BenchmarkGroup, Criterion, criterion_group, criterion_main};
 use layerforge_core::glam::Vec3;
 use layerforge_core::{Coord, ExPolygon, Point2, Polygon, TriangleMesh};
 use layerforge_gcode::{
-    DetourLimit, GcodeSettings, LayerContent, ObjectLayer, OverhangBand, Piece, PlannedLayer,
-    RetractionSettings, ThumbnailFormat, WallOrder, order_pieces, plan_layer, render_thumbnail,
-    write_gcode,
+    DetourLimit, Filament, GcodeSettings, LayerContent, ObjectLayer, OverhangBand, Piece,
+    PlannedLayer, RetractionSettings, ThumbnailFormat, WallOrder, order_pieces, plan_layer,
+    render_thumbnail, write_gcode,
 };
 use layerforge_path::{ExtrusionPath, Flow, InfillRole, WallLoop, Walls};
 use rayon::prelude::*;
@@ -115,6 +117,53 @@ fn stripes() -> Vec<ExPolygon> {
         .collect()
 }
 
+/// Writing the planned layers plainly, with arcs, avoiding walls, and in
+/// two filaments.
+fn bench_writes(group: &mut BenchmarkGroup<WallTime>, layers: &[PlannedLayer]) {
+    group.bench_function("write_300_layers", |bencher| {
+        bencher.iter(|| write_gcode(sink(), black_box(layers), &GcodeSettings::default()));
+    });
+    let arcs = GcodeSettings {
+        arc_tolerance: Some(0.012),
+        ..GcodeSettings::default()
+    };
+    group.bench_function("write_300_layers_with_arcs", |bencher| {
+        bencher.iter(|| write_gcode(sink(), black_box(layers), &arcs));
+    });
+    let avoiding = GcodeSettings {
+        avoid_crossing_walls: Some(DetourLimit::Unlimited),
+        retraction: RetractionSettings {
+            reduce_infill_retraction: true,
+            ..RetractionSettings::default()
+        },
+        ..GcodeSettings::default()
+    };
+    group.bench_function("write_300_layers_avoiding_walls", |bencher| {
+        bencher.iter(|| write_gcode(sink(), black_box(layers), &avoiding));
+    });
+    let two_filaments = in_two_filaments(layers);
+    let changing = GcodeSettings {
+        filaments: vec![Filament::PLA; 2],
+        ..GcodeSettings::default()
+    };
+    group.bench_function("write_300_layers_two_filaments", |bencher| {
+        bencher.iter(|| write_gcode(sink(), black_box(&two_filaments), &changing));
+    });
+}
+
+/// The layers with the second half of each in another filament: a
+/// change a layer.
+fn in_two_filaments(layers: &[PlannedLayer]) -> Vec<PlannedLayer> {
+    let mut changed = layers.to_vec();
+    for layer in &mut changed {
+        let half = layer.extrusions.len() / 2;
+        for line in &mut layer.extrusions[half..] {
+            line.filament = 1;
+        }
+    }
+    changed
+}
+
 fn bench_gcode(criterion: &mut Criterion) {
     let flow = Flow::new(mm(0.4), mm(0.2)).expect("valid");
     let (walls, infill) = islands(flow);
@@ -126,6 +175,7 @@ fn bench_gcode(criterion: &mut Criterion) {
         wall_order: WallOrder::InnerFirst,
         scarf: None,
         overhangs: &[],
+        filament: 0,
     };
     let content = LayerContent {
         adhesion: Vec::new(),
@@ -151,7 +201,7 @@ fn bench_gcode(criterion: &mut Criterion) {
                 PlannedLayer {
                     z,
                     height: mm(0.2),
-                    extrusions: plan_layer(black_box(content), Point2::default()),
+                    extrusions: plan_layer(black_box(content), Point2::default(), 0),
                     outer_walls: content.outer_walls(),
                     infill_areas: content.infill_areas(),
                 }
@@ -177,27 +227,7 @@ fn bench_gcode(criterion: &mut Criterion) {
     group.bench_function("plan_300_layers_with_overhangs", |bencher| {
         bencher.iter(|| plan_all(&overhanging));
     });
-    group.bench_function("write_300_layers", |bencher| {
-        bencher.iter(|| write_gcode(sink(), black_box(&layers), &GcodeSettings::default()));
-    });
-    let arcs = GcodeSettings {
-        arc_tolerance: Some(0.012),
-        ..GcodeSettings::default()
-    };
-    group.bench_function("write_300_layers_with_arcs", |bencher| {
-        bencher.iter(|| write_gcode(sink(), black_box(&layers), &arcs));
-    });
-    let avoiding = GcodeSettings {
-        avoid_crossing_walls: Some(DetourLimit::Unlimited),
-        retraction: RetractionSettings {
-            reduce_infill_retraction: true,
-            ..RetractionSettings::default()
-        },
-        ..GcodeSettings::default()
-    };
-    group.bench_function("write_300_layers_avoiding_walls", |bencher| {
-        bencher.iter(|| write_gcode(sink(), black_box(&layers), &avoiding));
-    });
+    bench_writes(&mut group, &layers);
     let mesh = surface();
     group.bench_function("thumbnail_300px_80k_triangles", |bencher| {
         bencher.iter(|| {

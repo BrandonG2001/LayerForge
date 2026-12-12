@@ -60,3 +60,9 @@ shared doc: https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt. Tick items there 
 - [x] More infill patterns: triangles, tri-hexagon, crosshatch, Hilbert curve,
       Archimedean chords, octagram spiral
 - [x] 3D honeycomb infill
+- [x] Phase 6: filament per object and part, filament changes (`change_filament_gcode`),
+      per-filament diameter, flow, density and temperatures
+- [ ] Phase 6: per-face colour painting (needs a painted 3MF from Creality Print)
+- [ ] Phase 6: tool-change sequences for Creality CFS
+- [ ] Phase 6: prime tower and flush volume matrix
+- [ ] Phase 6: flush into infill, objects or support

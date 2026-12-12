@@ -18,6 +18,11 @@ pub struct GcodeTemplates {
     pub before_layer_change: String,
     /// Written at the start of every layer, after the layer comments.
     pub layer_change: String,
+    /// Written to load another filament, after retracting; its
+    /// `[previous_extruder]`, `[next_extruder]`, `[layer_num]`,
+    /// `[layer_z]` and `[toolchange_z]` are filled in as it is written.
+    /// Empty writes `T` and the filament's number.
+    pub change_filament: String,
 }
 
 /// Fill in the placeholders of a template.

@@ -118,10 +118,9 @@ pub struct ObjectSlices {
     region_labels: Vec<String>,
     /// Surfaces of each region on each layer, `[layer][region]`.
     surfaces: Vec<Vec<LayerSurfaces>>,
-    /// Walls of each layer, around the whole object.
-    walls: Vec<Walls>,
-    /// Infill lines of each layer.
-    infill: Vec<Vec<ExtrusionPath>>,
+    /// What each filament prints, in filament order; one piece round the
+    /// whole object when it uses one filament.
+    pieces: Vec<FilamentPiece>,
     /// Support of each layer; empty when supports are off.
     supports: Vec<SupportLayer>,
     /// The brim round the first layer.
@@ -132,6 +131,34 @@ pub struct ObjectSlices {
     settings: Settings,
     /// Settings that could not be followed exactly.
     notes: Vec<String>,
+}
+
+impl ObjectSlices {
+    /// The walls of every filament on one layer.
+    fn walls_on(&self, layer: usize) -> impl Iterator<Item = &Walls> {
+        self.pieces
+            .iter()
+            .filter_map(move |piece| piece.walls.get(layer))
+    }
+
+    /// The infill lines of every filament on one layer.
+    fn infill_on(&self, layer: usize) -> impl Iterator<Item = &ExtrusionPath> {
+        self.pieces
+            .iter()
+            .filter_map(move |piece| piece.infill.get(layer))
+            .flatten()
+    }
+}
+
+/// What one filament prints of an object: walls round the area its parts
+/// cover, and the infill inside them.
+struct FilamentPiece {
+    /// The filament, from 0.
+    filament: usize,
+    /// Walls of each layer.
+    walls: Vec<Walls>,
+    /// Infill lines of each layer.
+    infill: Vec<Vec<ExtrusionPath>>,
 }
 
 /// Every object on the plate, and the skirt round them.
@@ -195,20 +222,13 @@ fn slice_object(model: &Model, object: &ModelObject, args: &SliceArgs) -> Result
         .iter()
         .map(|parts| region_label(object, parts))
         .collect();
-    // Walls follow the object's outline, so they use its settings;
-    // modifiers do not change them.
+    // Walls follow the outline of each filament's area, so they use the
+    // object's settings; modifiers do not change them.
     let wall_settings = layers
         .iter()
         .enumerate()
         .map(|(index, layer)| wall_settings(&object_settings, layer, on_bed(index)))
         .collect::<Result<Vec<_>>>()?;
-    let mut walls = generate_layer_walls(sliced.outline(), &wall_settings);
-    if gap_fill_exposed_only(&object_settings) {
-        keep_exposed_gap_fill(&mut walls, &surfaces);
-    }
-    place_layer_seams(&mut walls, &seam_settings(&object_settings)?);
-    let heights: Vec<Coord> = layers.iter().map(|layer| layer.top).collect();
-    apply_fuzzy_skin(&mut walls, &heights, &fuzzy_settings(&object_settings)?);
     let fills = layers
         .iter()
         .enumerate()
@@ -219,7 +239,21 @@ fn slice_object(model: &Model, object: &ModelObject, args: &SliceArgs) -> Result
                 .collect::<Result<Vec<_>>>()
         })
         .collect::<Result<Vec<_>>>()?;
-    let infill = generate_layer_infill(&walls, &surfaces, &fills, &layers);
+    let region_filaments: Vec<usize> = region_settings
+        .iter()
+        .map(|settings| filament_of(settings, &object_settings))
+        .collect();
+    let pieces = filament_pieces(
+        &PieceInputs {
+            settings: &object_settings,
+            layers: &layers,
+            wall_settings: &wall_settings,
+            surfaces: &surfaces,
+            fills: &fills,
+        },
+        &sliced,
+        &region_filaments,
+    )?;
     let supports = object_supports(
         &object_settings,
         &layers,
@@ -232,6 +266,7 @@ fn slice_object(model: &Model, object: &ModelObject, args: &SliceArgs) -> Result
         .flat_map(unsupported_patterns)
         .collect();
     notes.extend(support_notes(&object_settings));
+    notes.extend(filament_notes(&object_settings, pieces.len()));
     if raft.is_some() && brim_settings(&object_settings)?.kind != BrimType::None {
         notes.push("objects on a raft get no brim".to_owned());
     }
@@ -247,8 +282,7 @@ fn slice_object(model: &Model, object: &ModelObject, args: &SliceArgs) -> Result
         sliced,
         region_labels,
         surfaces,
-        walls,
-        infill,
+        pieces,
         supports,
         brim: Brim::default(),
         raft,
@@ -543,6 +577,89 @@ fn number<T: std::str::FromStr>(settings: &Settings, key: &str) -> Option<T> {
     settings
         .first(key)
         .and_then(|value| value.trim().parse::<T>().ok())
+}
+
+/// What every filament's walls and infill are built from.
+struct PieceInputs<'a> {
+    /// The object's settings, for walls, seams and fuzzy skin.
+    settings: &'a Settings,
+    /// The object's layers.
+    layers: &'a [Layer],
+    /// The walls' settings on each layer.
+    wall_settings: &'a [WallSettings],
+    /// The surfaces of each region on each layer, `[layer][region]`.
+    surfaces: &'a [Vec<LayerSurfaces>],
+    /// The infill settings of each region on each layer.
+    fills: &'a [Vec<SurfaceFill>],
+}
+
+/// Walls and infill for each filament the regions use, in filament
+/// order: round the whole outline when there is one, else round the
+/// regions of each filament merged.
+fn filament_pieces(
+    inputs: &PieceInputs,
+    sliced: &SlicedObject,
+    region_filaments: &[usize],
+) -> Result<Vec<FilamentPiece>> {
+    let seams = seam_settings(inputs.settings)?;
+    let fuzzy = fuzzy_settings(inputs.settings)?;
+    let heights: Vec<Coord> = inputs.layers.iter().map(|layer| layer.top).collect();
+    let piece = |filament: usize, outline: &[Vec<ExPolygon>]| {
+        let mut walls = generate_layer_walls(outline, inputs.wall_settings);
+        if gap_fill_exposed_only(inputs.settings) {
+            keep_exposed_gap_fill(&mut walls, inputs.surfaces);
+        }
+        place_layer_seams(&mut walls, &seams);
+        apply_fuzzy_skin(&mut walls, &heights, &fuzzy);
+        let infill = generate_layer_infill(&walls, inputs.surfaces, inputs.fills, inputs.layers);
+        FilamentPiece {
+            filament,
+            walls,
+            infill,
+        }
+    };
+    let mut filaments = region_filaments.to_vec();
+    filaments.sort_unstable();
+    filaments.dedup();
+    Ok(match filaments.as_slice() {
+        [filament] => vec![piece(*filament, sliced.outline())],
+        _ => filaments
+            .iter()
+            .map(|&filament| {
+                let outline = sliced.merged_areas(|region| region_filaments[region] == filament);
+                piece(filament, &outline)
+            })
+            .collect(),
+    })
+}
+
+/// The filament a region prints with, from 0: its `extruder` (counted
+/// from 1), or where that is 0 or missing, the object's, else the first.
+fn filament_of(region: &Settings, object: &Settings) -> usize {
+    let extruder = |settings| number::<usize>(settings, "extruder").filter(|&value| value > 0);
+    extruder(region)
+        .or_else(|| extruder(object))
+        .map_or(0, |value| value - 1)
+}
+
+/// Notes on filament settings not followed: changing filament purges
+/// nothing yet, and support prints with whichever filament is loaded.
+fn filament_notes(settings: &Settings, filament_count: usize) -> Vec<String> {
+    let mut notes = Vec::new();
+    if filament_count > 1 {
+        notes.push(
+            "filament changes have no prime tower or flushing yet; the change G-code must purge"
+                .to_owned(),
+        );
+    }
+    for key in ["support_filament", "support_interface_filament"] {
+        if number::<usize>(settings, key).is_some_and(|filament| filament > 0) {
+            notes.push(format!(
+                "{key} is not supported yet; support prints with the filament loaded"
+            ));
+        }
+    }
+    notes
 }
 
 /// Shell sizes from the settings, else Creality's defaults.
@@ -1146,15 +1263,20 @@ pub fn describe_slices(plate: &SlicedPlate) -> String {
 /// Append the lengths of an object's walls, thin walls, gap fill, infill
 /// and ironing to a summary.
 fn describe_paths(text: &mut String, object: &ObjectSlices) {
-    let wall_loops = object.walls.iter().flat_map(|walls| &walls.loops);
+    let all_walls = || object.pieces.iter().flat_map(|piece| &piece.walls);
+    if object.pieces.len() > 1 {
+        let filaments: Vec<String> = object
+            .pieces
+            .iter()
+            .map(|piece| (piece.filament + 1).to_string())
+            .collect();
+        let _ = writeln!(text, "  Filaments: {}", filaments.join(", "));
+    }
+    let wall_loops = all_walls().flat_map(|walls| &walls.loops);
     let (loop_count, wall_length) = wall_loops.fold((0, 0.0), |(count, length), wall| {
         (count + 1, length + wall.path.length_mm())
     });
-    let infill_area: f64 = object
-        .walls
-        .iter()
-        .map(|walls| area(&walls.infill_area))
-        .sum();
+    let infill_area: f64 = all_walls().map(|walls| area(&walls.infill_area)).sum();
     let _ = writeln!(
         text,
         "  Walls: {loop_count} loops, {wall_length:.1} mm of line"
@@ -1162,8 +1284,8 @@ fn describe_paths(text: &mut String, object: &ObjectSlices) {
     let line_length = |lines: &mut dyn Iterator<Item = &VariableWidthLine>| -> f64 {
         lines.map(VariableWidthLine::length_mm).sum()
     };
-    let open_walls = object.walls.iter().flat_map(|walls| &walls.open_walls);
-    let gap_fill = object.walls.iter().flat_map(|walls| &walls.gap_fill);
+    let open_walls = all_walls().flat_map(|walls| &walls.open_walls);
+    let gap_fill = all_walls().flat_map(|walls| &walls.gap_fill);
     for (name, length) in [
         (
             "Open walls",
@@ -1179,18 +1301,17 @@ fn describe_paths(text: &mut String, object: &ObjectSlices) {
         text,
         "  Area inside the walls over all layers: {infill_area:.1} mm^2"
     );
-    let (line_count, line_length, ironing_length) =
-        object
-            .infill
-            .iter()
-            .flatten()
-            .fold((0, 0.0, 0.0), |(count, length, ironing), line| {
-                if line.role == InfillRole::Ironing {
-                    (count, length, ironing + line.length_mm())
-                } else {
-                    (count + 1, length + line.length_mm(), ironing)
-                }
-            });
+    let (line_count, line_length, ironing_length) = object
+        .pieces
+        .iter()
+        .flat_map(|piece| piece.infill.iter().flatten())
+        .fold((0, 0.0, 0.0), |(count, length, ironing), line| {
+            if line.role == InfillRole::Ironing {
+                (count, length, ironing + line.length_mm())
+            } else {
+                (count + 1, length + line.length_mm(), ironing)
+            }
+        });
     let _ = writeln!(
         text,
         "  Infill: {line_count} lines, {line_length:.1} mm of line"
@@ -1380,7 +1501,11 @@ fn push_layer_paths<'a>(
     picked: &[(&'a ObjectSlices, usize)],
     plate_lines: impl Iterator<Item = &'a ExtrusionPath>,
 ) {
-    let layer_walls = || picked.iter().map(|&(object, index)| &object.walls[index]);
+    let layer_walls = || {
+        picked
+            .iter()
+            .flat_map(|&(object, index)| object.walls_on(index))
+    };
     let (walls, varying): (Vec<&WallLoop>, Vec<&WallLoop>) = layer_walls()
         .flat_map(|walls| &walls.loops)
         .partition(|wall| wall.widths.is_empty());
@@ -1409,8 +1534,8 @@ fn push_layer_paths<'a>(
         .flat_map(|&(object, index)| {
             let support = object.supports.get(index).map(|layer| &layer.paths);
             let brim = (index == 0).then_some(&object.brim.loops);
-            object.infill[index]
-                .iter()
+            object
+                .infill_on(index)
                 .chain(support.into_iter().flatten())
                 .chain(brim.into_iter().flatten())
         })
@@ -1837,7 +1962,7 @@ mod tests {
         let slices = slice_model(&model, &args()).expect("valid");
 
         // Every outer wall starts at its back (largest Y).
-        for outer in slices.objects[0]
+        for outer in slices.objects[0].pieces[0]
             .walls
             .iter()
             .filter_map(|walls| walls.loops.first())
@@ -1857,7 +1982,7 @@ mod tests {
         let mut model = tetrahedron_model();
         let base = slice_model(&model, &args()).expect("valid");
         let length = |slices: &SlicedPlate| -> f64 {
-            slices.objects[0]
+            slices.objects[0].pieces[0]
                 .infill
                 .iter()
                 .flatten()
@@ -1878,7 +2003,7 @@ mod tests {
         // No sparse infill: only the solid shells are filled.
         assert!(length(&slices) < length(&base));
         assert!(
-            slices.objects[0]
+            slices.objects[0].pieces[0]
                 .infill
                 .iter()
                 .flatten()
@@ -2102,6 +2227,58 @@ mod tests {
         assert!(text.contains(";TYPE:Outer wall"));
         assert!(summary.filament_mm > 0.0);
         assert!(text.contains("; png begin 32*32 "));
+    }
+
+    #[test]
+    fn parts_print_with_their_own_filament() {
+        // Two 10 mm blocks side by side, the second in filament 2.
+        let block = |x: f32| {
+            box_part(
+                PartKind::Normal,
+                Vec3::new(x, 0.0, 0.0),
+                Vec3::new(x + 10.0, 10.0, 2.0),
+            )
+        };
+        let mut object = ModelObject::from_mesh("pair", block(0.0).mesh);
+        let mut second = block(10.0);
+        second
+            .settings
+            .insert("extruder", SettingValue::Single("2".into()));
+        object.parts.push(second);
+        let mut model = Model {
+            objects: vec![object],
+            ..Model::default()
+        };
+        model.settings.insert(
+            "nozzle_temperature",
+            SettingValue::List(vec!["210".into(), "240".into()]),
+        );
+        model.settings.insert(
+            "change_filament_gcode",
+            SettingValue::Single("M600 ; [previous_extruder]>[next_extruder]".into()),
+        );
+
+        let slices = slice_model(&model, &args()).expect("valid");
+        let mut out = Vec::new();
+        let summary = write_plate_gcode(&slices, &model, &mut out).expect("writes");
+
+        let pieces = &slices.objects[0].pieces;
+        let filaments: Vec<usize> = pieces.iter().map(|piece| piece.filament).collect();
+        assert_eq!(filaments, [0, 1]);
+        // Each block has its own outer wall.
+        assert!(
+            pieces
+                .iter()
+                .all(|piece| piece.walls[0].loops[0].depth == 0)
+        );
+        assert!(describe_slices(&slices).contains("  Filaments: 1, 2\n"));
+        let text = String::from_utf8(out).expect("ASCII");
+        // One change a layer: each layer starts with the filament the one
+        // below ended with.
+        assert_eq!(text.matches("M600 ; ").count(), summary.layers);
+        assert!(text.contains("M600 ; 0>1\nM109 S240"));
+        assert!(text.contains("M600 ; 1>0\nM109 S210"));
+        assert!(describe_slices(&slices).contains("Note: filament changes have no prime tower"));
     }
 
     #[test]
@@ -2507,12 +2684,12 @@ mod tests {
         let slices = slice_model(&model, &args()).expect("valid");
 
         assert!(
-            slices.objects[0]
+            slices.objects[0].pieces[0]
                 .walls
                 .iter()
                 .all(|walls| walls.loops.len() <= 1)
         );
-        assert_eq!(slices.objects[0].walls[0].loops.len(), 1);
+        assert_eq!(slices.objects[0].pieces[0].walls[0].loops.len(), 1);
     }
 
     #[test]

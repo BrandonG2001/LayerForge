@@ -11,11 +11,11 @@ use layerforge_core::{
     Coord, Layer, Model, PartKind, Point2, SettingValue, Settings, TriangleMesh, unsupported_areas,
 };
 use layerforge_gcode::{
-    CoolingSettings, DetourLimit, Extrusion, Flavor, GcodeSettings, GcodeSummary, GcodeTemplates,
-    LayerContent, MachineLimits, MotionSettings, ObjectLayer, OverhangBand, PerFeature,
-    PlannedLayer, RetractionMethod, RetractionSettings, ScarfSettings, ScarfSpeed, Temperatures,
-    Thumbnail, ThumbnailFormat, WallOrder, ZHop, fill_template, placeholders, plan_layer,
-    render_thumbnail, write_gcode,
+    CoolingSettings, DetourLimit, Extrusion, Filament, Flavor, GcodeSettings, GcodeSummary,
+    GcodeTemplates, LayerContent, MachineLimits, MotionSettings, ObjectLayer, OverhangBand,
+    PerFeature, PlannedLayer, RetractionMethod, RetractionSettings, ScarfSettings, ScarfSpeed,
+    Temperatures, Thumbnail, ThumbnailFormat, WallOrder, ZHop, fill_template, placeholders,
+    plan_layer, render_thumbnail, write_gcode,
 };
 
 /// Share of an outer wall's width, in percent, that may hang past the
@@ -25,6 +25,15 @@ const DEFAULT_OVERHANG_FAN_THRESHOLD: f64 = 25.0;
 /// Least share of an outer wall's width that counts as hanging out: less
 /// is the noise of slicing and of walls a little narrower than set.
 const MIN_OVERHANG_SHARE: f64 = 0.1;
+/// Settings with one entry per filament.
+const FILAMENT_KEYS: [&str; 6] = [
+    "filament_colour",
+    "filament_diameter",
+    "filament_flow_ratio",
+    "filament_density",
+    "nozzle_temperature",
+    "nozzle_temperature_initial_layer",
+];
 
 /// Everything printed at one height, and how thick that layer is.
 struct Level<'a> {
@@ -36,7 +45,9 @@ struct Level<'a> {
 ///
 /// Layers of every object, raft and skirt with the same top height print
 /// together, lowest first: the skirt, then brims and raft, then each
-/// object's support and islands. Speeds, filament, cooling, motion and
+/// object's support and islands, filament by filament (see
+/// [`plan_layer`]). The first filament loaded is the lowest the first
+/// layer's objects use. Speeds, filament, cooling, motion and
 /// custom G-code come from the project's settings, and the thumbnails it
 /// asks for are drawn from the model's printed parts.
 ///
@@ -79,25 +90,28 @@ pub fn write_plate_gcode(
         let wall_order = wall_order(&object.settings);
         let scarf = scarf_settings(&object.settings);
         let overhangs = &overhangs[object_index];
-        for (index, ((layer, walls), infill)) in object
-            .layers
-            .iter()
-            .zip(&object.walls)
-            .zip(&object.infill)
-            .enumerate()
-        {
-            level(&mut levels, layer).objects.push(ObjectLayer {
-                walls,
-                infill,
-                support: object
-                    .supports
-                    .get(index)
-                    .map_or(&[], |support| support.paths.as_slice()),
-                height: layer.height(),
-                wall_order,
-                scarf,
-                overhangs: overhangs.get(index).map_or(&[], Vec::as_slice),
-            });
+        for (index, layer) in object.layers.iter().enumerate() {
+            let support = object
+                .supports
+                .get(index)
+                .map_or(&[][..], |support| support.paths.as_slice());
+            for (number, piece) in object.pieces.iter().enumerate() {
+                let (Some(walls), Some(infill)) = (piece.walls.get(index), piece.infill.get(index))
+                else {
+                    continue;
+                };
+                level(&mut levels, layer).objects.push(ObjectLayer {
+                    walls,
+                    infill,
+                    // The support goes with one piece, to print once.
+                    support: if number == 0 { support } else { &[] },
+                    height: layer.height(),
+                    wall_order,
+                    scarf,
+                    overhangs: overhangs.get(index).map_or(&[], Vec::as_slice),
+                    filament: piece.filament,
+                });
+            }
         }
     }
     // Boundaries are only gathered for the features that use them.
@@ -106,11 +120,24 @@ pub fn write_plate_gcode(
     // Each layer starts where the one below ended, so they are planned in
     // turn; the writing below runs in parallel.
     let mut at = Point2::default();
+    let mut filament = levels
+        .values()
+        .next()
+        .and_then(|level| {
+            level
+                .content
+                .objects
+                .iter()
+                .map(|object| object.filament)
+                .min()
+        })
+        .unwrap_or(0);
     let layers: Vec<PlannedLayer> = levels
         .into_iter()
         .map(|(top, level)| {
-            let extrusions = plan_layer(&level.content, at);
+            let extrusions = plan_layer(&level.content, at, filament);
             at = extrusions.last().map_or(at, Extrusion::end);
+            filament = extrusions.last().map_or(filament, |line| line.filament);
             PlannedLayer {
                 z: Coord::from_units(top),
                 height: level.height,
@@ -128,7 +155,11 @@ pub fn write_plate_gcode(
             }
         })
         .collect();
-    let mut gcode = gcode_settings(settings, layers.len());
+    let initial_filament = layers
+        .iter()
+        .find_map(|layer| layer.extrusions.first())
+        .map_or(0, |line| line.filament);
+    let mut gcode = gcode_settings(settings, layers.len(), initial_filament);
     gcode.thumbnails = thumbnails(model)?;
     Ok(write_gcode(out, &layers, &gcode)?)
 }
@@ -395,13 +426,21 @@ fn template_notes(settings: &Settings, notes: &mut Vec<String>) {
         "filament_end_gcode",
         "before_layer_change_gcode",
         "layer_change_gcode",
+        "change_filament_gcode",
     ]
     .iter()
     .filter_map(|key| settings.first(key))
     .flat_map(placeholders)
     .filter(|name| {
-        !matches!(name.as_str(), "layer_num" | "layer_z")
-            && placeholder_value(settings, temperatures(settings), 0, name, None).is_none()
+        let facts = PrintFacts {
+            temperatures: temperatures(settings),
+            layer_count: 0,
+            initial_filament: 0,
+        };
+        !matches!(
+            name.as_str(),
+            "layer_num" | "layer_z" | "previous_extruder" | "next_extruder" | "toolchange_z"
+        ) && placeholder_value(settings, &facts, name, None).is_none()
     })
     .collect();
     if !unknown.is_empty() {
@@ -440,17 +479,25 @@ fn motion_notes(settings: &Settings, notes: &mut Vec<String>) {
     }
 }
 
-/// Filament, speeds, retraction, firmware, temperatures and custom G-code
-/// from the project's settings, each defaulting to Creality's;
-/// `layer_count` fills in `[total_layer_count]`.
-fn gcode_settings(settings: &Settings, layer_count: usize) -> GcodeSettings {
+/// Filaments, speeds, retraction, firmware, temperatures and custom
+/// G-code from the project's settings, each defaulting to Creality's;
+/// `layer_count` fills in `[total_layer_count]` and `initial_filament`
+/// (from 0) `[initial_extruder]`.
+fn gcode_settings(
+    settings: &Settings,
+    layer_count: usize,
+    initial_filament: usize,
+) -> GcodeSettings {
     let defaults = GcodeSettings::default();
     let speed = defaults.speeds;
     let read = |key, default| number(settings, key).unwrap_or(default);
+    let facts = PrintFacts {
+        temperatures: temperatures(settings),
+        layer_count,
+        initial_filament,
+    };
     GcodeSettings {
-        filament_diameter: read("filament_diameter", defaults.filament_diameter),
-        extrusion_multiplier: read("filament_flow_ratio", defaults.extrusion_multiplier),
-        filament_density: read("filament_density", defaults.filament_density),
+        filaments: filaments(settings),
         slow_down_layers: number(settings, "slow_down_layers").unwrap_or(defaults.slow_down_layers),
         overhang_speeds: overhang_speeds(settings),
         scarf_speed: scarf_speed(settings),
@@ -479,9 +526,49 @@ fn gcode_settings(settings: &Settings, layer_count: usize) -> GcodeSettings {
         thumbnails: Vec::new(),
         avoid_crossing_walls: avoid_crossing_walls(settings),
         flavor: flavor(settings),
-        temperatures: temperatures(settings),
-        templates: templates(settings, layer_count),
+        temperatures: facts.temperatures,
+        templates: templates(settings, &facts),
     }
+}
+
+/// Each filament from the lists in [`FILAMENT_KEYS`], one entry a
+/// filament: `filament_diameter`, `filament_flow_ratio`,
+/// `filament_density`, `nozzle_temperature` and
+/// `nozzle_temperature_initial_layer`. A list shorter than the longest
+/// gives its first entry, and a missing one Creality's PLA.
+fn filaments(settings: &Settings) -> Vec<Filament> {
+    let count = FILAMENT_KEYS
+        .iter()
+        .filter_map(|key| match settings.get(key)? {
+            SettingValue::List(values) => Some(values.len()),
+            SettingValue::Single(_) => None,
+        })
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let read = |key: &str, index: usize, default: f64| {
+        let value = match settings.get(key) {
+            Some(SettingValue::List(values)) => values.get(index).or_else(|| values.first()),
+            Some(SettingValue::Single(value)) => Some(value),
+            None => None,
+        };
+        value
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(default)
+    };
+    let pla = Filament::PLA;
+    (0..count)
+        .map(|index| {
+            let nozzle = read("nozzle_temperature", index, pla.nozzle);
+            Filament {
+                diameter: read("filament_diameter", index, pla.diameter),
+                extrusion_multiplier: read("filament_flow_ratio", index, pla.extrusion_multiplier),
+                density: read("filament_density", index, pla.density),
+                nozzle_first_layer: read("nozzle_temperature_initial_layer", index, nozzle),
+                nozzle,
+            }
+        })
+        .collect()
 }
 
 /// The firmware `gcode_flavor` names; Marlin unless it is Klipper.
@@ -625,37 +712,43 @@ fn plate_key(settings: &Settings) -> &'static str {
     .map_or("hot_plate_temp", |(_, key)| key)
 }
 
-/// Nozzle temperatures from `nozzle_temperature` and
-/// `nozzle_temperature_initial_layer`, bed ones from the plate in use.
+/// Bed temperatures for the plate in use.
 fn temperatures(settings: &Settings) -> Temperatures {
     let defaults = Temperatures::default();
     let plate = plate_key(settings);
     let read = |key: &str, default| number(settings, key).unwrap_or(default);
-    let nozzle = read("nozzle_temperature", defaults.nozzle);
     let bed = read(plate, defaults.bed);
     Temperatures {
-        nozzle_first_layer: read("nozzle_temperature_initial_layer", nozzle),
-        nozzle,
         bed_first_layer: read(&format!("{plate}_initial_layer"), bed),
         bed,
     }
 }
 
+/// What placeholders know beyond the settings.
+struct PrintFacts {
+    /// The bed temperatures.
+    temperatures: Temperatures,
+    /// Layers in the file.
+    layer_count: usize,
+    /// The filament loaded first, from 0.
+    initial_filament: usize,
+}
+
 /// The custom G-code from `machine_start_gcode`, `machine_end_gcode`,
-/// `before_layer_change_gcode` and `layer_change_gcode`, with the
+/// `before_layer_change_gcode`, `layer_change_gcode` and
+/// `change_filament_gcode`, with the
 /// filament's `filament_start_gcode` after the start and its
 /// `filament_end_gcode` before the end, and Marlin's machine limits
 /// ([`machine_limits`]) before them all. Placeholders are filled in from
-/// [`placeholder_value`]; each layer's height and number are left for
-/// the writer.
-fn templates(settings: &Settings, layer_count: usize) -> GcodeTemplates {
-    let temperatures = temperatures(settings);
+/// [`placeholder_value`]; each layer's height and number, and the
+/// filaments a change goes between, are left for the writer.
+fn templates(settings: &Settings, facts: &PrintFacts) -> GcodeTemplates {
     let fill = |keys: &[&str]| {
         keys.iter()
             .filter_map(|key| settings.first(key))
             .map(|template| {
                 fill_template(template, |name, index| {
-                    placeholder_value(settings, temperatures, layer_count, name, index)
+                    placeholder_value(settings, facts, name, index)
                 })
             })
             .collect::<Vec<_>>()
@@ -670,6 +763,7 @@ fn templates(settings: &Settings, layer_count: usize) -> GcodeTemplates {
         end: fill(&["filament_end_gcode", "machine_end_gcode"]),
         before_layer_change: fill(&["before_layer_change_gcode"]),
         layer_change: fill(&["layer_change_gcode"]),
+        change_filament: fill(&["change_filament_gcode"]),
     }
 }
 
@@ -719,26 +813,26 @@ fn machine_limits(settings: &Settings) -> Option<String> {
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
-/// The value of a custom G-code placeholder: a bed or nozzle temperature
-/// as printed, the layer count, the first tool, or any setting by name
-/// (with an index into a list setting). Layer heights and numbers, and
-/// unknown names, have none here.
+/// The value of a custom G-code placeholder: a bed temperature as
+/// printed, the layer count, the first filament, or any setting by name
+/// (with an index into a list setting). Layer heights and numbers,
+/// filament changes, and unknown names have none here.
 fn placeholder_value(
     settings: &Settings,
-    temperatures: Temperatures,
-    layer_count: usize,
+    facts: &PrintFacts,
     name: &str,
     index: Option<usize>,
 ) -> Option<String> {
     let degrees = |value: f64| Some(format!("{value:.0}"));
+    let temperatures = facts.temperatures;
     match name {
-        "layer_num" | "layer_z" => None,
+        "layer_num" | "layer_z" | "previous_extruder" | "next_extruder" | "toolchange_z" => None,
         "bed_temperature" => degrees(temperatures.bed),
         "bed_temperature_initial_layer" | "bed_temperature_initial_layer_single" => {
             degrees(temperatures.bed_first_layer)
         }
-        "total_layer_count" => Some(layer_count.to_string()),
-        "initial_extruder" | "initial_tool" => Some("0".to_owned()),
+        "total_layer_count" => Some(facts.layer_count.to_string()),
+        "initial_extruder" | "initial_tool" => Some(facts.initial_filament.to_string()),
         _ => match (settings.get(name)?, index) {
             (SettingValue::List(values), Some(index)) => values.get(index).cloned(),
             (SettingValue::Single(value), Some(0)) => Some(value.clone()),
@@ -860,7 +954,7 @@ mod tests {
             SettingValue::List(vec!["; PLA".into()]),
         );
 
-        let gcode = gcode_settings(&settings, 120);
+        let gcode = gcode_settings(&settings, 120, 0);
 
         assert_eq!(gcode.flavor, Flavor::Klipper);
         assert!((gcode.temperatures.bed - 65.0).abs() < 1e-12);
@@ -903,9 +997,9 @@ mod tests {
             settings.insert(key, SettingValue::Single(value.into()));
         }
 
-        let gcode = gcode_settings(&settings, 10);
+        let gcode = gcode_settings(&settings, 10, 0);
 
-        assert!((gcode.filament_diameter - 2.85).abs() < 1e-12);
+        assert!((gcode.filaments[0].diameter - 2.85).abs() < 1e-12);
         assert!((gcode.speeds.outer_wall - 120.0).abs() < 1e-12);
         assert!((gcode.speeds.travel - 500.0).abs() < 1e-12);
         assert_eq!(wall_order(&settings), WallOrder::OuterFirst);
@@ -924,7 +1018,10 @@ mod tests {
         assert_eq!(cooling.support_interface_fan_speed, None);
         assert!(cooling.keep_outer_wall_speed);
         assert_eq!(gcode.arc_tolerance, Some(0.02));
-        assert_eq!(gcode_settings(&Settings::default(), 1).arc_tolerance, None);
+        assert_eq!(
+            gcode_settings(&Settings::default(), 1, 0).arc_tolerance,
+            None
+        );
         assert_eq!(gcode_notes(&settings), Vec::<String>::new());
     }
 
@@ -1122,7 +1219,7 @@ mod tests {
             ("enable_overhang_bridge_fan", "0"),
         ]);
 
-        let gcode = gcode_settings(&settings, 10);
+        let gcode = gcode_settings(&settings, 10, 0);
 
         assert_eq!(gcode.slow_down_layers, 3);
         assert_eq!(gcode.retraction.method, RetractionMethod::Firmware);
@@ -1147,6 +1244,7 @@ mod tests {
                 ("additional_cooling_fan_speed", "70"),
             ]),
             10,
+            0,
         );
         assert_eq!(klipper.templates.start, "");
         assert_eq!(klipper.cooling.auxiliary_fan_speed, None);
