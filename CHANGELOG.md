@@ -8,6 +8,24 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Prime tower (`enable_prime_tower`):
+  - **Purging:** after each filament change the new filament purges its
+    flush volume on the tower (`PrimeTower`, `FlushVolumes`): the
+    `flush_volumes_matrix` entry from the old filament to the new, by
+    rows, times `flush_multiplier`, or 140 mm^3 when the matrix does not
+    cover the filaments. Purges lie as rows back and forth across the
+    tower, band after band, printed as `;TYPE:Prime tower` no faster
+    than `wipe_tower_max_purge_speed`.
+  - **Tower:** every layer up to the last change prints its wall, a
+    `prime_tower_brim_width` brim on the first layer, and sparse rows
+    over what the purges leave, so the next layer's purges lie on
+    something. It is `prime_tower_width` wide and as deep as the layer
+    purging most needs.
+  - **Placement:** at `wipe_tower_x` and `wipe_tower_y`, or with both 0,
+    10 mm clear of the objects and the bed's edge (`printable_area`): at
+    the back in the middle, else right of the objects, left of them, or
+    at the front. A tower that fits nowhere is an error.
+  - **Notes:** `wipe_tower_rotation_angle` is not followed yet.
 - Multi-material, by part:
   - **Filament per part:** each object's and part's `extruder` picks its
     filament. An object whose parts use several gets walls and infill
@@ -28,7 +46,7 @@ All notable changes to this project are documented here. The format follows
     `filament_diameter`, `filament_flow_ratio`, `filament_density`,
     `nozzle_temperature` and `nozzle_temperature_initial_layer`; the
     weight used adds up filament by filament.
-  - **Notes:** there is no prime tower or flushing yet, and
+  - **Notes:** without `enable_prime_tower` changes purge nothing, and
     `support_filament` and `support_interface_filament` are not followed.
 - **`3dhoneycomb` infill** (`InfillPattern::Honeycomb3d`): the walls of
   stacked truncated octahedra cut by each layer, so the octagons and

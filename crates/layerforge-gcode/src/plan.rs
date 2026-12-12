@@ -50,6 +50,8 @@ pub enum Feature {
     Brim,
     /// Loops round everything on the plate.
     Skirt,
+    /// The tower filament is purged on after a change.
+    PrimeTower,
 }
 
 impl Feature {
@@ -75,6 +77,7 @@ impl Feature {
             Self::SupportInterface => "Support interface",
             Self::Brim => "Brim",
             Self::Skirt => "Skirt",
+            Self::PrimeTower => "Prime tower",
         }
     }
 

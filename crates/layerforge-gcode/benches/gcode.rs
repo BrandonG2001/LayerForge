@@ -8,13 +8,13 @@ use std::hint::black_box;
 use std::io::sink;
 
 use criterion::measurement::WallTime;
-use criterion::{BenchmarkGroup, Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkGroup, Criterion, criterion_group, criterion_main};
 use layerforge_core::glam::Vec3;
 use layerforge_core::{Coord, ExPolygon, Point2, Polygon, TriangleMesh};
 use layerforge_gcode::{
-    DetourLimit, Filament, GcodeSettings, LayerContent, ObjectLayer, OverhangBand, Piece,
-    PlannedLayer, RetractionSettings, ThumbnailFormat, WallOrder, order_pieces, plan_layer,
-    render_thumbnail, write_gcode,
+    DetourLimit, Filament, FlushVolumes, GcodeSettings, LayerContent, ObjectLayer, OverhangBand,
+    Piece, PlannedLayer, PrimeTower, RetractionSettings, ThumbnailFormat, WallOrder, order_pieces,
+    plan_layer, render_thumbnail, write_gcode,
 };
 use layerforge_path::{ExtrusionPath, Flow, InfillRole, WallLoop, Walls};
 use rayon::prelude::*;
@@ -148,6 +148,25 @@ fn bench_writes(group: &mut BenchmarkGroup<WallTime>, layers: &[PlannedLayer]) {
     };
     group.bench_function("write_300_layers_two_filaments", |bencher| {
         bencher.iter(|| write_gcode(sink(), black_box(&two_filaments), &changing));
+    });
+    let tower = PrimeTower {
+        corner: Point2::from_mm(150.0, 150.0).expect("in range"),
+        width: mm(40.0),
+        line_width: mm(0.45),
+        brim_width: mm(3.0),
+    };
+    let flush = FlushVolumes::Uniform(140.0);
+    group.bench_function("prime_tower_300_layers", |bencher| {
+        // The copy each run works on is made outside the timing.
+        bencher.iter_batched(
+            || two_filaments.clone(),
+            |mut layers| {
+                let depth = tower.depth(&layers, &flush).expect("changes");
+                tower.add_to(black_box(&mut layers), depth, &flush);
+                layers
+            },
+            BatchSize::LargeInput,
+        );
     });
 }
 

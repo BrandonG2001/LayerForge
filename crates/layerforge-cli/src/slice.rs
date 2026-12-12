@@ -2,6 +2,7 @@
 //! result, and optionally draw one layer as SVG and write G-code.
 
 mod gcode;
+mod tower;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -642,13 +643,23 @@ fn filament_of(region: &Settings, object: &Settings) -> usize {
         .map_or(0, |value| value - 1)
 }
 
-/// Notes on filament settings not followed: changing filament purges
-/// nothing yet, and support prints with whichever filament is loaded.
+/// Notes on filament settings: without a prime tower changing filament
+/// purges nothing, and support prints with whichever filament is loaded.
 fn filament_notes(settings: &Settings, filament_count: usize) -> Vec<String> {
     let mut notes = Vec::new();
-    if filament_count > 1 {
+    let tower = number::<u8>(settings, "enable_prime_tower").is_some_and(|on| on != 0);
+    if filament_count > 1 && !tower {
         notes.push(
-            "filament changes have no prime tower or flushing yet; the change G-code must purge"
+            "filament changes purge nothing without enable_prime_tower; the change G-code must \
+             purge"
+                .to_owned(),
+        );
+    }
+    if tower
+        && number::<f64>(settings, "wipe_tower_rotation_angle").is_some_and(|angle| angle != 0.0)
+    {
+        notes.push(
+            "wipe_tower_rotation_angle is not supported yet; the prime tower stands square"
                 .to_owned(),
         );
     }
@@ -2229,9 +2240,9 @@ mod tests {
         assert!(text.contains("; png begin 32*32 "));
     }
 
-    #[test]
-    fn parts_print_with_their_own_filament() {
-        // Two 10 mm blocks side by side, the second in filament 2.
+    /// Two 10 mm blocks side by side, the second in filament 2, with
+    /// nozzle temperatures 210 and 240 and an `M600` change.
+    fn two_filament_blocks() -> Model {
         let block = |x: f32| {
             box_part(
                 PartKind::Normal,
@@ -2257,6 +2268,12 @@ mod tests {
             "change_filament_gcode",
             SettingValue::Single("M600 ; [previous_extruder]>[next_extruder]".into()),
         );
+        model
+    }
+
+    #[test]
+    fn parts_print_with_their_own_filament() {
+        let model = two_filament_blocks();
 
         let slices = slice_model(&model, &args()).expect("valid");
         let mut out = Vec::new();
@@ -2278,7 +2295,66 @@ mod tests {
         assert_eq!(text.matches("M600 ; ").count(), summary.layers);
         assert!(text.contains("M600 ; 0>1\nM109 S240"));
         assert!(text.contains("M600 ; 1>0\nM109 S210"));
-        assert!(describe_slices(&slices).contains("Note: filament changes have no prime tower"));
+        assert!(describe_slices(&slices).contains("Note: filament changes purge nothing"));
+    }
+
+    #[test]
+    fn changes_purge_into_a_prime_tower_behind_the_objects() {
+        let mut model = two_filament_blocks();
+        for (key, value) in [
+            ("enable_prime_tower", "1"),
+            ("prime_tower_width", "40"),
+            ("flush_multiplier", "1"),
+        ] {
+            model
+                .settings
+                .insert(key, SettingValue::Single(value.into()));
+        }
+        model.settings.insert(
+            "flush_volumes_matrix",
+            SettingValue::List(vec!["0".into(), "50".into(), "80".into(), "0".into()]),
+        );
+        let slices = slice_model(&model, &args()).expect("valid");
+        let mut out = Vec::new();
+
+        write_plate_gcode(&slices, &model, &mut out).expect("writes");
+
+        let text = String::from_utf8(out).expect("ASCII");
+        // After every change the next feature is the tower.
+        let changes: Vec<&str> = text.split("M600 ; ").skip(1).collect();
+        assert_eq!(changes.len(), slices.objects[0].layers.len());
+        for after in &changes {
+            let next = after.split(";TYPE:").nth(1).expect("a feature follows");
+            assert!(next.starts_with("Prime tower"));
+        }
+        // It stands in the middle at the back of the default 220 mm bed,
+        // 40 mm wide, with a 3 mm brim: seven 0.45 mm loops.
+        let tower_x: Vec<f64> = text
+            .split(";TYPE:Prime tower")
+            .skip(1)
+            .filter_map(|block| block.split(";TYPE:").next())
+            .flat_map(str::lines)
+            .filter(|line| line.starts_with("G1 X"))
+            .filter_map(|line| line[4..].split(' ').next()?.parse().ok())
+            .collect();
+        let low = tower_x.iter().copied().fold(f64::MAX, f64::min);
+        let high = tower_x.iter().copied().fold(f64::MIN, f64::max);
+        assert!((low - 86.85).abs() < 1e-9 && (high - 133.15).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_prime_tower_that_fits_nowhere_is_an_error() {
+        let mut model = two_filament_blocks();
+        for (key, value) in [("enable_prime_tower", "1"), ("prime_tower_width", "250")] {
+            model
+                .settings
+                .insert(key, SettingValue::Single(value.into()));
+        }
+        let slices = slice_model(&model, &args()).expect("valid");
+
+        let error = write_plate_gcode(&slices, &model, Vec::new()).expect_err("no room");
+
+        assert!(error.to_string().contains("does not fit"));
     }
 
     #[test]

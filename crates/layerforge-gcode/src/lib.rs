@@ -22,6 +22,7 @@ mod plan;
 mod scarf;
 mod template;
 mod thumbnail;
+mod tower;
 mod travel;
 mod writer;
 
@@ -35,6 +36,7 @@ pub use plan::{Extrusion, Feature, LayerContent, ObjectLayer, WallOrder, plan_la
 pub use scarf::{ScarfSettings, ScarfSpeed};
 pub use template::{GcodeTemplates, fill_template, placeholders};
 pub use thumbnail::{Thumbnail, ThumbnailFormat, render_thumbnail};
+pub use tower::{FlushVolumes, PrimeTower};
 pub use travel::{RetractionMethod, RetractionSettings, ZHop};
 pub use writer::{
     Filament, Flavor, GcodeSettings, GcodeSummary, PerFeature, PlannedLayer, Temperatures,
