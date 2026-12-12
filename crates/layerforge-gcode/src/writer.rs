@@ -465,6 +465,7 @@ impl GcodeSummary {
 ///     flow_ratio: 1.0,
 ///     overhang: None,
 ///     filament: 0,
+///     flushable: false,
 /// };
 /// let layers = [PlannedLayer {
 ///     z: mm(0.2),
@@ -1310,6 +1311,7 @@ mod tests {
             flow_ratio: 1.0,
             overhang: None,
             filament: 0,
+            flushable: false,
         }
     }
 

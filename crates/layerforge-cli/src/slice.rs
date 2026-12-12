@@ -655,6 +655,15 @@ fn filament_notes(settings: &Settings, filament_count: usize) -> Vec<String> {
                 .to_owned(),
         );
     }
+    if tower && filament_count > 1 {
+        for key in ["flush_into_skeleton", "flush_into_solid_skeleton"] {
+            if number::<u8>(settings, key).is_some_and(|on| on != 0) {
+                notes.push(format!(
+                    "{key} is not supported yet; nothing is flushed there"
+                ));
+            }
+        }
+    }
     if tower
         && number::<f64>(settings, "wipe_tower_rotation_angle").is_some_and(|angle| angle != 0.0)
     {
@@ -2340,6 +2349,40 @@ mod tests {
         let low = tower_x.iter().copied().fold(f64::MAX, f64::min);
         let high = tower_x.iter().copied().fold(f64::MIN, f64::max);
         assert!((low - 86.85).abs() < 1e-9 && (high - 133.15).abs() < 1e-9);
+    }
+
+    #[test]
+    fn flushing_into_the_objects_purges_less_on_the_tower() {
+        let tower_feed = |flush_into: &str| -> f64 {
+            let mut model = two_filament_blocks();
+            for (key, value) in [
+                ("enable_prime_tower", "1"),
+                ("flush_into_objects", flush_into),
+            ] {
+                model
+                    .settings
+                    .insert(key, SettingValue::Single(value.into()));
+            }
+            let slices = slice_model(&model, &args()).expect("valid");
+            let mut out = Vec::new();
+            write_plate_gcode(&slices, &model, &mut out).expect("writes");
+            let text = String::from_utf8(out).expect("ASCII");
+            // Filament fed for the tower's lines.
+            text.split(";TYPE:Prime tower")
+                .skip(1)
+                .filter_map(|block| block.split(";TYPE:").next())
+                .flat_map(str::lines)
+                .filter_map(|line| line.split(" E").nth(1)?.split(' ').next()?.parse().ok())
+                .filter(|&feed: &f64| feed > 0.0)
+                .sum()
+        };
+
+        let full = tower_feed("0");
+        let flushed = tower_feed("1");
+
+        // Each block's layer holds about 20 mm^3 of the 140 mm^3 purge.
+        assert!(flushed < 0.95 * full, "{flushed} {full}");
+        assert!(flushed > 0.5 * full, "{flushed} {full}");
     }
 
     #[test]

@@ -65,4 +65,4 @@ shared doc: https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt. Tick items there 
 - [ ] Phase 6: per-face colour painting (needs a painted 3MF from Creality Print)
 - [ ] Phase 6: tool-change sequences for Creality CFS
 - [x] Phase 6: prime tower and flush volume matrix
-- [ ] Phase 6: flush into infill, objects or support
+- [x] Phase 6: flush into infill, objects or support

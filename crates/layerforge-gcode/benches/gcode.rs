@@ -12,9 +12,9 @@ use criterion::{BatchSize, BenchmarkGroup, Criterion, criterion_group, criterion
 use layerforge_core::glam::Vec3;
 use layerforge_core::{Coord, ExPolygon, Point2, Polygon, TriangleMesh};
 use layerforge_gcode::{
-    DetourLimit, Filament, FlushVolumes, GcodeSettings, LayerContent, ObjectLayer, OverhangBand,
-    Piece, PlannedLayer, PrimeTower, RetractionSettings, ThumbnailFormat, WallOrder, order_pieces,
-    plan_layer, render_thumbnail, write_gcode,
+    DetourLimit, Feature, Filament, FlushInto, FlushVolumes, GcodeSettings, LayerContent,
+    ObjectLayer, OverhangBand, Piece, PlannedLayer, PrimeTower, Purges, RetractionSettings,
+    ThumbnailFormat, WallOrder, order_pieces, plan_layer, render_thumbnail, write_gcode,
 };
 use layerforge_path::{ExtrusionPath, Flow, InfillRole, WallLoop, Walls};
 use rayon::prelude::*;
@@ -161,9 +161,26 @@ fn bench_writes(group: &mut BenchmarkGroup<WallTime>, layers: &[PlannedLayer]) {
         bencher.iter_batched(
             || two_filaments.clone(),
             |mut layers| {
-                let depth = tower.depth(&layers, &flush).expect("changes");
-                tower.add_to(black_box(&mut layers), depth, &flush);
+                let purges = Purges::new(&layers, &flush);
+                let depth = tower.depth(&layers, &purges).expect("changes");
+                tower.add_to(black_box(&mut layers), depth, &purges);
                 layers
+            },
+            BatchSize::LargeInput,
+        );
+    });
+    // Every infill line may take purges.
+    let mut flushable = two_filaments.clone();
+    for line in flushable.iter_mut().flat_map(|layer| &mut layer.extrusions) {
+        line.flushable = line.feature == Feature::Sparse;
+    }
+    group.bench_function("purge_into_infill_300_layers", |bencher| {
+        bencher.iter_batched(
+            || flushable.clone(),
+            |mut layers| {
+                let mut purges = Purges::new(&layers, &flush);
+                purges.absorb(black_box(&mut layers));
+                (layers, purges)
             },
             BatchSize::LargeInput,
         );
@@ -195,6 +212,7 @@ fn bench_gcode(criterion: &mut Criterion) {
         scarf: None,
         overhangs: &[],
         filament: 0,
+        flush_into: FlushInto::default(),
     };
     let content = LayerContent {
         adhesion: Vec::new(),

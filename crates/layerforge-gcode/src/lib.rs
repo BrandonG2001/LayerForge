@@ -32,11 +32,11 @@ pub use error::GcodeError;
 pub use motion::{MachineLimits, MotionSettings};
 pub use order::{Piece, Visit, order_pieces};
 pub use overhang::OverhangBand;
-pub use plan::{Extrusion, Feature, LayerContent, ObjectLayer, WallOrder, plan_layer};
+pub use plan::{Extrusion, Feature, FlushInto, LayerContent, ObjectLayer, WallOrder, plan_layer};
 pub use scarf::{ScarfSettings, ScarfSpeed};
 pub use template::{GcodeTemplates, fill_template, placeholders};
 pub use thumbnail::{Thumbnail, ThumbnailFormat, render_thumbnail};
-pub use tower::{FlushVolumes, PrimeTower};
+pub use tower::{FlushVolumes, PrimeTower, Purges};
 pub use travel::{RetractionMethod, RetractionSettings, ZHop};
 pub use writer::{
     Filament, Flavor, GcodeSettings, GcodeSummary, PerFeature, PlannedLayer, Temperatures,

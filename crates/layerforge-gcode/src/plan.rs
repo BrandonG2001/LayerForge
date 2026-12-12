@@ -137,6 +137,9 @@ pub struct Extrusion {
     pub overhang: Option<f64>,
     /// The filament it prints with, from 0.
     pub filament: usize,
+    /// Whether it may print with the plastic purged after a filament
+    /// change, in whatever filament was loaded (see [`FlushInto`]).
+    pub flushable: bool,
 }
 
 impl Extrusion {
@@ -197,6 +200,7 @@ impl Extrusion {
             flow_ratio: path.flow_ratio,
             overhang: None,
             filament: 0,
+            flushable: false,
         }
     }
 
@@ -213,6 +217,7 @@ impl Extrusion {
             flow_ratio: 1.0,
             overhang: None,
             filament: 0,
+            flushable: false,
         }
     }
 }
@@ -255,6 +260,64 @@ pub struct ObjectLayer<'a> {
     /// The filament its walls and infill print with, from 0; its support
     /// prints with whichever is loaded.
     pub filament: usize,
+    /// Which of its lines may take the plastic purged after a change.
+    pub flush_into: FlushInto,
+}
+
+/// Which of an object's lines may print with the plastic purged after a
+/// filament change, in place of purging it on the prime tower.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FlushInto {
+    /// Its sparse infill, which does not show.
+    pub infill: bool,
+    /// All of it: an object printed to take purges.
+    pub objects: bool,
+    /// The body of its support (not the interface next to the part).
+    pub support: bool,
+}
+
+impl FlushInto {
+    /// Whether a line of `feature` may take purges.
+    ///
+    /// # Arguments
+    ///
+    /// * `feature` - What the line prints.
+    ///
+    /// # Returns
+    ///
+    /// True for sparse infill when flushing into infill, for support
+    /// when flushing into support, and for every line of the object
+    /// when flushing into objects.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use layerforge_gcode::{Feature, FlushInto};
+    ///
+    /// let infill = FlushInto { infill: true, ..FlushInto::default() };
+    ///
+    /// assert!(infill.takes(Feature::Sparse));
+    /// assert!(!infill.takes(Feature::OuterWall));
+    /// assert!(!infill.takes(Feature::Support));
+    /// ```
+    #[must_use]
+    pub fn takes(self, feature: Feature) -> bool {
+        match feature {
+            Feature::Support => self.support,
+            Feature::SupportInterface | Feature::Brim | Feature::Skirt | Feature::PrimeTower => {
+                false
+            }
+            Feature::Sparse => self.infill || self.objects,
+            Feature::OuterWall
+            | Feature::InnerWall
+            | Feature::GapFill
+            | Feature::InternalSolid
+            | Feature::Bottom
+            | Feature::Top
+            | Feature::Bridge
+            | Feature::Ironing => self.objects,
+        }
+    }
 }
 
 /// Everything printed on one layer.
@@ -376,9 +439,18 @@ pub fn plan_layer(content: &LayerContent, from: Point2, filament: usize) -> Vec<
     let support: Vec<Extrusion> = content
         .objects
         .iter()
-        .flat_map(|object| object.support)
-        .filter(|path| path.points.len() > 1)
-        .map(Extrusion::from_path)
+        .flat_map(|object| {
+            object
+                .support
+                .iter()
+                .map(move |path| (object.flush_into, path))
+        })
+        .filter(|(_, path)| path.points.len() > 1)
+        .map(|(flush_into, path)| {
+            let mut line = Extrusion::from_path(path);
+            line.flushable = flush_into.takes(line.feature);
+            line
+        })
         .collect();
     at = append_ordered(&mut plan, runs(support), at, |_| true);
     for line in &mut plan {
@@ -435,6 +507,7 @@ pub fn plan_layer(content: &LayerContent, from: Point2, filament: usize) -> Vec<
         }
         for line in &mut plan[first..] {
             line.filament = object.filament;
+            line.flushable = object.flush_into.takes(line.feature);
         }
     }
     plan
@@ -493,6 +566,7 @@ fn islands(object: &ObjectLayer, bands: &Bands) -> (Vec<Island>, Island) {
             flow_ratio: 1.0,
             overhang: None,
             filament: 0,
+            flushable: false,
         };
         let hole = wall.path.signed_area_mm2() < 0.0;
         // A seam hanging out too far gets no scarf: its ramp would print
@@ -745,6 +819,7 @@ mod tests {
                 scarf: None,
                 overhangs: &[],
                 filament: 0,
+                flush_into: FlushInto::default(),
             }],
         }
     }

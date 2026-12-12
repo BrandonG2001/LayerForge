@@ -12,11 +12,11 @@ use layerforge_core::{
     Coord, Layer, Model, PartKind, Point2, SettingValue, Settings, TriangleMesh, unsupported_areas,
 };
 use layerforge_gcode::{
-    CoolingSettings, DetourLimit, Extrusion, Filament, Flavor, GcodeSettings, GcodeSummary,
-    GcodeTemplates, LayerContent, MachineLimits, MotionSettings, ObjectLayer, OverhangBand,
-    PerFeature, PlannedLayer, RetractionMethod, RetractionSettings, ScarfSettings, ScarfSpeed,
-    Temperatures, Thumbnail, ThumbnailFormat, WallOrder, ZHop, fill_template, placeholders,
-    plan_layer, render_thumbnail, write_gcode,
+    CoolingSettings, DetourLimit, Extrusion, Filament, Flavor, FlushInto, GcodeSettings,
+    GcodeSummary, GcodeTemplates, LayerContent, MachineLimits, MotionSettings, ObjectLayer,
+    OverhangBand, PerFeature, PlannedLayer, RetractionMethod, RetractionSettings, ScarfSettings,
+    ScarfSpeed, Temperatures, Thumbnail, ThumbnailFormat, WallOrder, ZHop, fill_template,
+    placeholders, plan_layer, render_thumbnail, write_gcode,
 };
 
 /// Share of an outer wall's width, in percent, that may hang past the
@@ -90,6 +90,11 @@ pub fn write_plate_gcode(
         }
         let wall_order = wall_order(&object.settings);
         let scarf = scarf_settings(&object.settings);
+        let flush_into = FlushInto {
+            infill: flag(&object.settings, "flush_into_infill"),
+            objects: flag(&object.settings, "flush_into_objects"),
+            support: flag(&object.settings, "flush_into_support"),
+        };
         let overhangs = &overhangs[object_index];
         for (index, layer) in object.layers.iter().enumerate() {
             let support = object
@@ -111,6 +116,7 @@ pub fn write_plate_gcode(
                     scarf,
                     overhangs: overhangs.get(index).map_or(&[], Vec::as_slice),
                     filament: piece.filament,
+                    flush_into,
                 });
             }
         }
