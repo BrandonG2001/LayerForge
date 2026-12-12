@@ -4,11 +4,13 @@
 //! and tests drive it with `egui_kittest`.
 
 pub mod app;
+pub mod arrange;
 pub mod camera;
 pub mod document;
 pub mod gizmo;
 pub mod gpu;
 pub mod loader;
+pub mod orient;
 pub mod pick;
 pub mod placement;
 pub mod scene;

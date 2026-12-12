@@ -22,12 +22,19 @@ const TWO_TRIANGLES_STL: &str = "solid plate\n\
 
 /// A 20 mm cube standing in the middle of a 220 mm bed, as ASCII STL.
 fn cube_stl() -> String {
+    box_stl(Vec3::new(100.0, 100.0, 0.0), Vec3::splat(20.0))
+}
+
+/// A box from `low`, `size` across, as ASCII STL.
+fn box_stl(low: Vec3, size: Vec3) -> String {
     let corner = |index: usize| {
-        let bit = |mask: usize, low: f32, high: f32| if index & mask == 0 { low } else { high };
+        let bit = |mask: usize, low: f32, size: f32| {
+            if index & mask == 0 { low } else { low + size }
+        };
         [
-            bit(1, 100.0, 120.0),
-            bit(2, 100.0, 120.0),
-            bit(4, 0.0, 20.0),
+            bit(1, low.x, size.x),
+            bit(2, low.y, size.y),
+            bit(4, low.z, size.z),
         ]
     };
     let faces = [
@@ -444,4 +451,100 @@ fn saving_writes_the_plate_as_arranged() {
         bounds.min.x
     );
     assert!(harness.state().status().starts_with("Saved"));
+}
+
+#[test]
+fn a_loose_mesh_is_placed_on_the_bed_when_it_loads() {
+    let floating = box_stl(Vec3::new(-300.0, -40.0, 12.0), Vec3::new(30.0, 20.0, 10.0));
+    let file = TemporaryFile::new("layerforge-gui-ui-loose.stl", &floating);
+
+    let mut harness = with_cube(&file);
+
+    let bounds = harness.state().placement(0).expect("one object").bounds();
+    assert!(bounds.min.z.abs() < 1e-4 && bounds.min.x >= 0.0 && bounds.max.x <= 220.0);
+    assert!(
+        (bounds.center().x - 110.0).abs() < 1e-3,
+        "centred at {}",
+        bounds.center()
+    );
+    assert!(harness.state().status().ends_with("placed on the bed"));
+    // Placing on load is part of opening, not an edit to undo.
+    harness.key_press_modifiers(Modifiers::COMMAND, egui::Key::Z);
+    harness.run();
+    assert_eq!(
+        harness
+            .state()
+            .placement(0)
+            .map(|placement| placement.bounds()),
+        Some(bounds)
+    );
+}
+
+#[test]
+fn arrange_spreads_stacked_objects_and_one_undo_puts_them_back() {
+    let cube = |name: &str| {
+        let mesh = layerforge_io::parse_stl(cube_stl().as_bytes()).expect("the cube parses");
+        layerforge_core::ModelObject::from_mesh(name, mesh)
+    };
+    let model = layerforge_core::Model {
+        objects: vec![cube("a"), cube("b"), cube("c")],
+        ..layerforge_core::Model::default()
+    };
+    let file = TemporaryFile(std::env::temp_dir().join("layerforge-gui-ui-stacked.3mf"));
+    layerforge_io::write_model(&file.0, &model).expect("the project saves");
+    let mut harness = with_cube(&file);
+    let footprint = |harness: &Harness<'static, LayerForgeApp>, object| {
+        let bounds = harness
+            .state()
+            .placement(object)
+            .expect("three objects")
+            .bounds();
+        (bounds.min.x, bounds.min.y)
+    };
+    assert_eq!(footprint(&harness, 0), footprint(&harness, 1));
+
+    harness.get_by_label("Arrange (A)").click();
+    harness.run();
+
+    let spots: Vec<(f32, f32)> = (0..3).map(|object| footprint(&harness, object)).collect();
+    assert!(
+        spots[0] != spots[1] && spots[1] != spots[2] && spots[0] != spots[2],
+        "{spots:?}"
+    );
+    assert!(harness.state().status().starts_with("Arranged"));
+
+    harness.key_press_modifiers(Modifiers::COMMAND, egui::Key::Z);
+    harness.run();
+    assert_eq!(footprint(&harness, 0), footprint(&harness, 2));
+}
+
+#[test]
+fn orient_lays_a_standing_post_down_and_undo_stands_it_up() {
+    let post = box_stl(Vec3::new(100.0, 100.0, 0.0), Vec3::new(5.0, 30.0, 40.0));
+    let file = TemporaryFile::new("layerforge-gui-ui-post.stl", &post);
+    let mut harness = with_cube(&file);
+    let height = |harness: &Harness<'static, LayerForgeApp>| {
+        harness
+            .state()
+            .placement(0)
+            .expect("one object")
+            .bounds()
+            .size()
+            .z
+    };
+    assert!((height(&harness) - 40.0).abs() < 1e-3);
+
+    harness.key_press(egui::Key::O);
+    harness.run();
+
+    assert!(
+        (height(&harness) - 5.0).abs() < 1e-2,
+        "now {} tall",
+        height(&harness)
+    );
+    assert_eq!(harness.state().status(), "Turned 1 object the best way up.");
+
+    harness.key_press_modifiers(Modifiers::COMMAND, egui::Key::Z);
+    harness.run();
+    assert!((height(&harness) - 40.0).abs() < 1e-3);
 }

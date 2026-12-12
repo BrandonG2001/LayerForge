@@ -8,6 +8,24 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Laying out the plate in the desktop interface:
+  - **Auto-arrange:** Arrange (A) packs every object onto the bed in
+    shelves, deepest footprint first, 6 mm apart and centred, keeping
+    each object's turn and scale. If they don't all fit, the status bar
+    says so. One undo puts them all back.
+  - **Auto-orient:** Orient (O) turns the selected object, or all of
+    them, the best way up. It tries the directions of the 24 largest
+    groups of facing triangles and scores each by overhang area (faces
+    steeper than 45 degrees) less half the area flat on the bed, lower
+    height breaking ties. An object already as good as the best stays
+    as it is, so orienting twice changes nothing. A million triangles
+    take about 20 ms.
+  - **Loose imports:** a model that doesn't sit on the bed when it
+    opens (an STL in its own coordinates, say) is laid out on it. This
+    isn't an undoable step; a project already on the bed is untouched.
+  - Placements now carry a tilt applied before the move, turn and scale,
+    so orienting and the handles combine.
+
 - Arranging objects in the desktop interface:
   - **Picking:** clicking an object in the 3D view selects it, and
     clicking empty space clears the selection. A ray from the camera is

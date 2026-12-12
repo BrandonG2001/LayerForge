@@ -240,13 +240,14 @@ impl LayerForgeApp {
             .show(ui, |ui| self.viewport(ui));
     }
 
-    /// Tool keys (M, R, S) and undo and redo shortcuts.
+    /// Tool keys (M, R, S), arrange (A), orient (O), and undo and redo
+    /// shortcuts.
     fn keyboard(&mut self, ctx: &Context) {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
         // Ctrl+Shift+Z first: Ctrl+Z also matches it with Shift held.
-        let (undo, redo, tool) = ctx.input_mut(|input| {
+        let (undo, redo, tool, arrange, orient) = ctx.input_mut(|input| {
             let redo = input.consume_shortcut(&REDO_SHIFTED) || input.consume_shortcut(&REDO);
             let undo = input.consume_shortcut(&UNDO);
             let tool = [
@@ -257,7 +258,9 @@ impl LayerForgeApp {
             .into_iter()
             .find(|&(key, _)| input.consume_key(Modifiers::NONE, key))
             .map(|(_, tool)| tool);
-            (undo, redo, tool)
+            let arrange = input.consume_key(Modifiers::NONE, Key::A);
+            let orient = input.consume_key(Modifiers::NONE, Key::O);
+            (undo, redo, tool, arrange, orient)
         });
         if undo {
             self.undo();
@@ -267,6 +270,12 @@ impl LayerForgeApp {
         }
         if let Some(tool) = tool {
             self.tool = tool;
+        }
+        if arrange {
+            self.arrange();
+        }
+        if orient {
+            self.orient();
         }
     }
 
@@ -324,7 +333,22 @@ impl LayerForgeApp {
         );
         self.selected = None;
         self.drag = None;
-        self.document = Some(Document::new(path, loaded));
+        let mut document = Document::new(path, loaded);
+        // Loose meshes (an STL in its own coordinates, say) are laid out on
+        // the bed; an arranged project is left as it was saved.
+        let loose = !document.is_on_bed(self.bed);
+        if loose {
+            self.status.push_str(if document.settle(self.bed) {
+                "; placed on the bed"
+            } else {
+                "; too big for the bed"
+            });
+        }
+        self.document = Some(document);
+        if loose {
+            self.refresh_mesh();
+            self.frame_view();
+        }
     }
 
     /// Use a new bed size, and draw its grid.
@@ -429,7 +453,55 @@ impl LayerForgeApp {
             for tool in Tool::ALL {
                 ui.selectable_value(&mut self.tool, tool, tool.label());
             }
+            ui.separator();
+            let open = self.document.is_some();
+            if ui
+                .add_enabled(open, egui::Button::new("Arrange (A)"))
+                .clicked()
+            {
+                self.arrange();
+            }
+            if ui
+                .add_enabled(open, egui::Button::new("Orient (O)"))
+                .clicked()
+            {
+                self.orient();
+            }
         });
+    }
+
+    /// Lay every object out on the bed.
+    fn arrange(&mut self) {
+        let Some(document) = &mut self.document else {
+            return;
+        };
+        self.status = if document.arrange(self.bed) {
+            "Arranged the objects on the bed.".into()
+        } else {
+            "The objects do not all fit on the bed; some lie past its edges.".into()
+        };
+        self.refresh_mesh();
+    }
+
+    /// Turn the selected object, or every object when none is selected,
+    /// the way up that prints best.
+    fn orient(&mut self) {
+        let Some(document) = &mut self.document else {
+            return;
+        };
+        let objects: Vec<usize> = match self.selected {
+            Some(object) => vec![object],
+            None => (0..document.objects().len()).collect(),
+        };
+        let turned = document.orient(&objects);
+        self.status = match turned {
+            0 => "Already the best way up.".into(),
+            1 => "Turned 1 object the best way up.".into(),
+            count => format!("Turned {count} objects the best way up."),
+        };
+        if turned > 0 {
+            self.refresh_mesh();
+        }
     }
 
     fn status_bar(&self, ui: &mut Ui) {
@@ -626,14 +698,12 @@ impl LayerForgeApp {
         };
         // While dragging, the GPU moves the object from where its vertices
         // were built to where the drag has it.
-        let moving = match (&self.drag, &self.document) {
-            (Some((drag, placement)), Some(document)) => {
-                let built = document.transform_with(drag.object, &drag.start);
-                let now = document.transform_with(drag.object, placement);
-                Mat4::from(now * built.inverse())
-            }
-            _ => Mat4::IDENTITY,
-        };
+        let moving = self
+            .drag
+            .as_ref()
+            .map_or(Mat4::IDENTITY, |(drag, placement)| {
+                Mat4::from(placement.transform() * drag.start.transform().inverse())
+            });
         let pixels_per_point = ui.ctx().pixels_per_point();
         // Sizes are small positive numbers, so the casts cannot wrap.
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -656,24 +726,20 @@ impl LayerForgeApp {
     /// Draw the selected object's handles over the 3D view, where the
     /// object is (mid-drag) or stands.
     fn paint_gizmo(&self, ui: &Ui, rect: Rect) {
-        let (Some(document), Some(object)) = (&self.document, self.selected) else {
+        let Some(object) = self.selected else {
             return;
         };
-        let Some(loaded) = document
-            .objects()
-            .get(object)
-            .and_then(|summary| summary.bounds)
-        else {
-            return;
+        let bounds = match &self.drag {
+            Some((drag, placement)) if drag.object == object => placement.bounds(),
+            _ => match self
+                .document
+                .as_ref()
+                .and_then(|document| document.placed_bounds(object))
+            {
+                Some(bounds) => bounds,
+                None => return,
+            },
         };
-        let placement = match &self.drag {
-            Some((drag, placement)) if drag.object == object => *placement,
-            _ => document.placement(object).unwrap_or_default(),
-        };
-        let bounds = crate::placement::transformed_bounds(
-            &loaded,
-            &document.transform_with(object, &placement),
-        );
         Gizmo::new(&bounds).paint(
             self.tool,
             &ui.painter_at(rect),

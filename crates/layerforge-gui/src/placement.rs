@@ -1,5 +1,6 @@
-//! Where each object stands on the bed: a move, a turn about the vertical
-//! and a uniform scale on top of the mesh as loaded, with undo and redo.
+//! Where each object stands on the bed: a tilt (from orienting), then a
+//! move, a turn about the vertical and a uniform scale on top of the mesh
+//! as loaded, with undo and redo.
 //!
 //! Keeping the loaded mesh and the placement apart makes undo exact (no
 //! rounding builds up from applying and reversing transforms) and lets the
@@ -11,12 +12,17 @@ use layerforge_core::{Aabb, Model};
 /// The smallest and largest scale a drag may reach.
 pub const SCALE_RANGE: (f32, f32) = (0.01, 100.0);
 
-/// How an object is moved, turned and scaled from where it loaded.
+/// How an object is tilted, moved, turned and scaled from where it loaded.
 ///
-/// The turn and the scale are about the object's pivot, the middle of the
-/// bottom of its loaded box, so the object stays standing on the bed.
+/// The tilt applies first, about the origin; `base` is the box round the
+/// tilted mesh. The turn and the scale are about the pivot, the middle of
+/// the bottom of `base`, so the object keeps standing where it stands.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Placement {
+    /// The rotation that orients the object, before anything else.
+    pub tilt: Quat,
+    /// The box round the mesh once tilted, before the move, turn and scale.
+    pub base: Aabb,
     /// Movement in mm.
     pub offset: Vec3,
     /// Turn about the vertical through the pivot, in radians,
@@ -27,50 +33,82 @@ pub struct Placement {
 }
 
 impl Default for Placement {
-    /// Where the object loaded: no move, no turn, full size.
+    /// No tilt, move, turn or scale, about the origin.
     fn default() -> Self {
+        Self::new(Aabb {
+            min: Vec3::ZERO,
+            max: Vec3::ZERO,
+        })
+    }
+}
+
+impl Placement {
+    /// An object where it loaded.
+    ///
+    /// # Arguments
+    ///
+    /// * `bounds` - The box round the object as loaded.
+    ///
+    /// # Returns
+    ///
+    /// The placement that leaves the object as it is.
+    #[must_use]
+    pub fn new(bounds: Aabb) -> Self {
         Self {
+            tilt: Quat::IDENTITY,
+            base: bounds,
             offset: Vec3::ZERO,
             angle: 0.0,
             scale: 1.0,
         }
     }
-}
 
-impl Placement {
+    /// The point the object turns and scales about: the middle of the
+    /// bottom of the tilted box, before the move.
+    #[must_use]
+    pub fn pivot(&self) -> Vec3 {
+        let centre = self.base.center();
+        Vec3::new(centre.x, centre.y, self.base.min.z)
+    }
+
     /// The transform from loaded to placed positions.
-    ///
-    /// # Arguments
-    ///
-    /// * `pivot` - The object's pivot, from [`pivot`].
     ///
     /// # Returns
     ///
-    /// Scale and turn about the pivot, then the move.
+    /// The tilt, then scale and turn about the pivot, then the move.
     #[must_use]
-    pub fn transform(&self, pivot: Vec3) -> Affine3A {
+    pub fn transform(&self) -> Affine3A {
+        self.upright_transform() * Affine3A::from_quat(self.tilt)
+    }
+
+    /// The box round the placed object.
+    ///
+    /// # Returns
+    ///
+    /// The tilted box moved, turned and scaled: exact for an object only
+    /// moved and scaled, a little loose once turned.
+    #[must_use]
+    pub fn bounds(&self) -> Aabb {
+        transformed_bounds(&self.base, &self.upright_transform())
+    }
+
+    /// The same placement with the object's bottom on the bed (Z = 0).
+    #[must_use]
+    pub fn on_bed(mut self) -> Self {
+        self.offset.z = -self.base.min.z;
+        self
+    }
+
+    /// Scale and turn about the pivot, then move: everything after the
+    /// tilt.
+    fn upright_transform(&self) -> Affine3A {
+        let pivot = self.pivot();
         Affine3A::from_scale_rotation_translation(
             Vec3::splat(self.scale),
             Quat::from_rotation_z(self.angle),
             pivot + self.offset,
         ) * Affine3A::from_translation(-pivot)
     }
-}
-
-/// The point an object turns and scales about: the middle of the bottom
-/// of its box.
-///
-/// # Arguments
-///
-/// * `bounds` - The object's box as loaded.
-///
-/// # Returns
-///
-/// The pivot in mm.
-#[must_use]
-pub fn pivot(bounds: &Aabb) -> Vec3 {
-    let centre = bounds.center();
-    Vec3::new(centre.x, centre.y, bounds.min.z)
 }
 
 /// The box round a box after a transform.
@@ -139,15 +177,23 @@ pub fn placed_model(model: &Model, transforms: &[Affine3A]) -> Model {
     placed
 }
 
-/// One change of one object's placement.
+/// One object's placement before and after an edit.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Edit {
+pub struct Change {
     /// The object's index.
     pub object: usize,
-    /// Its placement before the change.
+    /// Its placement before.
     pub before: Placement,
     /// Its placement after.
     pub after: Placement,
+}
+
+/// Changes made together, undone and redone together: one drag, or every
+/// object an arrange moved.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Edit {
+    /// The changes, at most one per object.
+    pub changes: Vec<Change>,
 }
 
 /// The edits that can be undone, and those undone that can be redone.
@@ -159,13 +205,15 @@ pub struct History {
 
 impl History {
     /// Record an edit that has been made; it clears what could be redone.
-    /// An edit that changes nothing is not recorded.
+    /// Changes that change nothing are dropped, and an edit left empty is
+    /// not recorded.
     ///
     /// # Arguments
     ///
     /// * `edit` - The edit.
-    pub fn record(&mut self, edit: Edit) {
-        if edit.before != edit.after {
+    pub fn record(&mut self, mut edit: Edit) {
+        edit.changes.retain(|change| change.before != change.after);
+        if !edit.changes.is_empty() {
             self.undo.push(edit);
             self.redo.clear();
         }
@@ -175,24 +223,24 @@ impl History {
     ///
     /// # Returns
     ///
-    /// The edit whose `before` placement to restore, or `None` when there
+    /// The edit whose `before` placements to restore, or `None` when there
     /// is nothing to undo.
-    pub fn undo(&mut self) -> Option<Edit> {
+    pub fn undo(&mut self) -> Option<&Edit> {
         let edit = self.undo.pop()?;
         self.redo.push(edit);
-        Some(edit)
+        self.redo.last()
     }
 
     /// Make the last undone edit again.
     ///
     /// # Returns
     ///
-    /// The edit whose `after` placement to restore, or `None` when there
+    /// The edit whose `after` placements to restore, or `None` when there
     /// is nothing to redo.
-    pub fn redo(&mut self) -> Option<Edit> {
+    pub fn redo(&mut self) -> Option<&Edit> {
         let edit = self.redo.pop()?;
         self.undo.push(edit);
-        Some(edit)
+        self.undo.last()
     }
 
     /// Whether there is an edit to undo.
@@ -218,57 +266,80 @@ mod tests {
         a.distance(b) < 1e-4
     }
 
-    fn bounds() -> Aabb {
-        Aabb {
+    fn placement() -> Placement {
+        Placement::new(Aabb {
             min: Vec3::new(10.0, 20.0, 0.0),
             max: Vec3::new(30.0, 40.0, 10.0),
-        }
+        })
     }
 
     #[test]
     fn the_pivot_is_the_middle_of_the_bottom() {
-        assert_eq!(pivot(&bounds()), Vec3::new(20.0, 30.0, 0.0));
+        assert_eq!(placement().pivot(), Vec3::new(20.0, 30.0, 0.0));
     }
 
     #[test]
     fn a_placement_turns_and_scales_about_the_pivot_then_moves() {
-        let centre = pivot(&bounds());
-        let placement = Placement {
+        let centre = placement().pivot();
+        let placed = Placement {
             offset: Vec3::new(5.0, 0.0, 0.0),
             angle: std::f32::consts::FRAC_PI_2,
             scale: 2.0,
+            ..placement()
         };
 
-        let transform = placement.transform(centre);
+        let transform = placed.transform();
 
         // The pivot only moves; a point 10 mm in +X turns to +Y, twice as far.
         assert!(close(
             transform.transform_point3(centre),
-            centre + placement.offset
+            centre + placed.offset
         ));
         let east = centre + Vec3::new(10.0, 0.0, 0.0);
         assert!(close(
             transform.transform_point3(east),
             centre + Vec3::new(5.0, 20.0, 0.0)
         ));
-        assert_eq!(Placement::default().transform(centre), Affine3A::IDENTITY);
+        assert_eq!(placement().transform(), Affine3A::IDENTITY);
     }
 
     #[test]
-    fn a_turned_box_grows_to_hold_its_corners() {
-        let quarter = Placement {
-            angle: std::f32::consts::FRAC_PI_4,
-            ..Placement::default()
+    fn the_tilt_comes_first_and_the_base_box_is_its_frame() {
+        let tilt = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        // A point at the top of a 10 mm tall box at the origin tilts to
+        // y = -10; the tilted box spans y -10 to 0 and z 0 to 10.
+        let tilted = Placement {
+            tilt,
+            ..Placement::new(Aabb {
+                min: Vec3::new(0.0, -10.0, 0.0),
+                max: Vec3::new(10.0, 0.0, 10.0),
+            })
         };
 
-        let turned = transformed_bounds(&bounds(), &quarter.transform(pivot(&bounds())));
+        let point = tilted
+            .transform()
+            .transform_point3(Vec3::new(0.0, 0.0, 10.0));
+
+        assert!(close(point, Vec3::new(0.0, -10.0, 0.0)));
+        assert_eq!(tilted.bounds(), tilted.base);
+    }
+
+    #[test]
+    fn a_turned_box_grows_to_hold_its_corners_and_drops_onto_the_bed() {
+        let quarter = Placement {
+            angle: std::f32::consts::FRAC_PI_4,
+            offset: Vec3::new(0.0, 0.0, 7.0),
+            ..placement()
+        };
+
+        let turned = quarter.bounds();
 
         let half_diagonal = 10.0 * std::f32::consts::SQRT_2;
         assert!(close(
             turned.min,
-            Vec3::new(20.0 - half_diagonal, 30.0 - half_diagonal, 0.0)
+            Vec3::new(20.0 - half_diagonal, 30.0 - half_diagonal, 7.0)
         ));
-        assert!((turned.max.z - 10.0).abs() < 1e-4);
+        assert!(quarter.on_bed().bounds().min.z.abs() < 1e-5);
     }
 
     #[test]
@@ -291,30 +362,38 @@ mod tests {
     }
 
     #[test]
-    fn undo_and_redo_walk_the_edits_and_a_new_edit_drops_the_redo() {
+    fn undo_and_redo_walk_whole_edits_and_a_new_edit_drops_the_redo() {
         let mut history = History::default();
         let moved = Placement {
             offset: Vec3::X,
             ..Placement::default()
         };
-        let first = Edit {
-            object: 0,
+        let change = |object| Change {
+            object,
             before: Placement::default(),
             after: moved,
         };
-        history.record(first);
+        let both = Edit {
+            changes: vec![change(0), change(1)],
+        };
+        history.record(both.clone());
+        // Nothing changes: not recorded.
         history.record(Edit {
-            object: 1,
-            before: moved,
-            after: moved,
+            changes: vec![Change {
+                object: 1,
+                before: moved,
+                after: moved,
+            }],
         });
 
         assert!(history.can_undo());
-        assert_eq!(history.undo(), Some(first));
+        assert_eq!(history.undo(), Some(&both));
         assert_eq!(history.undo(), None);
-        assert_eq!(history.redo(), Some(first));
+        assert_eq!(history.redo(), Some(&both));
         history.undo();
-        history.record(Edit { object: 2, ..first });
+        history.record(Edit {
+            changes: vec![change(2)],
+        });
         assert!(!history.can_redo());
         assert_eq!(history.redo(), None);
     }
