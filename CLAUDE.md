@@ -75,5 +75,5 @@ shared doc: https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt. Tick items there 
 - [x] Phase 7: settings panels with search, simple and advanced modes
       (project-wide; per-object and per-part overrides not editable yet)
 - [x] Phase 7: layer preview (slider, feature colours, speed and flow, G-code scrubbing)
-- [ ] Phase 7: background slicing with progress and cancel
+- [x] Phase 7: background slicing with progress and cancel
 - [x] Phase 7: undo and redo (placements and settings edits)

@@ -45,7 +45,7 @@ To arrange the plate:
 - File > Save as writes the arranged plate as a 3MF project or an STL mesh.
 
 To preview a print:
-- Slice plate (Ctrl+R) slices the active plate in the background and opens the Preview tab.
+- Slice plate (Ctrl+R) slices the active plate in the background and opens the Preview tab. While it runs, the tool bar shows what it is doing and how far it has got, and Cancel (or Escape) stops it; the window stays usable throughout.
 - The layer slider on the right, or the Up and Down keys, picks the top layer shown. The Move slider at the bottom, or Left and Right, steps the nozzle through that layer's moves, and the G-code line it has reached shows under the slider.
 - The legend colours the lines by feature, speed, flow or line width. Its checkboxes hide features, and "This layer only" leaves out the layers below.
 - File > Export G-code saves the sliced plate. If the plate changes after slicing, the legend says to slice it again.

@@ -18,7 +18,15 @@ use layerforge_gcode::{
 
 use crate::error::Result;
 use crate::tower::add_prime_tower;
-use crate::{DEFAULT_RESOLUTION, ObjectSlices, SlicedPlate, line_width, number};
+use crate::{
+    DEFAULT_RESOLUTION, ObjectSlices, SLICING_SHARE, SliceMonitor, SlicedPlate, Stage, line_width,
+    number,
+};
+
+/// The share of a whole slice's progress that planning the layers' moves
+/// takes (measured with [`SLICING_SHARE`]); writing them out takes what
+/// is left.
+const PLANNING_SHARE: f32 = 0.28;
 
 /// Share of an outer wall's width, in percent, that may hang past the
 /// layer below before the overhang fan comes on, when the project does
@@ -66,12 +74,15 @@ struct Level<'a> {
 /// # Errors
 ///
 /// Returns an error if drawing a thumbnail or writing fails, or a line
-/// width is out of range.
+/// width is out of range, and [`crate::SliceError::Cancelled`] once the
+/// monitor is cancelled.
 pub fn write_plate_gcode(
     plate: &SlicedPlate,
     model: &Model,
     out: impl Write,
+    monitor: &SliceMonitor,
 ) -> Result<GcodeSummary> {
+    monitor.reach(Stage::Gcode, SLICING_SHARE)?;
     let settings = &model.settings;
     let mut levels: BTreeMap<i64, Level> = BTreeMap::new();
     for (layer, loops) in &plate.skirt {
@@ -122,11 +133,32 @@ pub fn write_plate_gcode(
             }
         }
     }
+    let mut layers = plan_levels(levels, settings, monitor)?;
+    add_prime_tower(settings, plate, &mut layers)?;
+    let initial_filament = layers
+        .iter()
+        .find_map(|layer| layer.extrusions.first())
+        .map_or(0, |line| line.filament);
+    let mut gcode = gcode_settings(settings, layers.len(), initial_filament);
+    gcode.thumbnails = thumbnails(model)?;
+    monitor.reach(Stage::Gcode, SLICING_SHARE + PLANNING_SHARE)?;
+    let summary = write_gcode(out, &layers, &gcode)?;
+    monitor.reach(Stage::Gcode, 1.0)?;
+    Ok(summary)
+}
+
+/// Put each layer's moves in printing order, every layer starting where
+/// the one below ended, reporting progress as it goes.
+fn plan_levels(
+    levels: BTreeMap<i64, Level>,
+    settings: &Settings,
+    monitor: &SliceMonitor,
+) -> Result<Vec<PlannedLayer>> {
     // Boundaries are only gathered for the features that use them.
     let avoid_crossing = avoid_crossing_walls(settings).is_some();
     let reduce_infill = flag(settings, "reduce_infill_retraction");
     // Each layer starts where the one below ended, so they are planned in
-    // turn; the writing below runs in parallel.
+    // turn; writing them out afterwards runs in parallel.
     let mut at = Point2::default();
     let mut filament = levels
         .values()
@@ -140,13 +172,20 @@ pub fn write_plate_gcode(
                 .min()
         })
         .unwrap_or(0);
-    let mut layers: Vec<PlannedLayer> = levels
+    // Precision is no concern for a progress fraction.
+    #[allow(clippy::cast_precision_loss)]
+    let level_count = levels.len().max(1) as f32;
+    levels
         .into_iter()
-        .map(|(top, level)| {
+        .enumerate()
+        .map(|(index, (top, level))| {
+            #[allow(clippy::cast_precision_loss)]
+            let planned = index as f32 / level_count;
+            monitor.reach(Stage::Gcode, SLICING_SHARE + PLANNING_SHARE * planned)?;
             let extrusions = plan_layer(&level.content, at, filament);
             at = extrusions.last().map_or(at, Extrusion::end);
             filament = extrusions.last().map_or(filament, |line| line.filament);
-            PlannedLayer {
+            Ok(PlannedLayer {
                 z: Coord::from_units(top),
                 height: level.height,
                 extrusions,
@@ -160,17 +199,9 @@ pub fn write_plate_gcode(
                 } else {
                     Vec::new()
                 },
-            }
+            })
         })
-        .collect();
-    add_prime_tower(settings, plate, &mut layers)?;
-    let initial_filament = layers
-        .iter()
-        .find_map(|layer| layer.extrusions.first())
-        .map_or(0, |line| line.filament);
-    let mut gcode = gcode_settings(settings, layers.len(), initial_filament);
-    gcode.thumbnails = thumbnails(model)?;
-    Ok(write_gcode(out, &layers, &gcode)?)
+        .collect()
 }
 
 /// Scarf seams from `seam_slope_type` (`external` for loops round the
