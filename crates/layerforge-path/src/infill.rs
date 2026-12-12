@@ -17,6 +17,7 @@ use layerforge_core::{
 use rayon::prelude::*;
 
 use crate::bridge::bridge_angle;
+use crate::curves::{hilbert_curve, spiral};
 use crate::graded::{Grading, dense_regions};
 use crate::gyroid::gyroid_curves;
 use crate::honeycomb::honeycomb_lines;
@@ -81,6 +82,22 @@ pub enum InfillPattern {
     /// above need holding up, thinning out lower down: the least material,
     /// but no strength.
     Lightning,
+    /// Three sets of lines 60 degrees apart meeting at common points: a
+    /// grid of triangles, the same on every layer.
+    Triangles,
+    /// Three sets of lines 60 degrees apart, one shifted so no three
+    /// meet: hexagons ringed by small triangles, the same on every layer.
+    TriHexagon,
+    /// Parallel lines that turn 90 degrees every block of layers about as
+    /// thick as the lines are apart.
+    CrossHatch,
+    /// One line wandering through a grid of square cells along the
+    /// Hilbert curve, which never crosses itself.
+    HilbertCurve,
+    /// A round spiral winding out from the middle, drawn as short chords.
+    ArchimedeanChords,
+    /// A spiral winding out from the middle along an eight-pointed star.
+    OctagramSpiral,
 }
 
 impl FromStr for InfillPattern {
@@ -93,7 +110,10 @@ impl FromStr for InfillPattern {
     /// Returns [`PathError::UnknownInfillPattern`] for any name but
     /// `rectilinear`, `grid`, `monotonic`, `zig-zag` (or `zigzag`),
     /// `gyroid`, `concentric`, `honeycomb`, `cubic`, `adaptivecubic`,
-    /// `supportcubic` and `lightning`.
+    /// `supportcubic`, `lightning`, `triangles`, `tri-hexagon`,
+    /// `crosshatch`, `hilbertcurve`, `archimedeanchords` and
+    /// `octagramspiral`; `line` is rectilinear and `monotonicline`
+    /// monotonic.
     ///
     /// # Examples
     ///
@@ -101,14 +121,15 @@ impl FromStr for InfillPattern {
     /// use layerforge_path::InfillPattern;
     ///
     /// assert_eq!("monotonic".parse::<InfillPattern>()?, InfillPattern::Monotonic);
-    /// assert!("hilbertcurve".parse::<InfillPattern>().is_err());
+    /// assert_eq!("hilbertcurve".parse::<InfillPattern>()?, InfillPattern::HilbertCurve);
+    /// assert!("3dhoneycomb".parse::<InfillPattern>().is_err());
     /// # Ok::<(), layerforge_path::PathError>(())
     /// ```
     fn from_str(name: &str) -> Result<Self, Self::Err> {
         match name.trim() {
-            "rectilinear" => Ok(Self::Rectilinear),
+            "rectilinear" | "line" => Ok(Self::Rectilinear),
             "grid" => Ok(Self::Grid),
-            "monotonic" => Ok(Self::Monotonic),
+            "monotonic" | "monotonicline" => Ok(Self::Monotonic),
             "zig-zag" | "zigzag" => Ok(Self::ZigZag),
             "gyroid" => Ok(Self::Gyroid),
             "concentric" => Ok(Self::Concentric),
@@ -117,6 +138,12 @@ impl FromStr for InfillPattern {
             "adaptivecubic" => Ok(Self::AdaptiveCubic),
             "supportcubic" => Ok(Self::SupportCubic),
             "lightning" => Ok(Self::Lightning),
+            "triangles" => Ok(Self::Triangles),
+            "tri-hexagon" => Ok(Self::TriHexagon),
+            "crosshatch" => Ok(Self::CrossHatch),
+            "hilbertcurve" => Ok(Self::HilbertCurve),
+            "archimedeanchords" => Ok(Self::ArchimedeanChords),
+            "octagramspiral" => Ok(Self::OctagramSpiral),
             other => Err(PathError::UnknownInfillPattern {
                 name: other.to_owned(),
             }),
@@ -381,11 +408,28 @@ pub(crate) fn fill_at_pitch(
                 .map(path)
                 .collect()
         }
+        InfillPattern::HilbertCurve => {
+            let frame = Frame::new(settings.angle_deg.to_radians());
+            clip_polylines(&hilbert_curve(area, &frame, pitch), area)
+                .into_iter()
+                .map(path)
+                .collect()
+        }
+        InfillPattern::ArchimedeanChords | InfillPattern::OctagramSpiral => {
+            let star = settings.pattern == InfillPattern::OctagramSpiral;
+            clip_polylines(&spiral(area, pitch, star), area)
+                .into_iter()
+                .map(path)
+                .collect()
+        }
         InfillPattern::Rectilinear
         | InfillPattern::Grid
         | InfillPattern::Monotonic
         | InfillPattern::ZigZag
-        | InfillPattern::Cubic => straight_lines(area, settings, layer, role, pitch),
+        | InfillPattern::Cubic
+        | InfillPattern::Triangles
+        | InfillPattern::TriHexagon
+        | InfillPattern::CrossHatch => straight_lines(area, settings, layer, role, pitch),
         InfillPattern::AdaptiveCubic | InfillPattern::SupportCubic => straight_lines(
             area,
             settings,
@@ -418,8 +462,8 @@ fn concentric_loops(area: &[ExPolygon], pitch: i64) -> Vec<Vec<Point2>> {
     loops
 }
 
-/// Straight-line patterns: rectilinear, grid, monotonic, zig-zag and
-/// cubic.
+/// Straight-line patterns: rectilinear, grid, monotonic, zig-zag, cubic,
+/// triangles, tri-hexagon and crosshatch.
 fn straight_lines(
     area: &[ExPolygon],
     settings: &InfillSettings,
@@ -431,12 +475,44 @@ fn straight_lines(
         settings.pattern,
         InfillPattern::Cubic | InfillPattern::AdaptiveCubic | InfillPattern::SupportCubic
     );
-    let turn = if settings.alternate && !cubic && layer.index % 2 == 1 {
-        FRAC_PI_2
+    let three_way = matches!(
+        settings.pattern,
+        InfillPattern::Triangles | InfillPattern::TriHexagon
+    );
+    let turned = if settings.pattern == InfillPattern::CrossHatch {
+        // Blocks about as thick as the lines are apart.
+        layer.z.units() / pitch.max(1) % 2 == 1
     } else {
-        0.0
+        settings.alternate && !cubic && !three_way && layer.index % 2 == 1
     };
-    let angle = settings.angle_deg.to_radians() + turn;
+    let angle = settings.angle_deg.to_radians() + if turned { FRAC_PI_2 } else { 0.0 };
+    if three_way {
+        // Three sets of lines, each a third as dense. Tri-hexagon shifts
+        // the first set by half a spacing, so it never passes where the
+        // other two cross.
+        let angles = cubic_angles(angle);
+        let spacing = pitch.saturating_mul(3);
+        let shift = if settings.pattern == InfillPattern::TriHexagon {
+            spacing / 2
+        } else {
+            0
+        };
+        let mut paths = LineSet {
+            angles: &angles[..1],
+            spacing,
+            phase: shift,
+        }
+        .fill(area, settings, role);
+        paths.extend(
+            LineSet {
+                angles: &angles[1..],
+                spacing,
+                phase: 0,
+            }
+            .fill(area, settings, role),
+        );
+        return paths;
+    }
     if cubic {
         // Three sets of lines, each a third as dense.
         let lines = LineSet {
@@ -1839,12 +1915,110 @@ mod tests {
         assert_eq!("adaptivecubic".parse(), Ok(InfillPattern::AdaptiveCubic));
         assert_eq!("supportcubic".parse(), Ok(InfillPattern::SupportCubic));
         assert_eq!("lightning".parse(), Ok(InfillPattern::Lightning));
+        assert_eq!("line".parse(), Ok(InfillPattern::Rectilinear));
+        assert_eq!("monotonicline".parse(), Ok(InfillPattern::Monotonic));
+        assert_eq!("triangles".parse(), Ok(InfillPattern::Triangles));
+        assert_eq!("tri-hexagon".parse(), Ok(InfillPattern::TriHexagon));
+        assert_eq!("crosshatch".parse(), Ok(InfillPattern::CrossHatch));
+        assert_eq!("hilbertcurve".parse(), Ok(InfillPattern::HilbertCurve));
         assert_eq!(
-            "hilbertcurve".parse::<InfillPattern>(),
+            "archimedeanchords".parse(),
+            Ok(InfillPattern::ArchimedeanChords)
+        );
+        assert_eq!("octagramspiral".parse(), Ok(InfillPattern::OctagramSpiral));
+        assert_eq!(
+            "3dhoneycomb".parse::<InfillPattern>(),
             Err(PathError::UnknownInfillPattern {
-                name: "hilbertcurve".to_owned()
+                name: "3dhoneycomb".to_owned()
             })
         );
+    }
+
+    /// The lines running along the X axis.
+    fn horizontal(paths: &[ExtrusionPath]) -> Vec<ExtrusionPath> {
+        paths
+            .iter()
+            .filter(|path| path.points[0].y == path.points[path.points.len() - 1].y)
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn triangles_and_tri_hexagon_lay_three_sets_one_shifted() {
+        let square = rectangle(0.0, 0.0, 30.0, 30.0);
+        let fill = |pattern| {
+            fill_lines(
+                &square,
+                &settings(pattern, 0.2, 0.0),
+                at(0),
+                InfillRole::Sparse,
+            )
+        };
+
+        let triangles = fill(InfillPattern::Triangles);
+        let hexagons = fill(InfillPattern::TriHexagon);
+
+        // A third of the lines run along X; the other two sets slant.
+        let flat = line_heights(&horizontal(&triangles));
+        assert!(
+            flat.len() * 2 < triangles.len(),
+            "{} {}",
+            flat.len(),
+            triangles.len()
+        );
+        let spacing = flat[1] - flat[0];
+        let shifted = line_heights(&horizontal(&hexagons));
+        let offset = (shifted[0] - flat[0]).rem_euclid(spacing);
+        assert!((offset - spacing / 2.0).abs() < 1e-3, "{offset} {spacing}");
+        // The same lines on every layer.
+        let higher = LayerPlace {
+            index: 1,
+            z: mm(0.2),
+            last: false,
+        };
+        let again = fill_lines(
+            &square,
+            &settings(InfillPattern::Triangles, 0.2, 0.0),
+            higher,
+            InfillRole::Sparse,
+        );
+        assert_eq!(again, triangles);
+    }
+
+    #[test]
+    fn crosshatch_turns_every_block_of_layers() {
+        let square = rectangle(0.0, 0.0, 20.0, 20.0);
+        let crosshatch = settings(InfillPattern::CrossHatch, 0.15, 0.0);
+        // The lines are about 2.7 mm apart, so blocks are that thick.
+        let place = |z| LayerPlace {
+            index: 0,
+            z: mm(z),
+            last: false,
+        };
+        let fill = |z| fill_lines(&square, &crosshatch, place(z), InfillRole::Sparse);
+
+        assert_eq!(horizontal(&fill(1.0)).len(), fill(1.0).len());
+        assert_eq!(horizontal(&fill(2.5)).len(), fill(2.5).len());
+        assert_eq!(horizontal(&fill(4.0)), []);
+        assert_eq!(horizontal(&fill(6.0)).len(), fill(6.0).len());
+    }
+
+    #[test]
+    fn curve_patterns_cover_the_density() {
+        let square = rectangle(0.0, 0.0, 20.0, 20.0);
+        for pattern in [
+            InfillPattern::HilbertCurve,
+            InfillPattern::ArchimedeanChords,
+            InfillPattern::OctagramSpiral,
+        ] {
+            let sparse = settings(pattern, 0.2, 0.0);
+
+            let lines = fill_lines(&square, &sparse, at(0), InfillRole::Sparse);
+
+            // Line length times spacing over the area is the density.
+            let covered = total_length(&lines) * sparse.flow.spacing().to_mm() / 400.0;
+            assert!((0.15..0.26).contains(&covered), "{pattern:?} {covered}");
+        }
     }
 
     /// Sparse line length on each layer of a 60 mm square column, 30 mm

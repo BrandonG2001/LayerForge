@@ -56,5 +56,6 @@ shared doc: https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt. Tick items there 
       top/bottom only, thick bridges
 - [x] Overhanging walls: find them and give them the overhang fan
 - [ ] Overhang speeds (`enable_overhang_speed`, by how far a wall hangs out)
-- [ ] Remaining infill patterns (Hilbert curve, Archimedean chords, octagram
-      spiral and the rest Creality offers)
+- [x] More infill patterns: triangles, tri-hexagon, crosshatch, Hilbert curve,
+      Archimedean chords, octagram spiral
+- [ ] 3D honeycomb infill

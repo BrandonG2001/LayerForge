@@ -34,6 +34,7 @@ macro_rules! named {
 mod adhesion;
 mod arachne;
 mod bridge;
+mod curves;
 mod error;
 mod flow;
 mod fuzzy;

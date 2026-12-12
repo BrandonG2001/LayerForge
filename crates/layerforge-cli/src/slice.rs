@@ -1866,7 +1866,7 @@ mod tests {
         };
         for (key, value) in [
             ("sparse_infill_density", "0%"),
-            ("sparse_infill_pattern", "hilbertcurve"),
+            ("sparse_infill_pattern", "3dhoneycomb"),
         ] {
             model
                 .settings
@@ -1885,7 +1885,7 @@ mod tests {
                 .all(|line| line.role != InfillRole::Sparse)
         );
         assert!(describe_slices(&slices).contains(
-            "Note: sparse_infill_pattern \"hilbertcurve\" is not supported yet; using rectilinear"
+            "Note: sparse_infill_pattern \"3dhoneycomb\" is not supported yet; using rectilinear"
         ));
     }
 
