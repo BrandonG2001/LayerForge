@@ -56,6 +56,7 @@ shared doc: https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt. Tick items there 
       top/bottom only, thick bridges
 - [x] Overhanging walls: find them and give them the overhang fan
 - [x] Overhang speeds (`enable_overhang_speed`, by how far a wall hangs out)
+- [x] Scarf seam speed and overhang threshold
 - [x] More infill patterns: triangles, tri-hexagon, crosshatch, Hilbert curve,
       Archimedean chords, octagram spiral
 - [ ] 3D honeycomb infill

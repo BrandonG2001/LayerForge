@@ -8,6 +8,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Scarf seam speed and overhangs:
+  - **`scarf_joint_speed`** (`GcodeSettings::scarf_speed`, `ScarfSpeed`):
+    the ramp and the pass over it print at this speed, a share of the
+    wall's or in mm/s.
+  - **`scarf_overhang_threshold`** (`ScarfSettings::max_overhang`): a
+    loop whose seam hangs out past the layer below by at least this share
+    of the wall's width gets no scarf.
 - Overhang speeds:
   - **Settings:** `enable_overhang_speed` with `overhang_1_4_speed` to
     `overhang_4_4_speed` (`GcodeSettings::overhang_speeds`). A wall
@@ -87,7 +94,6 @@ All notable changes to this project are documented here. The format follows
     `seam_slope_entire_loop`, `seam_slope_steps`,
     `seam_slope_start_height` (mm or percent), `seam_slope_inner_walls`,
     `seam_slope_conditional` and `scarf_angle_threshold`.
-  - **Noted:** `scarf_joint_speed` and `scarf_overhang_threshold`.
 - `Extrusion` gains per-point bead `heights` and nozzle `lowered`, written
   as Z moves.
 - `ObjectLayer` gains `scarf`.

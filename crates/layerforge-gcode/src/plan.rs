@@ -366,7 +366,8 @@ pub fn plan_layer(content: &LayerContent, from: Point2) -> Vec<Extrusion> {
     at = append_ordered(&mut plan, runs(support), at, |_| true);
     for object in &content.objects {
         let first = plan.len();
-        let (islands, loose) = islands(object);
+        let bands = Bands::new(object.overhangs);
+        let (islands, loose) = islands(object, &bands);
         let pieces: Vec<Piece> = islands
             .iter()
             .map(|island| {
@@ -385,7 +386,6 @@ pub fn plan_layer(content: &LayerContent, from: Point2) -> Vec<Extrusion> {
             }
         }
         at = print_island(&mut plan, loose, object.wall_order, at);
-        let bands = Bands::new(object.overhangs);
         if !bands.is_empty() {
             // `split_off` moves the object's lines out of `plan`, to be put
             // back split.
@@ -402,7 +402,7 @@ pub fn plan_layer(content: &LayerContent, from: Point2) -> Vec<Extrusion> {
 
 /// Sort an object's lines into the islands they lie in; those in none go
 /// in a last, loose one.
-fn islands(object: &ObjectLayer) -> (Vec<Island>, Island) {
+fn islands(object: &ObjectLayer, bands: &Bands) -> (Vec<Island>, Island) {
     let mut islands: Vec<Island> = object
         .walls
         .loops
@@ -454,9 +454,18 @@ fn islands(object: &ObjectLayer) -> (Vec<Island>, Island) {
             overhang: None,
         };
         let hole = wall.path.signed_area_mm2() < 0.0;
+        // A seam hanging out too far gets no scarf: its ramp would print
+        // over air.
+        let seam_hangs = |settings: &ScarfSettings| {
+            settings.max_overhang.is_some_and(|max| {
+                bands
+                    .share_at(first)
+                    .is_some_and(|share| share >= max - 1e-9)
+            })
+        };
         let extrusion = object
             .scarf
-            .filter(|settings| settings.applies(wall.depth, hole))
+            .filter(|settings| settings.applies(wall.depth, hole) && !seam_hangs(settings))
             .and_then(|settings| scarf(&extrusion, &settings))
             .unwrap_or(extrusion);
         home(&mut islands, &mut loose, first)
@@ -797,6 +806,38 @@ mod tests {
                 |pair| pair[0].end() == pair[1].start() && pair[0].overhang != pair[1].overhang
             )
         );
+    }
+
+    #[test]
+    fn seams_hanging_out_too_far_get_no_scarf() {
+        let (walls, _) = two_squares();
+        // The right square hangs out by 40% of its walls' width all round.
+        let bands = [OverhangBand {
+            share: 0.4,
+            area: layerforge_core::union(&[Polygon::new(vec![
+                at(15.0, -5.0),
+                at(40.0, -5.0),
+                at(40.0, 15.0),
+                at(15.0, 15.0),
+            ])]),
+        }];
+        let mut content = content(&walls, &[], WallOrder::InnerFirst);
+        content.objects[0].overhangs = &bands;
+        content.objects[0].scarf = Some(ScarfSettings {
+            max_overhang: Some(0.4),
+            ..ScarfSettings::default()
+        });
+
+        let plan = plan_layer(&content, at(0.0, 0.0));
+
+        let outer: Vec<&Extrusion> = plan
+            .iter()
+            .filter(|line| line.feature == Feature::OuterWall)
+            .collect();
+        let left = outer.iter().find(|line| line.start().x.to_mm() < 15.0);
+        let right = outer.iter().find(|line| line.start().x.to_mm() > 15.0);
+        assert!(left.is_some_and(|line| !line.heights.is_empty()));
+        assert!(right.is_some_and(|line| line.heights.is_empty()));
     }
 
     #[test]

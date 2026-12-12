@@ -16,6 +16,7 @@ use crate::arc::{Arc, fit_arc};
 use crate::avoid::{Boundaries, DetourLimit};
 use crate::cooling::{CoolingSettings, LayerCooling};
 use crate::motion::{Commanded, Dynamics, MotionSettings, Planner};
+use crate::scarf::ScarfSpeed;
 use crate::template::{GcodeTemplates, fill_template};
 use crate::thumbnail::{Thumbnail, thumbnail_block};
 use crate::travel::{RetractionMethod, RetractionSettings, ZHop, between, length, wipe_path};
@@ -200,6 +201,8 @@ pub struct GcodeSettings {
     /// three quarters and all of their width, if overhangs slow down;
     /// zero keeps a quarter at the wall's own speed.
     pub overhang_speeds: Option<[f64; 4]>,
+    /// How fast the sloped parts of scarf seams print.
+    pub scarf_speed: ScarfSpeed,
     /// Retraction, wipe and lift between lines.
     pub retraction: RetractionSettings,
     /// The part-cooling fan and slowing down quick layers.
@@ -228,6 +231,7 @@ impl Default for GcodeSettings {
             avoid_crossing_walls: None,
             slow_down_layers: 0,
             overhang_speeds: None,
+            scarf_speed: ScarfSpeed::default(),
             retraction: RetractionSettings::default(),
             cooling: CoolingSettings::default(),
             flavor: Flavor::default(),
@@ -1044,13 +1048,22 @@ impl Head<'_> {
         let feed_per_volume = settings.extrusion_multiplier / filament_area(settings);
         let cooling = settings.cooling;
         let full_speed = settings.line_speed(line, self.number);
-        let speed = if cooling.keep_outer_wall_speed && line.feature == Feature::OuterWall {
-            full_speed
-        } else {
-            // Slowed down, but never below the slowest allowed, nor
-            // above the line's own speed.
-            (full_speed * self.cooling.speed_factor)
-                .max(cooling.slow_down_min_speed.min(full_speed))
+        let speed_factor = self.cooling.speed_factor;
+        let pace = |full: f64| {
+            if cooling.keep_outer_wall_speed && line.feature == Feature::OuterWall {
+                full
+            } else {
+                // Slowed down, but never below the slowest allowed, nor
+                // above the line's own speed.
+                (full * speed_factor).max(cooling.slow_down_min_speed.min(full))
+            }
+        };
+        let speed = pace(full_speed);
+        let scarf_speed = pace(settings.scarf_speed.of(full_speed));
+        // A scarf's ramp and the pass over it are where the bead is
+        // thinner or the nozzle lower than the rest of the loop.
+        let scarfed = |index: usize| {
+            line.height_at(index) != line.height || line.lowered_at(index) > Coord::default()
         };
         let points = &line.points;
         // Length and filament of the segment from point `index` to the
@@ -1107,6 +1120,11 @@ impl Head<'_> {
                 } else {
                     // Z only where a scarf's ramp changes it.
                     let z = (line.lowered_at(start) != line.lowered_at(end)).then(|| nozzle_z(end));
+                    let speed = if scarfed(start) || scarfed(end) {
+                        scarf_speed
+                    } else {
+                        speed
+                    };
                     self.emit("G1", Some(points[end]), z, Some(feed), speed);
                 }
             }
@@ -1118,7 +1136,7 @@ impl Head<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DetourLimit, MachineLimits, ScarfSettings};
+    use crate::{DetourLimit, MachineLimits, ScarfSettings, ScarfSpeed};
 
     fn mm(value: f64) -> Coord {
         Coord::from_mm(value).expect("in range")
@@ -1723,6 +1741,57 @@ mod tests {
         assert!(text.contains("G1 X10.000 Y5.000 Z0.400 E"));
         assert_eq!(text.matches("Z0.400 E").count(), 1);
         assert!((totals.filament_mm - plain_totals.filament_mm).abs() < 1e-9);
+    }
+
+    #[test]
+    fn scarf_slopes_print_at_the_scarf_speed() {
+        let square = line(
+            vec![
+                at(0.0, 0.0),
+                at(10.0, 0.0),
+                at(10.0, 10.0),
+                at(0.0, 10.0),
+                at(0.0, 0.0),
+            ],
+            Feature::OuterWall,
+        );
+        let scarf = ScarfSettings {
+            length: Some(15.0),
+            steps: 3,
+            ..ScarfSettings::default()
+        };
+        let sloped = crate::scarf::scarf(&square, &scarf).expect("scarfed");
+        let layers = [layer(0.2, Vec::new()), layer(0.4, vec![sloped])];
+        let settings = GcodeSettings {
+            scarf_speed: ScarfSpeed::Fixed(50.0),
+            cooling: CoolingSettings {
+                slow_down: false,
+                ..CoolingSettings::default()
+            },
+            ..GcodeSettings::default()
+        };
+
+        let (text, _) = with(&layers, &settings);
+
+        // Up the ramp at 50 mm/s, then round the loop at the wall's 200.
+        let ramp = &text[text.find("G1 X5.000 Y0.000 Z0.267").expect("ramp")..];
+        assert!(
+            ramp.lines()
+                .next()
+                .is_some_and(|line| line.ends_with(" F3000")),
+            "{ramp}"
+        );
+        let body = &text[text.find("G1 X10.000 Y10.000").expect("loop")..];
+        assert!(
+            body.lines()
+                .next()
+                .is_some_and(|line| line.ends_with(" F12000")),
+            "{body}"
+        );
+        // And back to 50 mm/s for the pass over the ramp.
+        assert!(text.matches(" F3000\n").count() >= 2, "{text}");
+        assert!((ScarfSpeed::Share(0.5).of(200.0) - 100.0).abs() < 1e-9);
+        assert!((ScarfSpeed::Fixed(0.0).of(200.0) - 200.0).abs() < 1e-9);
     }
 
     #[test]

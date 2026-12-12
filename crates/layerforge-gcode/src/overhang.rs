@@ -89,6 +89,11 @@ impl<'a> Bands<'a> {
         self.bands.iter().rposition(|band| band.holds(point))
     }
 
+    /// The least share of a wall's width hanging out at `point`, if any.
+    pub(crate) fn share_at(&self, point: Point2) -> Option<f64> {
+        self.share(self.level(point))
+    }
+
     /// The share of a level.
     fn share(&self, level: Option<usize>) -> Option<f64> {
         level.map(|index| self.bands[index].share)

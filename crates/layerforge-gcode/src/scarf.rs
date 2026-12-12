@@ -33,6 +33,38 @@ pub struct ScarfSettings {
     pub min_corner_deg: Option<f64>,
     /// Scales the plastic laid on the ramp and on the pass over it.
     pub flow_ratio: f64,
+    /// Loops whose seam hangs out past the layer below by at least this
+    /// share of the wall's width get no scarf, `None` to scarf them all.
+    /// Takes an [`crate::OverhangBand`] of this share to see.
+    pub max_overhang: Option<f64>,
+}
+
+/// How fast the sloped parts of a scarf, the ramp and the pass over it,
+/// print.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ScarfSpeed {
+    /// A share of the wall's own speed: 1 for the same.
+    Share(f64),
+    /// A speed in mm/s; zero for the wall's own.
+    Fixed(f64),
+}
+
+impl Default for ScarfSpeed {
+    /// The wall's own speed.
+    fn default() -> Self {
+        Self::Share(1.0)
+    }
+}
+
+impl ScarfSpeed {
+    /// The speed in mm/s for a wall printing at `wall`.
+    pub(crate) fn of(self, wall: f64) -> f64 {
+        match self {
+            Self::Share(share) if share > 0.0 => wall * share,
+            Self::Fixed(speed) if speed > 0.0 => speed,
+            Self::Share(_) | Self::Fixed(_) => wall,
+        }
+    }
 }
 
 impl Default for ScarfSettings {
@@ -47,6 +79,7 @@ impl Default for ScarfSettings {
             inner_walls: false,
             min_corner_deg: None,
             flow_ratio: 1.0,
+            max_overhang: None,
         }
     }
 }
