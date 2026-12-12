@@ -8,6 +8,33 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Desktop interface (`layerforge-gui`, Phase 7):
+  - **Window:** an egui window with a File and View menu, an object
+    list, a status bar and a 3D view. Models and projects open from the
+    command line, File > Open or by dropping a file on the window, and
+    are read on a worker thread so the window stays responsive.
+  - **3D view:** drawn with wgpu into a 4x multisampled offscreen
+    texture with its own depth buffer: the bed's 10 mm grid from
+    `printable_area` and the printed parts, flat-shaded with a
+    headlight, the selected object in orange. Left drag orbits (Z up),
+    right or middle drag pans, scrolling zooms and a double click frames
+    the bed and the model.
+  - **Themes:** dark (the default), light, dark blue and gray, from the
+    View menu.
+  - **Zoom:** Ctrl+scroll zooms the whole interface between 50% and
+    300%; View > Reset zoom returns to 100%.
+  - **Tests:** `egui_kittest` drives the window through its menus, object
+    list, mouse and Ctrl+scroll, with no GPU needed; the shader is
+    checked with naga.
+  - The window and the executable carry the LayerForge icon, and the
+    Linux desktop entry starts `layerforge-gui`.
+- Benchmarks build with line tables only instead of full debug info, so
+  their fat-LTO link fits in CI runners' memory with the GUI's
+  dependencies.
+- `Settings::bed_bounds` and `DEFAULT_BED` in `layerforge-core` read the
+  bed from `printable_area`, for the prime tower and the 3D view alike;
+  `Aabb::union` is public.
+
 - Flushing into the print (`Purges::absorb`, `FlushInto`,
   `ObjectLayer::flush_into`, `Extrusion::flushable`): with the prime
   tower on, an object's `flush_into_infill` (its sparse infill),

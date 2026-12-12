@@ -2,7 +2,7 @@
 Type=Application
 Name=LayerForge
 Comment=3D print slicer
-Exec=layerforge %F
+Exec=layerforge-gui %F
 Icon=layerforge
 Terminal=false
 Categories=Graphics;3DGraphics;Engineering;

@@ -1,0 +1,68 @@
+//! Benchmarks for the interface's heavy steps: turning a model into GPU
+//! vertices, and a whole frame of the window.
+
+use std::hint::black_box;
+
+use criterion::{Criterion, criterion_group, criterion_main};
+use eframe::egui::vec2;
+use egui_kittest::Harness;
+use layerforge_core::glam::Vec3;
+use layerforge_core::{Model, ModelObject, TriangleMesh};
+use layerforge_gui::LayerForgeApp;
+use layerforge_gui::scene::{bed_lines, model_vertices};
+
+/// A UV sphere of about a million triangles, as big as a detailed print.
+fn sphere(rings: u16, segments: u16) -> TriangleMesh {
+    let mut vertices = Vec::new();
+    for ring in 0..=rings {
+        let polar = std::f32::consts::PI * f32::from(ring) / f32::from(rings);
+        for segment in 0..segments {
+            let azimuth = std::f32::consts::TAU * f32::from(segment) / f32::from(segments);
+            vertices.push(
+                50.0 * Vec3::new(
+                    polar.sin() * azimuth.cos(),
+                    polar.sin() * azimuth.sin(),
+                    polar.cos(),
+                ),
+            );
+        }
+    }
+    let (rings, segments) = (u32::from(rings), u32::from(segments));
+    let mut triangles = Vec::new();
+    for ring in 0..rings {
+        for segment in 0..segments {
+            let next = (segment + 1) % segments;
+            let [a, b] = [ring * segments + segment, ring * segments + next];
+            let [c, d] = [a + segments, b + segments];
+            triangles.extend([[a, c, b], [b, c, d]]);
+        }
+    }
+    TriangleMesh::new(vertices, triangles).expect("valid sphere")
+}
+
+fn bench_scene(criterion: &mut Criterion) {
+    let model = Model {
+        objects: vec![ModelObject::from_mesh("sphere", sphere(700, 700))],
+        ..Model::default()
+    };
+    criterion.bench_function("model_vertices_1m_triangles", |bencher| {
+        bencher.iter(|| model_vertices(black_box(&model)));
+    });
+    criterion.bench_function("bed_lines_350mm", |bencher| {
+        bencher.iter(|| bed_lines(black_box([0.0, 0.0, 350.0, 350.0])));
+    });
+}
+
+fn bench_frame(criterion: &mut Criterion) {
+    let mut harness = Harness::builder()
+        .with_size(vec2(1280.0, 800.0))
+        .build_ui_state(
+            |ui, app: &mut LayerForgeApp| app.show(ui),
+            LayerForgeApp::new(None),
+        );
+    harness.run();
+    criterion.bench_function("window_frame", |bencher| bencher.iter(|| harness.step()));
+}
+
+criterion_group!(benches, bench_scene, bench_frame);
+criterion_main!(benches);

@@ -1,0 +1,13 @@
+//! The LayerForge desktop interface, built on egui with a wgpu 3D view.
+//!
+//! [`LayerForgeApp`] is the whole window; the binary hands it to eframe,
+//! and tests drive it with `egui_kittest`.
+
+pub mod app;
+pub mod camera;
+pub mod gpu;
+pub mod loader;
+pub mod scene;
+pub mod theme;
+
+pub use app::LayerForgeApp;

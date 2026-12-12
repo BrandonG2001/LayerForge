@@ -28,7 +28,9 @@ pub use expolygon::{
 /// Re-exported so every crate uses the same `glam` version as the mesh API.
 pub use glam;
 pub use mesh::{Aabb, EdgeReport, FaceAdjacency, TriangleMesh};
-pub use model::{Model, ModelObject, ObjectPart, PartKind, Plate, SettingValue, Settings};
+pub use model::{
+    DEFAULT_BED, Model, ModelObject, ObjectPart, PartKind, Plate, SettingValue, Settings,
+};
 pub use overrides::{SlicedObject, slice_object_regions};
 pub use regions::{
     LayerSurfaces, ShellSettings, classify_layers, classify_regions, overhang_areas,

@@ -1,0 +1,54 @@
+[package]
+name = "layerforge-gui"
+description = "LayerForge 3D print slicer: desktop interface"
+version.workspace = true
+edition.workspace = true
+# egui 0.38 needs a newer compiler than the libraries, which stay on the
+# workspace's 1.86.
+rust-version = "1.95"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "layerforge-gui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+# Casts vertex structs to the byte slices wgpu uploads, and allocates
+# zeroed vertex buffers.
+bytemuck = { version = "1.25", features = ["derive", "extern_crate_alloc"] }
+# Window, event loop and egui on the wgpu renderer; `eframe::wgpu` and
+# `eframe::egui_wgpu` re-export matching versions of both.
+eframe = { version = "0.38", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "wayland",
+    "wgpu",
+    "x11",
+] }
+glam = { version = "0.34", features = ["bytemuck"] }
+layerforge-core.workspace = true
+layerforge-io.workspace = true
+rayon.workspace = true
+# Native open dialogs; on Linux through the desktop portal, with no GTK.
+rfd = "0.18"
+
+[dev-dependencies]
+criterion.workspace = true
+egui_kittest = "0.38"
+# Checks shader.wgsl in tests without a GPU; the version wgpu uses.
+naga = { version = "30", features = ["wgsl-in"] }
+
+[build-dependencies]
+winresource.workspace = true
+
+[[bench]]
+name = "gui"
+harness = false
+
+[lints]
+workspace = true

@@ -41,7 +41,17 @@ impl Aabb {
     }
 
     /// The smallest box holding both `self` and `other`.
-    fn union(self, other: Self) -> Self {
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The second box.
+    ///
+    /// # Returns
+    ///
+    /// A box from the lower of the two minimums to the higher of the two
+    /// maximums.
+    #[must_use]
+    pub fn union(self, other: Self) -> Self {
         Self {
             min: self.min.min(other.min),
             max: self.max.max(other.max),

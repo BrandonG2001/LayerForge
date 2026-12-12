@@ -66,3 +66,12 @@ shared doc: https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt. Tick items there 
 - [ ] Phase 6: tool-change sequences for Creality CFS
 - [x] Phase 6: prime tower and flush volume matrix
 - [x] Phase 6: flush into infill, objects or support
+- [x] Phase 7: eframe/egui shell with a wgpu 3D view, themes (dark, light, dark blue,
+      gray), Ctrl+scroll UI zoom, egui_kittest UI tests
+- [x] Phase 7: plate view orbit, pan and zoom; object list selection
+- [ ] Phase 7: pick objects in the view, move/rotate/scale gizmos
+- [ ] Phase 7: multiple plates, auto-arrange (place loose imports on the bed), auto-orient
+- [ ] Phase 7: settings panels with search, simple and advanced modes
+- [ ] Phase 7: layer preview (slider, feature colours, speed and flow, G-code scrubbing)
+- [ ] Phase 7: background slicing with progress and cancel
+- [ ] Phase 7: undo and redo
