@@ -8,6 +8,25 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Settings panels:
+  - **Desktop interface:** a Settings panel on the right shows the
+    project's printer, filament and process settings by group.
+    - The Simple view lists the everyday settings and Advanced lists all
+      of them. Search finds settings in every section by label, key or
+      help text.
+    - Numbers, percentages, switches, choices and G-code text each get
+      their own editor. Changed settings are bold, with a Reset button.
+      Settings that follow another one (such as the first layer's height)
+      read "Auto" until set.
+    - Editing a setting undoes like any other change. A run of edits to
+      one setting undoes in one step. Changing the printable area moves
+      the beds.
+  - **Core:** `layerforge_core::catalogue` describes about a hundred
+    settings: label, help, group, Simple or Advanced, kind and default.
+    `with_defaults` fills in the unset ones.
+  - **Command line:** `slice` fills unset settings from the catalogue, so
+    what the panel shows is what gets sliced. A test checks that this
+    leaves the G-code unchanged.
 - Multiple plates:
   - **Desktop interface:** plates show in the 3D view in the same grid
     as in Creality Print, and the object list groups objects by plate.

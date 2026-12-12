@@ -14,6 +14,7 @@ pub mod orient;
 pub mod pick;
 pub mod placement;
 pub mod scene;
+pub mod settings_panel;
 pub mod theme;
 
 pub use app::LayerForgeApp;

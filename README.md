@@ -40,7 +40,8 @@ To arrange the plate:
 - Orient (O) turns the selected object, or every object when none is selected, the best way up: least overhang, most of it flat on the bed.
 - A loose model (one that floats above, sinks into or lies off the bed, as most STLs do) is placed on the bed when it opens; a project already on the bed is left as saved.
 - Projects with several plates show them in a grid, as Creality Print does. Arrange and Orient work on the active plate; pick it in the tool bar or click its bed. Add plate, Remove plate (an empty one) and Locked (no arranging) are in the tool bar, and the object list's Plate box moves the selected object to another plate or a new one. Arrange puts what does not fit onto new plates.
-- Ctrl+Z undoes a change; Ctrl+Y or Ctrl+Shift+Z redoes it.
+- The Settings panel on the right edits the printer, filament and process settings. Simple shows the everyday ones and Advanced shows all of them, and the search box finds a setting in any section. Changed settings are bold, with a Reset button.
+- Ctrl+Z undoes a change (setting edits included); Ctrl+Y or Ctrl+Shift+Z redoes it.
 - File > Save as writes the arranged plate as a 3MF project or an STL mesh.
 
 The 3D view draws with wgpu: Direct3D 12 or Vulkan on Windows, Vulkan or OpenGL on Linux. Linux file dialogs go through the desktop portal (`xdg-desktop-portal`), with no GTK needed.
