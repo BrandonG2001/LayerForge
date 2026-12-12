@@ -71,7 +71,7 @@ shared doc: https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt. Tick items there 
 - [x] Phase 7: plate view orbit, pan and zoom; object list selection
 - [x] Phase 7: pick objects in the view, move/rotate/scale gizmos, save as 3MF or STL
 - [x] Phase 7: auto-arrange (place loose imports on the bed), auto-orient
-- [x] Phase 7: multiple plates (layout beyond plate 2 assumed to continue the row along X)
+- [x] Phase 7: multiple plates (Creality grid layout, checked with 2 and 4 plates)
 - [ ] Phase 7: settings panels with search, simple and advanced modes
 - [ ] Phase 7: layer preview (slider, feature colours, speed and flow, G-code scrubbing)
 - [ ] Phase 7: background slicing with progress and cancel

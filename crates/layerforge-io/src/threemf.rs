@@ -168,7 +168,7 @@ pub fn read_3mf(path: &Path) -> Result<Model, IoError> {
 ///
 /// One object per build item, with component and item transforms and the
 /// model's unit applied, so coordinates are plate millimetres: each
-/// plate's objects on the bed, though the file keeps plates side by side
+/// plate's objects on the bed, though the file keeps plates in a grid
 /// (see [`plate_origin`]). Each
 /// component of an object becomes one part. Project metadata, when present,
 /// names objects and parts, sets part types and overrides, and fills
@@ -250,13 +250,13 @@ pub fn parse_3mf<R: Read + Seek>(reader: R) -> Result<Model, IoError> {
 }
 
 /// Move every plate's objects from the project's shared coordinates, where
-/// plates sit side by side, onto the bed.
+/// plates sit in a grid, onto the bed.
 fn on_their_beds(model: &mut Model) {
-    let bed = model.settings.bed_bounds();
+    let (bed, count) = (model.settings.bed_bounds(), model.plates.len());
     // The first plate's objects are on the bed already. Each object is on
     // one plate: it came from one build item.
     for (index, plate) in model.plates.iter().enumerate().skip(1) {
-        let back = Affine3A::from_translation(-plate_origin(bed, index));
+        let back = Affine3A::from_translation(-plate_origin(bed, index, count));
         for &object in &plate.objects {
             if let Some(object) = model.objects.get_mut(object) {
                 for part in &mut object.parts {
@@ -403,12 +403,12 @@ fn root_model_xml(model: &Model) -> String {
         "</resources>\n<build p:UUID=\"{}\">",
         package_uuid(1, 0, 0)
     );
-    let bed = model.settings.bed_bounds();
+    let (bed, count) = (model.settings.bed_bounds(), model.plates.len());
     let mut origins = vec![Vec3::ZERO; model.objects.len()];
     for (index, plate) in model.plates.iter().enumerate() {
         for &object in &plate.objects {
             if let Some(origin) = origins.get_mut(object) {
-                *origin = plate_origin(bed, index);
+                *origin = plate_origin(bed, index, count);
             }
         }
     }
@@ -1089,32 +1089,39 @@ mod tests {
 
     #[test]
     fn later_plates_objects_are_moved_onto_the_bed() {
-        // As Creality Print saves them: on a 260 mm bed, plate 2's object
-        // stands 312 mm further along X.
+        // As Creality Print saves them: on a 260 mm bed, three plates in two
+        // columns, 312 mm apart; the third starts the second row, below.
         let settings = r#"{"printable_area": ["0x0", "260x0", "260x260", "0x260"]}"#;
-        let model_settings = r#"<config>
-  <plate><metadata key="plater_id" value="1"/>
-    <model_instance><metadata key="object_id" value="1"/><metadata key="instance_id" value="0"/></model_instance></plate>
-  <plate><metadata key="plater_id" value="2"/>
-    <model_instance><metadata key="object_id" value="2"/><metadata key="instance_id" value="0"/></model_instance></plate>
-</config>"#;
+        let plate = |id: u32| {
+            format!(
+                r#"<plate><metadata key="plater_id" value="{id}"/><model_instance>
+                <metadata key="object_id" value="{id}"/><metadata key="instance_id" value="0"/>
+                </model_instance></plate>"#
+            )
+        };
+        let model_settings = format!("<config>{}{}{}</config>", plate(1), plate(2), plate(3));
         let root = format!(
             r#"{MODEL_HEADER}<resources><object id="1" type="model">{TETRAHEDRON_MESH}</object>
-            <object id="2" type="model">{TETRAHEDRON_MESH}</object></resources>
+            <object id="2" type="model">{TETRAHEDRON_MESH}</object>
+            <object id="3" type="model">{TETRAHEDRON_MESH}</object></resources>
             <build><item objectid="1" transform="1 0 0 0 1 0 0 0 1 130 130 0"/>
-            <item objectid="2" transform="1 0 0 0 1 0 0 0 1 442 130 0"/></build></model>"#
+            <item objectid="2" transform="1 0 0 0 1 0 0 0 1 442 130 0"/>
+            <item objectid="3" transform="1 0 0 0 1 0 0 0 1 130 -182 0"/></build></model>"#
         );
         let file = archive(&[
             ("3D/3dmodel.model", &root),
-            (MODEL_SETTINGS_PATH, model_settings),
+            (MODEL_SETTINGS_PATH, &model_settings),
             (PROJECT_SETTINGS_PATH, settings),
         ]);
 
         let model = parse_3mf(file).expect("valid 3MF");
 
-        let first_corner = |object: usize| model.objects[object].parts[0].mesh.vertices()[0];
-        assert_eq!(first_corner(0), Vec3::new(130.0, 130.0, 0.0));
-        assert_eq!(first_corner(1), Vec3::new(130.0, 130.0, 0.0));
+        for object in &model.objects {
+            assert_eq!(
+                object.parts[0].mesh.vertices()[0],
+                Vec3::new(130.0, 130.0, 0.0)
+            );
+        }
     }
 
     #[test]

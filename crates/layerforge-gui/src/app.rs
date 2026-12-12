@@ -446,9 +446,18 @@ impl LayerForgeApp {
     fn frame_view(&mut self) {
         let view = match &self.document {
             Some(document) => {
-                let [low_x, low_y, ..] = document.plate_bed(0);
-                let [.., high_x, high_y] = document.plate_bed(document.plates().len() - 1);
-                view_bounds([low_x, low_y, high_x, high_y], document.bounds())
+                // The plates lie in a grid: take the box round every bed.
+                let beds = (0..document.plates().len())
+                    .map(|plate| document.plate_bed(plate))
+                    .fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |all, bed| {
+                        [
+                            all[0].min(bed[0]),
+                            all[1].min(bed[1]),
+                            all[2].max(bed[2]),
+                            all[3].max(bed[3]),
+                        ]
+                    });
+                view_bounds(beds, document.bounds())
             }
             None => view_bounds(DEFAULT_BED, None),
         };

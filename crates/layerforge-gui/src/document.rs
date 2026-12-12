@@ -2,8 +2,8 @@
 //! each now stands, and the edits that can be undone.
 //!
 //! Placements are in bed coordinates: every plate's objects stand on the
-//! same bed, as the model holds them. The 3D view shows the plates side by
-//! side as a project file keeps them ([`plate_origin`]), so drawing and
+//! same bed, as the model holds them. The 3D view shows the plates in a
+//! grid as a project file keeps them ([`plate_origin`]), so drawing and
 //! picking use world transforms that add each plate's shift.
 
 use std::path::{Path, PathBuf};
@@ -132,16 +132,17 @@ impl Document {
     ///
     /// # Arguments
     ///
-    /// * `plate` - The plate's index; plates sit side by side along X.
+    /// * `plate` - The plate's index; plates sit in a grid.
     ///
     /// # Returns
     ///
     /// The bed's `[low_x, low_y, high_x, high_y]` in view mm.
     #[must_use]
     pub fn plate_bed(&self, plate: usize) -> [f64; 4] {
-        let shift = f64::from(self.plate_shift(plate).x);
+        let shift = self.plate_shift(plate);
+        let (x, y) = (f64::from(shift.x), f64::from(shift.y));
         let [low_x, low_y, high_x, high_y] = self.bed;
-        [low_x + shift, low_y, high_x + shift, high_y]
+        [low_x + x, low_y + y, high_x + x, high_y + y]
     }
 
     /// The plate whose bed, in the 3D view, holds a point.
@@ -517,7 +518,7 @@ impl Document {
 
     /// Where a plate sits in the 3D view, from the first.
     fn plate_shift(&self, plate: usize) -> Vec3 {
-        plate_origin(self.bed, plate)
+        plate_origin(self.bed, plate, self.plates.len())
     }
 
     /// The box round an object where it stands on its bed.
@@ -904,6 +905,24 @@ mod tests {
             document.transforms()[2],
             Affine3A::from_translation(Vec3::new(264.0, 0.0, 0.0))
         );
+    }
+
+    #[test]
+    fn four_plates_lie_in_a_two_by_two_grid() {
+        let plates = (0..4)
+            .map(|object| Plate {
+                objects: vec![object],
+                ..Plate::default()
+            })
+            .collect();
+        let document = document_with_plates((0..4).map(|_| cube_at(0.0)).collect(), plates);
+
+        // 1.2 beds of 220 mm apart, the second row below the first.
+        assert_eq!(document.plate_bed(3), [264.0, -264.0, 484.0, -44.0]);
+        assert_eq!(document.plate_at(Vec3::new(10.0, -200.0, 0.0)), Some(2));
+        assert_eq!(document.plate_at(Vec3::new(240.0, 100.0, 0.0)), None);
+        let shown = document.placed_bounds(3).expect("vertices");
+        assert_eq!(document.plate_at(shown.center()), Some(3));
     }
 
     #[test]

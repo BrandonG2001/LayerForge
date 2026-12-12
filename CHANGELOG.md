@@ -9,8 +9,8 @@ All notable changes to this project are documented here. The format follows
 ### Added
 
 - Multiple plates:
-  - **Desktop interface:** plates show side by side in the 3D view, and
-    the object list groups objects by plate.
+  - **Desktop interface:** plates show in the 3D view in the same grid
+    as in Creality Print, and the object list groups objects by plate.
     - The tool bar picks the active plate (as does clicking its bed),
       adds a plate, removes an empty one and locks one against arranging.
     - The selected object's Plate box moves it to another plate or a new
@@ -23,11 +23,12 @@ All notable changes to this project are documented here. The format follows
       keeping their layout, and is arranged only if it doesn't fit that
       way.
   - **Project files:** Creality Print saves every plate's objects in one
-    space, plate N at (N - 1) x 1.2 bed widths along X. Reading a 3MF now
-    moves each plate's objects onto the bed, and writing puts them back,
-    so the model always holds bed coordinates.
-    `layerforge_core::plate_origin` gives the shift. Later plates are
-    assumed to continue the row; this is confirmed only up to plate 2.
+    space, with the plates in a grid 1.2 beds apart. The grid has
+    ceil(sqrt(plate count)) columns along +X, and its rows run down -Y
+    (seen in two- and four-plate projects). Reading a 3MF now moves each
+    plate's objects onto the bed, and writing puts them back, so the
+    model always holds bed coordinates.
+    `layerforge_core::plate_origin` gives the shift.
   - **Command line:** `layerforge slice --plate N` slices one plate of a
     project (plate 1 by default), not every object on top of each other.
 
