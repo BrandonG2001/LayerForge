@@ -202,6 +202,11 @@ fn bench_infill(
             InfillPattern::ArchimedeanChords,
             None,
         ),
+        (
+            "sparse_3d_honeycomb_infill_550_layers",
+            InfillPattern::Honeycomb3d,
+            None,
+        ),
         ("solid_infill_550_layers", InfillPattern::Grid, Some(1)),
     ] {
         let fill = SurfaceFill {

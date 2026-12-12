@@ -23,7 +23,7 @@ const OCTAGRAM_INNER: f64 = 0.75;
 
 /// The bounding box of an area's outlines as `[low x, low y, high x, high
 /// y]` in the frame, or `None` for no area.
-fn bounds(area: &[ExPolygon], frame: &Frame) -> Option<[i64; 4]> {
+pub(crate) fn bounds(area: &[ExPolygon], frame: &Frame) -> Option<[i64; 4]> {
     let corners = area
         .iter()
         .flat_map(|region| region.contour.points())
