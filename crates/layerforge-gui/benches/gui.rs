@@ -6,10 +6,10 @@ use std::hint::black_box;
 use criterion::{Criterion, criterion_group, criterion_main};
 use eframe::egui::vec2;
 use egui_kittest::Harness;
+use layerforge_core::glam::Affine3A;
 use layerforge_core::glam::Vec3;
 use layerforge_core::{Model, ModelObject, TriangleMesh};
 use layerforge_gui::LayerForgeApp;
-use layerforge_core::glam::Affine3A;
 use layerforge_gui::pick::{Ray, pick};
 use layerforge_gui::scene::{bed_lines, model_vertices};
 
