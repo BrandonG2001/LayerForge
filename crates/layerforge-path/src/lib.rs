@@ -41,6 +41,7 @@ mod fuzzy;
 mod graded;
 mod gyroid;
 mod honeycomb;
+mod honeycomb3d;
 mod infill;
 mod ironing;
 mod lightning;

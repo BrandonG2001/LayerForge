@@ -21,6 +21,7 @@ use crate::curves::{hilbert_curve, spiral};
 use crate::graded::{Grading, dense_regions};
 use crate::gyroid::gyroid_curves;
 use crate::honeycomb::honeycomb_lines;
+use crate::honeycomb3d::honeycomb_3d;
 use crate::ironing::{IroningSettings, iron};
 use crate::lightning::lightning_trees;
 use crate::walls::opened;
@@ -98,6 +99,10 @@ pub enum InfillPattern {
     ArchimedeanChords,
     /// A spiral winding out from the middle along an eight-pointed star.
     OctagramSpiral,
+    /// The walls of stacked truncated octahedra, cut by each layer:
+    /// octagons and diamonds that grow and shrink with height, strong in
+    /// every direction.
+    Honeycomb3d,
 }
 
 impl FromStr for InfillPattern {
@@ -111,8 +116,8 @@ impl FromStr for InfillPattern {
     /// `rectilinear`, `grid`, `monotonic`, `zig-zag` (or `zigzag`),
     /// `gyroid`, `concentric`, `honeycomb`, `cubic`, `adaptivecubic`,
     /// `supportcubic`, `lightning`, `triangles`, `tri-hexagon`,
-    /// `crosshatch`, `hilbertcurve`, `archimedeanchords` and
-    /// `octagramspiral`; `line` is rectilinear and `monotonicline`
+    /// `crosshatch`, `hilbertcurve`, `archimedeanchords`, `octagramspiral`
+    /// and `3dhoneycomb`; `line` is rectilinear and `monotonicline`
     /// monotonic.
     ///
     /// # Examples
@@ -122,7 +127,7 @@ impl FromStr for InfillPattern {
     ///
     /// assert_eq!("monotonic".parse::<InfillPattern>()?, InfillPattern::Monotonic);
     /// assert_eq!("hilbertcurve".parse::<InfillPattern>()?, InfillPattern::HilbertCurve);
-    /// assert!("3dhoneycomb".parse::<InfillPattern>().is_err());
+    /// assert!("spirograph".parse::<InfillPattern>().is_err());
     /// # Ok::<(), layerforge_path::PathError>(())
     /// ```
     fn from_str(name: &str) -> Result<Self, Self::Err> {
@@ -144,6 +149,7 @@ impl FromStr for InfillPattern {
             "hilbertcurve" => Ok(Self::HilbertCurve),
             "archimedeanchords" => Ok(Self::ArchimedeanChords),
             "octagramspiral" => Ok(Self::OctagramSpiral),
+            "3dhoneycomb" => Ok(Self::Honeycomb3d),
             other => Err(PathError::UnknownInfillPattern {
                 name: other.to_owned(),
             }),
@@ -411,6 +417,13 @@ pub(crate) fn fill_at_pitch(
         InfillPattern::HilbertCurve => {
             let frame = Frame::new(settings.angle_deg.to_radians());
             clip_polylines(&hilbert_curve(area, &frame, pitch), area)
+                .into_iter()
+                .map(path)
+                .collect()
+        }
+        InfillPattern::Honeycomb3d => {
+            let frame = Frame::new(settings.angle_deg.to_radians());
+            clip_polylines(&honeycomb_3d(area, &frame, pitch, layer.z), area)
                 .into_iter()
                 .map(path)
                 .collect()
@@ -1926,10 +1939,11 @@ mod tests {
             Ok(InfillPattern::ArchimedeanChords)
         );
         assert_eq!("octagramspiral".parse(), Ok(InfillPattern::OctagramSpiral));
+        assert_eq!("3dhoneycomb".parse(), Ok(InfillPattern::Honeycomb3d));
         assert_eq!(
-            "3dhoneycomb".parse::<InfillPattern>(),
+            "spirograph".parse::<InfillPattern>(),
             Err(PathError::UnknownInfillPattern {
-                name: "3dhoneycomb".to_owned()
+                name: "spirograph".to_owned()
             })
         );
     }

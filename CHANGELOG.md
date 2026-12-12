@@ -8,6 +8,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **`3dhoneycomb` infill** (`InfillPattern::Honeycomb3d`): the walls of
+  stacked truncated octahedra cut by each layer, so the octagons and
+  diamonds grow, shrink and shift with height and repeat every cube
+  (2.6 line pitches tall). Walls meeting end to end are joined into long
+  lines.
 - Scarf seam speed and overhangs:
   - **`scarf_joint_speed`** (`GcodeSettings::scarf_speed`, `ScarfSpeed`):
     the ramp and the pass over it print at this speed, a share of the
