@@ -108,6 +108,9 @@ pub struct SliceArgs {
     /// Write G-code for the whole plate to this file.
     #[arg(long)]
     pub gcode: Option<PathBuf>,
+    /// Slice this plate of a project, counting from 1 [default: the first].
+    #[arg(long, default_value_t = 1)]
+    pub plate: usize,
 }
 
 /// One object's layers, its setting regions and their surfaces.
@@ -1796,6 +1799,7 @@ mod tests {
             svg: None,
             svg_z: None,
             gcode: None,
+            plate: 1,
         }
     }
 

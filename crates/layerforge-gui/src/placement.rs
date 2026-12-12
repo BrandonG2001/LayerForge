@@ -7,7 +7,7 @@
 //! GPU show a drag by changing one matrix.
 
 use layerforge_core::glam::{Affine3A, Quat, Vec3};
-use layerforge_core::{Aabb, Model};
+use layerforge_core::{Aabb, Model, Plate};
 
 /// The smallest and largest scale a drag may reach.
 pub const SCALE_RANGE: (f32, f32) = (0.01, 100.0);
@@ -188,12 +188,23 @@ pub struct Change {
     pub after: Placement,
 }
 
-/// Changes made together, undone and redone together: one drag, or every
-/// object an arrange moved.
+/// The plates, and which objects each holds, before and after an edit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlateChange {
+    /// The plates before.
+    pub before: Vec<Plate>,
+    /// The plates after.
+    pub after: Vec<Plate>,
+}
+
+/// Changes made together, undone and redone together: one drag, every
+/// object an arrange moved and the plates it added, or a plate added.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Edit {
-    /// The changes, at most one per object.
+    /// The placement changes, at most one per object.
     pub changes: Vec<Change>,
+    /// The plates' change, if they changed.
+    pub plates: Option<PlateChange>,
 }
 
 /// The edits that can be undone, and those undone that can be redone.
@@ -213,7 +224,10 @@ impl History {
     /// * `edit` - The edit.
     pub fn record(&mut self, mut edit: Edit) {
         edit.changes.retain(|change| change.before != change.after);
-        if !edit.changes.is_empty() {
+        // `take_if` empties the option when the closure says so, like
+        // popping a value that turns out to be a no-op.
+        edit.plates.take_if(|plates| plates.before == plates.after);
+        if !edit.changes.is_empty() || edit.plates.is_some() {
             self.undo.push(edit);
             self.redo.clear();
         }
@@ -223,7 +237,7 @@ impl History {
     ///
     /// # Returns
     ///
-    /// The edit whose `before` placements to restore, or `None` when there
+    /// The edit whose `before` placements and plates to restore, or `None` when there
     /// is nothing to undo.
     pub fn undo(&mut self) -> Option<&Edit> {
         let edit = self.undo.pop()?;
@@ -235,7 +249,7 @@ impl History {
     ///
     /// # Returns
     ///
-    /// The edit whose `after` placements to restore, or `None` when there
+    /// The edit whose `after` placements and plates to restore, or `None` when there
     /// is nothing to redo.
     pub fn redo(&mut self) -> Option<&Edit> {
         let edit = self.redo.pop()?;
@@ -375,6 +389,7 @@ mod tests {
         };
         let both = Edit {
             changes: vec![change(0), change(1)],
+            plates: None,
         };
         history.record(both.clone());
         // Nothing changes: not recorded.
@@ -384,6 +399,10 @@ mod tests {
                 before: moved,
                 after: moved,
             }],
+            plates: Some(PlateChange {
+                before: vec![Plate::default()],
+                after: vec![Plate::default()],
+            }),
         });
 
         assert!(history.can_undo());
@@ -391,10 +410,17 @@ mod tests {
         assert_eq!(history.undo(), None);
         assert_eq!(history.redo(), Some(&both));
         history.undo();
-        history.record(Edit {
-            changes: vec![change(2)],
-        });
+        // Adding a plate is an edit of its own.
+        let added = Edit {
+            changes: Vec::new(),
+            plates: Some(PlateChange {
+                before: vec![Plate::default()],
+                after: vec![Plate::default(); 2],
+            }),
+        };
+        history.record(added.clone());
         assert!(!history.can_redo());
         assert_eq!(history.redo(), None);
+        assert_eq!(history.undo(), Some(&added));
     }
 }

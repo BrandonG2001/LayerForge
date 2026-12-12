@@ -1,34 +1,55 @@
-//! The open model: its objects as loaded, where each now stands, and the
-//! edits that can be undone.
+//! The open model: its objects as loaded, the plates they sit on, where
+//! each now stands, and the edits that can be undone.
+//!
+//! Placements are in bed coordinates: every plate's objects stand on the
+//! same bed, as the model holds them. The 3D view shows the plates side by
+//! side as a project file keeps them ([`plate_origin`]), so drawing and
+//! picking use world transforms that add each plate's shift.
 
 use std::path::{Path, PathBuf};
 
-use layerforge_core::glam::{Affine3A, Vec2};
-use layerforge_core::{Aabb, Model, PartKind, TriangleMesh};
+use layerforge_core::glam::{Affine3A, Vec2, Vec3};
+use layerforge_core::{Aabb, Model, PartKind, Plate, TriangleMesh, plate_origin};
 use layerforge_io::{IoError, write_model};
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 
 use crate::arrange::{SPACING, arrange};
 use crate::loader::{Loaded, ObjectSummary};
 use crate::orient::best_tilt;
-use crate::placement::{Change, Edit, History, Placement, placed_model};
+use crate::placement::{Change, Edit, History, Placement, PlateChange, placed_model};
 
 /// How far, in mm, an object may sit off the bed's surface or past its
 /// edge and still count as on the bed.
 const ON_BED_TOLERANCE: f32 = 0.01;
 
-/// A model being arranged on the bed.
+/// How an arrange went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Arranged {
+    /// How many plates the objects now cover: the one arranged and any
+    /// added for what did not fit on it.
+    pub plates: usize,
+    /// Whether every object lies on its bed.
+    pub fits: bool,
+}
+
+/// A model being arranged on its plates.
 #[derive(Debug)]
 pub struct Document {
     path: PathBuf,
     model: Model,
     objects: Vec<ObjectSummary>,
     placements: Vec<Placement>,
+    /// Always at least one; every object is on exactly one.
+    plates: Vec<Plate>,
+    bed: [f64; 4],
     history: History,
 }
 
 impl Document {
     /// A freshly loaded model, every object where it loaded.
+    ///
+    /// Objects keep the plates the file gives them; one on no plate goes
+    /// on the first, and a file without plates has one holding everything.
     ///
     /// # Arguments
     ///
@@ -37,7 +58,8 @@ impl Document {
     ///
     /// # Returns
     ///
-    /// The document, with nothing to undo.
+    /// The document, on the bed the project's settings give, with nothing
+    /// to undo.
     #[must_use]
     pub fn new(path: PathBuf, loaded: Loaded) -> Self {
         let placements = loaded
@@ -52,6 +74,8 @@ impl Document {
         Self {
             path,
             placements,
+            plates: plates_of(&loaded.model),
+            bed: loaded.model.settings.bed_bounds(),
             objects: loaded.objects,
             model: loaded.model,
             history: History::default(),
@@ -76,7 +100,69 @@ impl Document {
         &self.objects
     }
 
-    /// An object's placement.
+    /// The bed every plate has, `[low_x, low_y, high_x, high_y]` in mm.
+    #[must_use]
+    pub fn bed(&self) -> [f64; 4] {
+        self.bed
+    }
+
+    /// The plates, in order, each with the objects on it.
+    #[must_use]
+    pub fn plates(&self) -> &[Plate] {
+        &self.plates
+    }
+
+    /// The plate an object is on.
+    ///
+    /// # Arguments
+    ///
+    /// * `object` - The object's index.
+    ///
+    /// # Returns
+    ///
+    /// The plate's index, or `None` for an index past the last object.
+    #[must_use]
+    pub fn plate_of(&self, object: usize) -> Option<usize> {
+        self.plates
+            .iter()
+            .position(|plate| plate.objects.contains(&object))
+    }
+
+    /// Where a plate's bed lies in the 3D view.
+    ///
+    /// # Arguments
+    ///
+    /// * `plate` - The plate's index; plates sit side by side along X.
+    ///
+    /// # Returns
+    ///
+    /// The bed's `[low_x, low_y, high_x, high_y]` in view mm.
+    #[must_use]
+    pub fn plate_bed(&self, plate: usize) -> [f64; 4] {
+        let shift = f64::from(self.plate_shift(plate).x);
+        let [low_x, low_y, high_x, high_y] = self.bed;
+        [low_x + shift, low_y, high_x + shift, high_y]
+    }
+
+    /// The plate whose bed, in the 3D view, holds a point.
+    ///
+    /// # Arguments
+    ///
+    /// * `point` - A point in view mm; only X and Y count.
+    ///
+    /// # Returns
+    ///
+    /// The plate's index, or `None` off every bed.
+    #[must_use]
+    pub fn plate_at(&self, point: Vec3) -> Option<usize> {
+        let (x, y) = (f64::from(point.x), f64::from(point.y));
+        (0..self.plates.len()).find(|&plate| {
+            let [low_x, low_y, high_x, high_y] = self.plate_bed(plate);
+            (low_x..=high_x).contains(&x) && (low_y..=high_y).contains(&y)
+        })
+    }
+
+    /// An object's placement on its bed.
     ///
     /// # Arguments
     ///
@@ -90,13 +176,40 @@ impl Document {
         self.placements.get(object).copied()
     }
 
-    /// Every object's transform, in order.
+    /// How far an object's plate sits from the first in the 3D view.
+    ///
+    /// # Arguments
+    ///
+    /// * `object` - The object's index.
+    ///
+    /// # Returns
+    ///
+    /// The shift in view mm; zero for an index past the last object.
     #[must_use]
-    pub fn transforms(&self) -> Vec<Affine3A> {
-        self.placements.iter().map(Placement::transform).collect()
+    pub fn shift_of(&self, object: usize) -> Vec3 {
+        self.plate_of(object)
+            .map_or(Vec3::ZERO, |plate| self.plate_shift(plate))
     }
 
-    /// The box round an object where it stands.
+    /// Every object's transform into the 3D view, in order: its placement
+    /// on the bed, then its plate's shift.
+    #[must_use]
+    pub fn transforms(&self) -> Vec<Affine3A> {
+        let mut shifts = vec![Vec3::ZERO; self.placements.len()];
+        for (index, plate) in self.plates.iter().enumerate() {
+            let shift = self.plate_shift(index);
+            for &object in &plate.objects {
+                shifts[object] = shift;
+            }
+        }
+        self.placements
+            .iter()
+            .zip(shifts)
+            .map(|(placement, shift)| Affine3A::from_translation(shift) * placement.transform())
+            .collect()
+    }
+
+    /// The box round an object where it stands in the 3D view.
     ///
     /// # Arguments
     ///
@@ -107,11 +220,34 @@ impl Document {
     /// The box, or `None` for an object with no vertices.
     #[must_use]
     pub fn placed_bounds(&self, object: usize) -> Option<Aabb> {
-        self.objects.get(object)?.bounds?;
-        Some(self.placements.get(object)?.bounds())
+        let bounds = self.bed_bounds(object)?;
+        let shift = self.shift_of(object);
+        Some(Aabb {
+            min: bounds.min + shift,
+            max: bounds.max + shift,
+        })
     }
 
-    /// The box round every object where it stands.
+    /// The box round a plate's objects in the 3D view.
+    ///
+    /// # Arguments
+    ///
+    /// * `plate` - The plate's index.
+    ///
+    /// # Returns
+    ///
+    /// The box, or `None` when the plate holds nothing with vertices.
+    #[must_use]
+    pub fn plate_bounds(&self, plate: usize) -> Option<Aabb> {
+        self.plates
+            .get(plate)?
+            .objects
+            .iter()
+            .filter_map(|&object| self.placed_bounds(object))
+            .reduce(Aabb::union)
+    }
+
+    /// The box round every object in the 3D view.
     ///
     /// # Returns
     ///
@@ -126,27 +262,12 @@ impl Document {
     /// Whether every object stands on the bed: bottom at Z = 0 and its
     /// footprint inside the bed.
     ///
-    /// # Arguments
-    ///
-    /// * `bed` - The bed's `[low_x, low_y, high_x, high_y]` in mm.
-    ///
     /// # Returns
     ///
     /// `true` when nothing needs arranging to be printable.
     #[must_use]
-    pub fn is_on_bed(&self, bed: [f64; 4]) -> bool {
-        // A bed is at most a few metres across, well inside f32's precision.
-        #[allow(clippy::cast_possible_truncation)]
-        let [low_x, low_y, high_x, high_y] = bed.map(|side| side as f32);
-        (0..self.objects.len())
-            .filter_map(|object| self.placed_bounds(object))
-            .all(|bounds| {
-                bounds.min.z.abs() <= ON_BED_TOLERANCE
-                    && bounds.min.x >= low_x - ON_BED_TOLERANCE
-                    && bounds.min.y >= low_y - ON_BED_TOLERANCE
-                    && bounds.max.x <= high_x + ON_BED_TOLERANCE
-                    && bounds.max.y <= high_y + ON_BED_TOLERANCE
-            })
+    pub fn is_on_bed(&self) -> bool {
+        (0..self.objects.len()).all(|object| self.stands_on_bed(object))
     }
 
     /// Give an object a new placement, as one edit that can be undone.
@@ -157,41 +278,83 @@ impl Document {
     ///   ignored.
     /// * `placement` - Its new placement.
     pub fn place(&mut self, object: usize, placement: Placement) {
-        self.apply(vec![(object, placement)]);
+        self.apply(vec![(object, placement)], None);
     }
 
-    /// Lay every object out on the bed without overlaps, standing on it,
-    /// as one edit that can be undone.
+    /// Lay a plate's objects out on the bed without overlaps, standing on
+    /// it, as one edit that can be undone. What does not fit goes onto new
+    /// plates after the last.
     ///
     /// # Arguments
     ///
-    /// * `bed` - The bed's `[low_x, low_y, high_x, high_y]` in mm.
+    /// * `plate` - The plate's index.
     ///
     /// # Returns
     ///
-    /// Whether everything fit on the bed.
-    pub fn arrange(&mut self, bed: [f64; 4]) -> bool {
-        let (placements, fits) = self.arranged(bed);
-        self.apply(placements);
-        fits
-    }
-
-    /// Arrange the objects as [`Document::arrange`] does, but as part of
-    /// loading: with nothing to undo.
-    ///
-    /// # Arguments
-    ///
-    /// * `bed` - The bed's `[low_x, low_y, high_x, high_y]` in mm.
-    ///
-    /// # Returns
-    ///
-    /// Whether everything fit on the bed.
-    pub fn settle(&mut self, bed: [f64; 4]) -> bool {
-        let (placements, fits) = self.arranged(bed);
-        for (object, placement) in placements {
-            self.placements[object] = placement;
+    /// How it went, or `None` for a locked plate or one past the last.
+    pub fn arrange(&mut self, plate: usize) -> Option<Arranged> {
+        if self.plates.get(plate)?.locked {
+            return None;
         }
-        fits
+        let (placements, plates, arranged) = self.arranged(plate);
+        self.apply(placements, Some(plates));
+        Some(arranged)
+    }
+
+    /// Bring every plate whose objects do not all stand on the bed onto
+    /// it, as part of loading: with nothing to undo.
+    ///
+    /// A plate's objects move together, keeping their layout, when they fit
+    /// on the bed that way; otherwise they are arranged, spilling onto new
+    /// plates if need be.
+    ///
+    /// # Returns
+    ///
+    /// `None` when everything already stood on the bed; otherwise whether
+    /// everything fits now.
+    pub fn settle(&mut self) -> Option<bool> {
+        let mut settled = None;
+        // Plates an arrange adds below are laid out already.
+        for plate in 0..self.plates.len() {
+            let objects = &self.plates[plate].objects;
+            if objects.iter().all(|&object| self.stands_on_bed(object)) {
+                continue;
+            }
+            let group = objects
+                .iter()
+                .filter_map(|&object| self.bed_bounds(object))
+                .reduce(Aabb::union);
+            if let Some(group) = group {
+                let [low_x, low_y, high_x, high_y] = self.bed;
+                // Bed sizes are well inside f32's precision.
+                #[allow(clippy::cast_possible_truncation)]
+                let middle = Vec2::new(
+                    f64::midpoint(low_x, high_x) as f32,
+                    f64::midpoint(low_y, high_y) as f32,
+                );
+                let shift = (middle - group.center().truncate()).extend(0.0);
+                for &object in objects {
+                    let placement = &mut self.placements[object];
+                    placement.offset += shift;
+                    *placement = placement.on_bed();
+                }
+            }
+            let mut fits = true;
+            if !self.plates[plate]
+                .objects
+                .iter()
+                .all(|&object| self.stands_on_bed(object))
+            {
+                let (placements, plates, arranged) = self.arranged(plate);
+                for (object, placement) in placements {
+                    self.placements[object] = placement;
+                }
+                self.plates = plates;
+                fits = arranged.fits;
+            }
+            settled = Some(settled.unwrap_or(true) && fits);
+        }
+        settled
     }
 
     /// Turn objects the way up that prints best (least overhang, most on
@@ -212,20 +375,101 @@ impl Document {
             .filter(|(object, placement)| self.placements[*object].tilt != placement.tilt)
             .collect();
         let turned = placements.len();
-        self.apply(placements);
+        self.apply(placements, None);
         turned
+    }
+
+    /// Add an empty plate after the last, as one edit.
+    ///
+    /// # Returns
+    ///
+    /// The new plate's index.
+    pub fn add_plate(&mut self) -> usize {
+        let mut plates = self.plates.clone();
+        plates.push(Plate::default());
+        self.apply(Vec::new(), Some(plates));
+        self.plates.len() - 1
+    }
+
+    /// Remove an empty plate, as one edit. The last plate left stays.
+    ///
+    /// # Arguments
+    ///
+    /// * `plate` - The plate's index.
+    ///
+    /// # Returns
+    ///
+    /// Whether it was removed: `false` for a plate with objects on it, the
+    /// only plate, or an index past the last.
+    pub fn remove_plate(&mut self, plate: usize) -> bool {
+        if self.plates.len() < 2 || !self.plates.get(plate).is_some_and(|p| p.objects.is_empty()) {
+            return false;
+        }
+        let mut plates = self.plates.clone();
+        plates.remove(plate);
+        self.apply(Vec::new(), Some(plates));
+        true
+    }
+
+    /// Lock a plate against arranging, or unlock it, as one edit.
+    ///
+    /// # Arguments
+    ///
+    /// * `plate` - The plate's index; one past the last is ignored.
+    /// * `locked` - Whether to lock it.
+    pub fn set_locked(&mut self, plate: usize, locked: bool) {
+        let mut plates = self.plates.clone();
+        if let Some(changed) = plates.get_mut(plate) {
+            changed.locked = locked;
+            self.apply(Vec::new(), Some(plates));
+        }
+    }
+
+    /// Put an object on another plate, standing where it stood on the
+    /// bed, as one edit.
+    ///
+    /// # Arguments
+    ///
+    /// * `object` - The object's index.
+    /// * `plate` - The plate's index; one past the last adds a plate.
+    ///
+    /// # Returns
+    ///
+    /// Whether it moved: `false` for an index out of range or the plate
+    /// it is on.
+    pub fn move_to_plate(&mut self, object: usize, plate: usize) -> bool {
+        let Some(from) = self.plate_of(object) else {
+            return false;
+        };
+        if from == plate || plate > self.plates.len() {
+            return false;
+        }
+        let mut plates = self.plates.clone();
+        if plate == plates.len() {
+            plates.push(Plate::default());
+        }
+        plates[from].objects.retain(|&other| other != object);
+        let objects = &mut plates[plate].objects;
+        // Kept in order: `partition_point` is a binary search for where
+        // the index belongs.
+        objects.insert(objects.partition_point(|&other| other < object), object);
+        self.apply(Vec::new(), Some(plates));
+        true
     }
 
     /// Take back the last edit.
     ///
     /// # Returns
     ///
-    /// The first object the edit changed, or `None` when there was nothing
-    /// to undo.
+    /// The first object whose placement the edit changed. `None` when
+    /// there was nothing to undo, or the edit changed only plates.
     pub fn undo(&mut self) -> Option<usize> {
         let edit = self.history.undo()?;
         for change in &edit.changes {
             self.placements[change.object] = change.before;
+        }
+        if let Some(plates) = &edit.plates {
+            self.plates.clone_from(&plates.before);
         }
         edit.changes.first().map(|change| change.object)
     }
@@ -234,12 +478,15 @@ impl Document {
     ///
     /// # Returns
     ///
-    /// The first object the edit changed, or `None` when there was nothing
-    /// to redo.
+    /// The first object whose placement the edit changed. `None` when
+    /// there was nothing to redo, or the edit changed only plates.
     pub fn redo(&mut self) -> Option<usize> {
         let edit = self.history.redo()?;
         for change in &edit.changes {
             self.placements[change.object] = change.after;
+        }
+        if let Some(plates) = &edit.plates {
+            self.plates.clone_from(&plates.after);
         }
         edit.changes.first().map(|change| change.object)
     }
@@ -250,22 +497,51 @@ impl Document {
         &self.history
     }
 
-    /// Save the model with every object where it now stands.
+    /// Save the model with every object where it now stands on its bed,
+    /// and the plates.
     ///
     /// # Arguments
     ///
     /// * `path` - Where to write; `3mf` keeps the objects, plates and
-    ///   settings, `stl` merges the meshes.
+    ///   settings, `stl` merges the meshes of every plate.
     ///
     /// # Errors
     ///
     /// Returns the [`IoError`] from `write_model`.
     pub fn save(&self, path: &Path) -> Result<(), IoError> {
-        write_model(path, &placed_model(&self.model, &self.transforms()))
+        let transforms: Vec<Affine3A> = self.placements.iter().map(Placement::transform).collect();
+        let mut placed = placed_model(&self.model, &transforms);
+        placed.plates.clone_from(&self.plates);
+        write_model(path, &placed)
     }
 
-    /// Set placements and record them as one edit.
-    fn apply(&mut self, placements: Vec<(usize, Placement)>) {
+    /// Where a plate sits in the 3D view, from the first.
+    fn plate_shift(&self, plate: usize) -> Vec3 {
+        plate_origin(self.bed, plate)
+    }
+
+    /// The box round an object where it stands on its bed.
+    fn bed_bounds(&self, object: usize) -> Option<Aabb> {
+        self.objects.get(object)?.bounds?;
+        Some(self.placements.get(object)?.bounds())
+    }
+
+    /// Whether an object stands on the bed; one with no vertices does.
+    fn stands_on_bed(&self, object: usize) -> bool {
+        // A bed is at most a few metres across, well inside f32's precision.
+        #[allow(clippy::cast_possible_truncation)]
+        let [low_x, low_y, high_x, high_y] = self.bed.map(|side| side as f32);
+        self.bed_bounds(object).is_none_or(|bounds| {
+            bounds.min.z.abs() <= ON_BED_TOLERANCE
+                && bounds.min.x >= low_x - ON_BED_TOLERANCE
+                && bounds.min.y >= low_y - ON_BED_TOLERANCE
+                && bounds.max.x <= high_x + ON_BED_TOLERANCE
+                && bounds.max.y <= high_y + ON_BED_TOLERANCE
+        })
+    }
+
+    /// Set placements and plates, and record them as one edit.
+    fn apply(&mut self, placements: Vec<(usize, Placement)>, plates: Option<Vec<Plate>>) {
         let changes = placements
             .into_iter()
             .filter_map(|(object, after)| {
@@ -278,19 +554,26 @@ impl Document {
                 })
             })
             .collect();
-        self.history.record(Edit { changes });
+        let plates = plates.map(|after| PlateChange {
+            before: std::mem::replace(&mut self.plates, after.clone()),
+            after,
+        });
+        self.history.record(Edit { changes, plates });
     }
 
-    /// Every object with vertices moved to its packed spot, on the bed.
-    fn arranged(&self, bed: [f64; 4]) -> (Vec<(usize, Placement)>, bool) {
-        let placed: Vec<(usize, Aabb)> = (0..self.objects.len())
-            .filter_map(|object| Some((object, self.placed_bounds(object)?)))
+    /// A plate's objects with vertices moved to their packed spots on the
+    /// bed, and the plates with what did not fit moved onto new ones.
+    fn arranged(&self, plate: usize) -> (Vec<(usize, Placement)>, Vec<Plate>, Arranged) {
+        let placed: Vec<(usize, Aabb)> = self.plates[plate]
+            .objects
+            .iter()
+            .filter_map(|&object| Some((object, self.bed_bounds(object)?)))
             .collect();
         let sizes: Vec<Vec2> = placed
             .iter()
             .map(|(_, bounds)| bounds.size().truncate())
             .collect();
-        let layout = arrange(&sizes, bed, SPACING);
+        let layout = arrange(&sizes, self.bed, SPACING);
         let placements = placed
             .iter()
             .zip(&layout.corners)
@@ -300,7 +583,24 @@ impl Document {
                 (object, placement.on_bed())
             })
             .collect();
-        (placements, layout.fits)
+        let added = layout.plates.iter().max().copied().unwrap_or(0);
+        let mut plates = self.plates.clone();
+        let first_new = plates.len();
+        plates.resize_with(first_new + added, Plate::default);
+        for (&(object, _), &spill) in placed.iter().zip(&layout.plates) {
+            if spill > 0 {
+                plates[plate].objects.retain(|&other| other != object);
+                plates[first_new + spill - 1].objects.push(object);
+            }
+        }
+        (
+            placements,
+            plates,
+            Arranged {
+                plates: added + 1,
+                fits: layout.fits,
+            },
+        )
     }
 
     /// An object's placement turned the best way up, standing where its
@@ -343,6 +643,37 @@ impl Document {
     }
 }
 
+/// The model's plates with every object on exactly one: the first plate
+/// that lists it, else the first plate. Indexes past the last object and
+/// repeats are dropped.
+fn plates_of(model: &Model) -> Vec<Plate> {
+    let mut home: Vec<Option<usize>> = vec![None; model.objects.len()];
+    for (index, plate) in model.plates.iter().enumerate() {
+        for &object in &plate.objects {
+            if let Some(slot) = home.get_mut(object)
+                && slot.is_none()
+            {
+                *slot = Some(index);
+            }
+        }
+    }
+    let mut plates: Vec<Plate> = model
+        .plates
+        .iter()
+        .map(|plate| Plate {
+            objects: Vec::new(),
+            ..plate.clone()
+        })
+        .collect();
+    if plates.is_empty() {
+        plates.push(Plate::default());
+    }
+    for (object, plate) in home.into_iter().enumerate() {
+        plates[plate.unwrap_or(0)].objects.push(object);
+    }
+    plates
+}
+
 #[cfg(test)]
 mod tests {
     use layerforge_core::ModelObject;
@@ -350,8 +681,6 @@ mod tests {
 
     use super::*;
     use crate::scene::{model_bounds, model_vertices};
-
-    const BED: [f64; 4] = [0.0, 0.0, 220.0, 220.0];
 
     fn cuboid(origin: Vec3, size: Vec3) -> TriangleMesh {
         let corners: Vec<Vec3> = (0..8_u8)
@@ -383,12 +712,18 @@ mod tests {
     }
 
     fn document(meshes: Vec<TriangleMesh>) -> Document {
+        document_with_plates(meshes, Vec::new())
+    }
+
+    /// The default bed is 220 mm square.
+    fn document_with_plates(meshes: Vec<TriangleMesh>, plates: Vec<Plate>) -> Document {
         let model = Model {
             objects: meshes
                 .into_iter()
                 .enumerate()
                 .map(|(index, mesh)| ModelObject::from_mesh(format!("{index}"), mesh))
                 .collect(),
+            plates,
             ..Model::default()
         };
         Document::new(
@@ -453,11 +788,17 @@ mod tests {
         // Three cubes in the same spot, floating 5 mm up and off the bed.
         let floating = || cuboid(Vec3::new(-50.0, -50.0, 5.0), Vec3::splat(10.0));
         let mut document = document(vec![floating(), floating(), floating()]);
-        assert!(!document.is_on_bed(BED));
+        assert!(!document.is_on_bed());
 
-        assert!(document.arrange(BED));
+        assert_eq!(
+            document.arrange(0),
+            Some(Arranged {
+                plates: 1,
+                fits: true
+            })
+        );
 
-        assert!(document.is_on_bed(BED));
+        assert!(document.is_on_bed());
         let boxes: Vec<Aabb> = (0..3)
             .filter_map(|object| document.placed_bounds(object))
             .collect();
@@ -472,17 +813,119 @@ mod tests {
             }
         }
         assert_eq!(document.undo(), Some(0));
-        assert!(!document.is_on_bed(BED));
+        assert!(!document.is_on_bed());
         assert!(!document.history().can_undo());
+    }
+
+    #[test]
+    fn what_does_not_fit_is_arranged_onto_new_plates_in_one_undo() {
+        // Five 100 mm cubes: four fit on a 220 mm bed.
+        let big = || cuboid(Vec3::ZERO, Vec3::splat(100.0));
+        let mut document = document((0..5).map(|_| big()).collect());
+
+        assert_eq!(
+            document.arrange(0),
+            Some(Arranged {
+                plates: 2,
+                fits: true
+            })
+        );
+
+        assert_eq!(document.plates().len(), 2);
+        assert_eq!(document.plates()[0].objects.len(), 4);
+        assert_eq!(document.plates()[1].objects.len(), 1);
+        assert!(document.is_on_bed());
+        // The spilled cube shows on the second plate, 264 mm along.
+        let spilled = document.plates()[1].objects[0];
+        let shown = document.placed_bounds(spilled).expect("vertices");
+        assert_eq!(document.plate_at(shown.center()), Some(1));
+        document.undo();
+        assert_eq!(document.plates().len(), 1);
+        assert_eq!(document.plates()[0].objects, [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_locked_plate_is_not_arranged() {
+        let mut document = document(vec![cube_at(-50.0)]);
+        document.set_locked(0, true);
+
+        assert_eq!(document.arrange(0), None);
+        document.undo();
+        assert!(document.arrange(0).is_some());
     }
 
     #[test]
     fn settling_on_load_leaves_nothing_to_undo() {
         let mut document = document(vec![cube_at(-500.0)]);
 
-        assert!(document.settle(BED));
+        assert_eq!(document.settle(), Some(true));
 
-        assert!(document.is_on_bed(BED));
+        assert!(document.is_on_bed());
+        assert!(!document.history().can_undo());
+        assert_eq!(document.settle(), None);
+    }
+
+    #[test]
+    fn settling_moves_a_plate_as_one_keeping_its_layout() {
+        // Two cubes 20 mm apart, both off the bed.
+        let mut document = document(vec![cube_at(-500.0), cube_at(-480.0)]);
+
+        assert_eq!(document.settle(), Some(true));
+
+        let [a, b] = [0, 1].map(|object| document.placed_bounds(object).expect("vertices"));
+        assert!((b.min.x - a.min.x - 20.0).abs() < 1e-4);
+        assert!((a.min.x + b.max.x - 220.0).abs() < 1e-4, "centred");
+    }
+
+    #[test]
+    fn objects_keep_their_plates_and_strays_go_on_the_first() {
+        let plates = vec![
+            Plate {
+                objects: vec![1, 7],
+                ..Plate::default()
+            },
+            Plate {
+                objects: vec![1, 2],
+                ..Plate::default()
+            },
+        ];
+
+        let document = document_with_plates(vec![cube_at(0.0), cube_at(0.0), cube_at(0.0)], plates);
+
+        let lists: Vec<&[usize]> = document
+            .plates()
+            .iter()
+            .map(|p| p.objects.as_slice())
+            .collect();
+        assert_eq!(lists, [&[0, 1][..], &[2][..]]);
+        assert_eq!(document.plate_of(2), Some(1));
+        assert_eq!(document.shift_of(2), Vec3::new(264.0, 0.0, 0.0));
+        assert_eq!(
+            document.transforms()[2],
+            Affine3A::from_translation(Vec3::new(264.0, 0.0, 0.0))
+        );
+    }
+
+    #[test]
+    fn plates_are_added_moved_to_and_removed_with_undo() {
+        let mut document = document(vec![cube_at(0.0), cube_at(20.0)]);
+
+        assert_eq!(document.add_plate(), 1);
+        assert!(!document.remove_plate(0), "plate 1 has objects");
+        assert!(document.move_to_plate(1, 1));
+        assert!(!document.move_to_plate(1, 1));
+        // One past the last makes a plate.
+        assert!(document.move_to_plate(0, 2));
+        assert_eq!(document.plates().len(), 3);
+        assert!(document.remove_plate(0));
+        assert_eq!(document.plate_of(1), Some(0));
+        assert_eq!(document.plate_of(0), Some(1));
+
+        for _ in 0..4 {
+            assert_eq!(document.undo(), None);
+        }
+        assert_eq!(document.plates().len(), 1);
+        assert_eq!(document.plates()[0].objects, [0, 1]);
         assert!(!document.history().can_undo());
     }
 
@@ -517,6 +960,22 @@ mod tests {
             Some(Quat::IDENTITY)
         );
         assert_eq!(document.orient(&[0]), 0);
+    }
+
+    #[test]
+    fn saving_keeps_plates_and_reads_back_on_the_bed() {
+        let mut document = document(vec![cube_at(0.0), cube_at(30.0)]);
+        document.move_to_plate(1, 1);
+        let path = std::env::temp_dir().join("layerforge-gui-document-plates.3mf");
+
+        document.save(&path).expect("the 3MF saves");
+        let saved = layerforge_io::read_model(&path).expect("the 3MF reads back");
+        std::fs::remove_file(&path).expect("temporary file is removable");
+
+        assert_eq!(saved.plates.len(), 2);
+        assert_eq!(saved.plates[1].objects, [1]);
+        let corner = saved.objects[1].parts[0].mesh.vertices()[0];
+        assert!(corner.distance(Vec3::new(30.0, 0.0, 0.0)) < 1e-4);
     }
 
     #[test]

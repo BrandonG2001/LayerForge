@@ -81,7 +81,7 @@ fn main() -> Result<()> {
             )
         }
         Command::Slice(args) => {
-            let model = load(&args.input)?;
+            let model = plate_model(load(&args.input)?, args.plate)?;
             let slices = slice::slice_model(&model, &args)?;
             if let Some(path) = &args.svg {
                 fs::write(path, slice::layer_svg(&slices, args.svg_z)?)
@@ -238,6 +238,39 @@ fn cut_model(model: &Model, height: f32) -> Result<Model> {
         objects,
         plates,
         settings: model.settings.clone(),
+    })
+}
+
+/// One plate of a project as a model of its own: its objects, in plate
+/// order, and the project's settings. A model without plates is one plate.
+///
+/// # Errors
+///
+/// Returns an error when the project has no plate `number` (counted from 1).
+fn plate_model(mut model: Model, number: usize) -> Result<Model> {
+    let count = model.plates.len().max(1);
+    let index = number
+        .checked_sub(1)
+        .filter(|&index| index < count)
+        .with_context(|| format!("there is no plate {number}; the project has {count}"))?;
+    if model.plates.is_empty() {
+        return Ok(model);
+    }
+    let plate = model.plates.swap_remove(index);
+    // `mem::take` moves each object out, leaving an empty one behind, so
+    // nothing is copied.
+    let objects: Vec<ModelObject> = plate
+        .objects
+        .iter()
+        .filter_map(|&object| model.objects.get_mut(object).map(std::mem::take))
+        .collect();
+    Ok(Model {
+        plates: vec![Plate {
+            objects: (0..objects.len()).collect(),
+            ..plate
+        }],
+        objects,
+        settings: model.settings,
     })
 }
 
@@ -537,6 +570,40 @@ Objects: 1
 tet / dense: no changes needed
 "
         );
+    }
+
+    #[test]
+    fn a_plate_is_sliced_on_its_own() {
+        let object = |name: &str| ModelObject::from_mesh(name, TriangleMesh::default());
+        let project = Model {
+            objects: vec![object("a"), object("b"), object("c")],
+            plates: vec![
+                Plate {
+                    objects: vec![1],
+                    ..Plate::default()
+                },
+                Plate {
+                    name: "second".into(),
+                    objects: vec![2, 0],
+                    ..Plate::default()
+                },
+            ],
+            ..Model::default()
+        };
+
+        let second = plate_model(project.clone(), 2).expect("plate 2 exists");
+
+        let names: Vec<&str> = second.objects.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, ["c", "a"]);
+        assert_eq!(second.plates[0].objects, [0, 1]);
+        assert_eq!(second.plates[0].name, "second");
+        assert!(plate_model(project, 3).is_err());
+        let loose = Model {
+            objects: vec![object("a")],
+            ..Model::default()
+        };
+        assert_eq!(plate_model(loose.clone(), 1).expect("one plate"), loose);
+        assert!(plate_model(loose, 0).is_err());
     }
 
     #[test]

@@ -25,7 +25,9 @@ use std::path::Path;
 use std::str::FromStr;
 
 use layerforge_core::glam::{Affine3A, Vec3};
-use layerforge_core::{Model, ModelObject, ObjectPart, PartKind, Plate, Settings, TriangleMesh};
+use layerforge_core::{
+    Model, ModelObject, ObjectPart, PartKind, Plate, Settings, TriangleMesh, plate_origin,
+};
 use memchr::{memchr, memmem, memrchr};
 use quick_xml::escape::escape;
 use quick_xml::events::attributes::Attribute;
@@ -165,7 +167,9 @@ pub fn read_3mf(path: &Path) -> Result<Model, IoError> {
 /// # Returns
 ///
 /// One object per build item, with component and item transforms and the
-/// model's unit applied, so coordinates are plate millimetres. Each
+/// model's unit applied, so coordinates are plate millimetres: each
+/// plate's objects on the bed, though the file keeps plates side by side
+/// (see [`plate_origin`]). Each
 /// component of an object becomes one part. Project metadata, when present,
 /// names objects and parts, sets part types and overrides, and fills
 /// [`Model::plates`] and [`Model::settings`].
@@ -236,11 +240,31 @@ pub fn parse_3mf<R: Read + Seek>(reader: R) -> Result<Model, IoError> {
                 .collect(),
         })
         .collect();
-    Ok(Model {
+    let mut model = Model {
         objects,
         plates,
         settings,
-    })
+    };
+    on_their_beds(&mut model);
+    Ok(model)
+}
+
+/// Move every plate's objects from the project's shared coordinates, where
+/// plates sit side by side, onto the bed.
+fn on_their_beds(model: &mut Model) {
+    let bed = model.settings.bed_bounds();
+    // The first plate's objects are on the bed already. Each object is on
+    // one plate: it came from one build item.
+    for (index, plate) in model.plates.iter().enumerate().skip(1) {
+        let back = Affine3A::from_translation(-plate_origin(bed, index));
+        for &object in &plate.objects {
+            if let Some(object) = model.objects.get_mut(object) {
+                for part in &mut object.parts {
+                    part.mesh.apply_transform(&back);
+                }
+            }
+        }
+    }
 }
 
 /// Read an entry by case-insensitive name, or `None` if there is none.
@@ -263,7 +287,8 @@ fn read_optional<R: Read + Seek>(
 ///
 /// # Arguments
 ///
-/// * `model` - The model to write; coordinates are millimetres.
+/// * `model` - The model to write; coordinates are millimetres on the bed.
+///   Each plate's objects are placed at its spot (see [`plate_origin`]).
 /// * `writer` - Destination; `Seek` lets the ZIP writer patch headers.
 ///
 /// # Errors
@@ -378,13 +403,24 @@ fn root_model_xml(model: &Model) -> String {
         "</resources>\n<build p:UUID=\"{}\">",
         package_uuid(1, 0, 0)
     );
-    for index in 0..model.objects.len() {
+    let bed = model.settings.bed_bounds();
+    let mut origins = vec![Vec3::ZERO; model.objects.len()];
+    for (index, plate) in model.plates.iter().enumerate() {
+        for &object in &plate.objects {
+            if let Some(origin) = origins.get_mut(object) {
+                *origin = plate_origin(bed, index);
+            }
+        }
+    }
+    for (index, origin) in origins.iter().enumerate() {
         let _ = writeln!(
             xml,
-            r#"<item objectid="{}" p:UUID="{}" transform="{}" printable="1"/>"#,
+            r#"<item objectid="{}" p:UUID="{}" transform="1 0 0 0 1 0 0 0 1 {} {} {}" printable="1"/>"#,
             index + 1,
             package_uuid(2, index, 0),
-            IDENTITY_TRANSFORM
+            origin.x,
+            origin.y,
+            origin.z
         );
     }
     xml.push_str("</build>\n</model>\n");
@@ -1003,7 +1039,11 @@ mod tests {
 
     #[test]
     fn round_trip_preserves_objects_exactly() {
-        let mut second = ModelObject::from_mesh("second", tetrahedron(Vec3::new(0.1, 20.3, 1e-3)));
+        // The second object is on plate 2, saved 264 mm along X and moved
+        // back on reading: its X offset is a binary fraction, so f32 adds
+        // and subtracts it exactly.
+        let mut second =
+            ModelObject::from_mesh("second", tetrahedron(Vec3::new(0.125, 20.3, 1e-3)));
         second
             .settings
             .insert("extruder", SettingValue::Single("2".into()));
@@ -1045,6 +1085,36 @@ mod tests {
         let loaded = parse_3mf(file).expect("valid 3MF");
 
         assert_eq!(loaded, model);
+    }
+
+    #[test]
+    fn later_plates_objects_are_moved_onto_the_bed() {
+        // As Creality Print saves them: on a 260 mm bed, plate 2's object
+        // stands 312 mm further along X.
+        let settings = r#"{"printable_area": ["0x0", "260x0", "260x260", "0x260"]}"#;
+        let model_settings = r#"<config>
+  <plate><metadata key="plater_id" value="1"/>
+    <model_instance><metadata key="object_id" value="1"/><metadata key="instance_id" value="0"/></model_instance></plate>
+  <plate><metadata key="plater_id" value="2"/>
+    <model_instance><metadata key="object_id" value="2"/><metadata key="instance_id" value="0"/></model_instance></plate>
+</config>"#;
+        let root = format!(
+            r#"{MODEL_HEADER}<resources><object id="1" type="model">{TETRAHEDRON_MESH}</object>
+            <object id="2" type="model">{TETRAHEDRON_MESH}</object></resources>
+            <build><item objectid="1" transform="1 0 0 0 1 0 0 0 1 130 130 0"/>
+            <item objectid="2" transform="1 0 0 0 1 0 0 0 1 442 130 0"/></build></model>"#
+        );
+        let file = archive(&[
+            ("3D/3dmodel.model", &root),
+            (MODEL_SETTINGS_PATH, model_settings),
+            (PROJECT_SETTINGS_PATH, settings),
+        ]);
+
+        let model = parse_3mf(file).expect("valid 3MF");
+
+        let first_corner = |object: usize| model.objects[object].parts[0].mesh.vertices()[0];
+        assert_eq!(first_corner(0), Vec3::new(130.0, 130.0, 0.0));
+        assert_eq!(first_corner(1), Vec3::new(130.0, 130.0, 0.0));
     }
 
     #[test]

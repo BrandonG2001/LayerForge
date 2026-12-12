@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 
+use glam::Vec3;
+
 use crate::{CoreError, TriangleMesh};
 
 /// One print setting's value, kept as text until the slicer interprets it.
@@ -19,6 +21,42 @@ pub enum SettingValue {
 /// The bed's lowest and highest X and Y in mm when a project does not give
 /// `printable_area`: a 220 mm square.
 pub const DEFAULT_BED: [f64; 4] = [0.0, 0.0, 220.0, 220.0];
+
+/// How far apart plates sit in a project's shared coordinates, as a
+/// multiple of the bed's width. Observed in Creality Print projects: on a
+/// 260 mm bed, plate 2's objects lie 312 mm further along X than plate 1's.
+const PLATE_PITCH: f64 = 1.2;
+
+/// Where a plate's bed sits in a project file's shared coordinates.
+///
+/// Creality Print saves every plate's objects in one coordinate system,
+/// plates side by side along X. Plate 2's spot is observed; later plates
+/// are taken to continue the row.
+///
+/// # Arguments
+///
+/// * `bed` - The bed's `[low_x, low_y, high_x, high_y]` in mm.
+/// * `plate` - The plate's index, 0 for the first.
+///
+/// # Returns
+///
+/// The shift from bed coordinates to the plate's, in mm.
+///
+/// # Examples
+///
+/// ```
+/// use layerforge_core::glam::Vec3;
+/// use layerforge_core::plate_origin;
+///
+/// assert_eq!(plate_origin([0.0, 0.0, 260.0, 260.0], 1), Vec3::new(312.0, 0.0, 0.0));
+/// ```
+#[must_use]
+pub fn plate_origin(bed: [f64; 4], plate: usize) -> Vec3 {
+    // Plate counts and bed sizes are small; the casts lose nothing.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    let x = ((bed[2] - bed[0]) * PLATE_PITCH * plate as f64) as f32;
+    Vec3::new(x, 0.0, 0.0)
+}
 
 /// Named print settings, in key order.
 ///
@@ -290,8 +328,6 @@ pub struct Model {
 
 #[cfg(test)]
 mod tests {
-    use glam::Vec3;
-
     use super::*;
 
     fn tetrahedron() -> TriangleMesh {

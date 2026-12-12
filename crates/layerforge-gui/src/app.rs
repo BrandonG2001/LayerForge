@@ -1,6 +1,7 @@
 //! The main window: menus, tool bar, object list, status bar and the 3D
 //! view.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{
@@ -8,12 +9,12 @@ use eframe::egui::{
     Pos2, Rect, Sense, Ui, ViewportCommand, pos2,
 };
 use eframe::egui_wgpu::RenderState;
-use layerforge_core::glam::{Mat4, Vec2, Vec3};
-use layerforge_core::{DEFAULT_BED, Model};
+use layerforge_core::glam::{Affine3A, Mat4, Vec2, Vec3};
+use layerforge_core::{Aabb, DEFAULT_BED, Model, Plate};
 use layerforge_io::IoError;
 
 use crate::camera::OrbitCamera;
-use crate::document::Document;
+use crate::document::{Arranged, Document};
 use crate::gizmo::{Drag, Gizmo, Handle, Tool, to_screen};
 use crate::gpu::{FrameView, SceneRenderer};
 use crate::loader::{Loaded, Loading};
@@ -26,6 +27,10 @@ use crate::theme::Theme;
 pub const ZOOM_RANGE: (f32, f32) = (0.5, 3.0);
 /// File types the open dialog offers, as `read_model` knows them.
 const MODEL_EXTENSIONS: [&str; 5] = ["3mf", "stl", "obj", "step", "stp"];
+/// The object list's least width, in points.
+const OBJECT_PANEL_WIDTH: f32 = 220.0;
+/// Width of the selected object's plate chooser, in points.
+const PLATE_CHOOSER_WIDTH: f32 = 110.0;
 const UNDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
 const REDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
 const REDO_SHIFTED: KeyboardShortcut =
@@ -37,8 +42,9 @@ pub struct LayerForgeApp {
     /// The theme last given to egui, to set its visuals only on a change.
     applied_theme: Option<Theme>,
     camera: OrbitCamera,
-    bed: [f64; 4],
     document: Option<Document>,
+    /// The plate arranging and orienting work on.
+    plate: usize,
     loading: Option<Loading>,
     selected: Option<usize>,
     tool: Tool,
@@ -72,8 +78,8 @@ impl LayerForgeApp {
             theme: Theme::default(),
             applied_theme: None,
             camera: OrbitCamera::default(),
-            bed: DEFAULT_BED,
             document: None,
+            plate: 0,
             loading: None,
             selected: None,
             tool: Tool::default(),
@@ -83,7 +89,7 @@ impl LayerForgeApp {
             status: "Open a model with File > Open, or drop one on the window.".into(),
             renderer: render_state.map(SceneRenderer::new),
         };
-        app.set_bed(DEFAULT_BED);
+        app.refresh_beds();
         app
     }
 
@@ -117,6 +123,18 @@ impl LayerForgeApp {
     #[must_use]
     pub fn placement(&self, object: usize) -> Option<Placement> {
         self.document.as_ref()?.placement(object)
+    }
+
+    /// The open model's plates, each with the objects on it.
+    #[must_use]
+    pub fn plates(&self) -> &[Plate] {
+        self.document.as_ref().map_or(&[], Document::plates)
+    }
+
+    /// The index of the plate arranging and orienting work on.
+    #[must_use]
+    pub fn plate(&self) -> usize {
+        self.plate
     }
 
     /// The index of the selected object.
@@ -232,8 +250,11 @@ impl LayerForgeApp {
         Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         Panel::top("tools").show(ui, |ui| self.tool_bar(ui));
         Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        // At least as wide as anything the selected object's details hold,
+        // so selecting one never widens the panel and shifts the 3D view.
         Panel::left("objects")
-            .default_size(220.0)
+            .default_size(OBJECT_PANEL_WIDTH)
+            .min_size(OBJECT_PANEL_WIDTH)
             .show(ui, |ui| self.object_list(ui));
         CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -322,9 +343,6 @@ impl LayerForgeApp {
         if let Some(renderer) = &mut self.renderer {
             renderer.set_mesh(&loaded.vertices);
         }
-        self.set_bed(loaded.model.settings.bed_bounds());
-        let view = view_bounds(self.bed, loaded.bounds);
-        self.camera.frame(view.min, view.max);
         self.status = format!(
             "{}: {} objects, {} triangles",
             file_name(&path),
@@ -333,30 +351,53 @@ impl LayerForgeApp {
         );
         self.selected = None;
         self.drag = None;
+        self.plate = 0;
         let mut document = Document::new(path, loaded);
         // Loose meshes (an STL in its own coordinates, say) are laid out on
         // the bed; an arranged project is left as it was saved.
-        let loose = !document.is_on_bed(self.bed);
-        if loose {
-            self.status.push_str(if document.settle(self.bed) {
+        let settled = document.settle();
+        if let Some(fits) = settled {
+            self.status.push_str(if fits {
                 "; placed on the bed"
             } else {
                 "; too big for the bed"
             });
         }
-        self.document = Some(document);
-        if loose {
-            self.refresh_mesh();
-            self.frame_view();
+        let plates = document.plates().len();
+        if plates > 1 {
+            self.status = format!("{} on {plates} plates", self.status);
         }
+        self.document = Some(document);
+        // The loader drew every object where it loaded, on the first plate.
+        if settled.is_some() || plates > 1 {
+            self.refresh_mesh();
+        }
+        self.refresh_beds();
+        self.frame_view();
     }
 
-    /// Use a new bed size, and draw its grid.
-    fn set_bed(&mut self, bed: [f64; 4]) {
-        self.bed = bed;
-        if let Some(renderer) = &mut self.renderer {
-            renderer.set_bed(&bed_lines(bed));
+    /// Draw every plate's bed grid.
+    fn refresh_beds(&mut self) {
+        let Some(renderer) = &mut self.renderer else {
+            return;
+        };
+        let lines = match &self.document {
+            Some(document) => (0..document.plates().len())
+                .flat_map(|plate| bed_lines(document.plate_bed(plate)))
+                .collect(),
+            None => bed_lines(DEFAULT_BED),
+        };
+        renderer.set_bed(&lines);
+    }
+
+    /// Redraw the objects and beds after plates change, keeping the
+    /// active plate one that exists.
+    fn refresh_plates(&mut self) {
+        if let Some(document) = &self.document {
+            self.plate = self.plate.min(document.plates().len() - 1);
         }
+        self.refresh_mesh();
+        self.refresh_beds();
     }
 
     /// Rebuild the drawn triangles after placements change.
@@ -367,23 +408,60 @@ impl LayerForgeApp {
     }
 
     fn undo(&mut self) {
-        if let Some(object) = self.document.as_mut().and_then(Document::undo) {
-            self.selected = Some(object);
-            self.refresh_mesh();
-        }
+        let Some(document) = &mut self.document else {
+            return;
+        };
+        let object = document.undo();
+        self.show_changed(object);
     }
 
     fn redo(&mut self) {
-        if let Some(object) = self.document.as_mut().and_then(Document::redo) {
-            self.selected = Some(object);
-            self.refresh_mesh();
+        let Some(document) = &mut self.document else {
+            return;
+        };
+        let object = document.redo();
+        self.show_changed(object);
+    }
+
+    /// Select the object an undo or redo moved, and show its plate.
+    fn show_changed(&mut self, object: Option<usize>) {
+        if let Some(object) = object {
+            self.select(Some(object));
+        }
+        self.refresh_plates();
+    }
+
+    /// Select an object, or nothing, making its plate the active one.
+    fn select(&mut self, object: Option<usize>) {
+        self.selected = object;
+        if let Some(plate) = object
+            .zip(self.document.as_ref())
+            .and_then(|(object, document)| document.plate_of(object))
+        {
+            self.plate = plate;
         }
     }
 
-    /// Point the camera at the bed and the model.
+    /// Point the camera at every plate and the objects on them.
     fn frame_view(&mut self) {
-        let view = view_bounds(self.bed, self.document.as_ref().and_then(Document::bounds));
+        let view = match &self.document {
+            Some(document) => {
+                let [low_x, low_y, ..] = document.plate_bed(0);
+                let [.., high_x, high_y] = document.plate_bed(document.plates().len() - 1);
+                view_bounds([low_x, low_y, high_x, high_y], document.bounds())
+            }
+            None => view_bounds(DEFAULT_BED, None),
+        };
         self.camera.frame(view.min, view.max);
+    }
+
+    /// Make a plate the active one and point the camera at it.
+    fn show_plate(&mut self, plate: usize) {
+        self.plate = plate;
+        if let Some(document) = &self.document {
+            let view = view_bounds(document.plate_bed(plate), document.plate_bounds(plate));
+            self.camera.frame(view.min, view.max);
+        }
     }
 
     fn menu_bar(&mut self, ui: &mut Ui) {
@@ -467,31 +545,96 @@ impl LayerForgeApp {
             {
                 self.orient();
             }
+            ui.separator();
+            self.plate_bar(ui);
         });
     }
 
-    /// Lay every object out on the bed.
+    /// Pick the active plate; add, remove and lock plates.
+    fn plate_bar(&mut self, ui: &mut Ui) {
+        let Some(document) = &self.document else {
+            return;
+        };
+        let mut shown = None;
+        for (index, plate) in document.plates().iter().enumerate() {
+            if ui
+                .selectable_label(self.plate == index, plate_label(index, &plate.name))
+                .clicked()
+            {
+                shown = Some(index);
+            }
+        }
+        let plate = &document.plates()[self.plate];
+        let removable = document.plates().len() > 1 && plate.objects.is_empty();
+        let mut locked = plate.locked;
+        let add = ui.button("Add plate").clicked();
+        let remove = ui
+            .add_enabled(removable, egui::Button::new("Remove plate"))
+            .on_disabled_hover_text("Only an empty plate can be removed, and one must stay.")
+            .clicked();
+        let lock = ui.checkbox(&mut locked, "Locked").changed();
+        let Some(document) = &mut self.document else {
+            return;
+        };
+        if add {
+            shown = Some(document.add_plate());
+        }
+        if remove {
+            document.remove_plate(self.plate);
+        }
+        if lock {
+            document.set_locked(self.plate, locked);
+        }
+        if add || remove {
+            self.refresh_plates();
+        }
+        if let Some(plate) = shown {
+            self.selected = None;
+            self.show_plate(plate);
+        }
+    }
+
+    /// Lay the active plate's objects out on the bed, spilling what does
+    /// not fit onto new plates.
     fn arrange(&mut self) {
         let Some(document) = &mut self.document else {
             return;
         };
-        self.status = if document.arrange(self.bed) {
-            "Arranged the objects on the bed.".into()
-        } else {
-            "The objects do not all fit on the bed; some lie past its edges.".into()
+        let name = plate_label(self.plate, &document.plates()[self.plate].name);
+        self.status = match document.arrange(self.plate) {
+            None => format!("{name} is locked."),
+            Some(Arranged { plates, fits }) => {
+                let mut status = format!("Arranged {name}");
+                match plates {
+                    1 => {}
+                    2 => status.push_str("; what did not fit went on a new plate"),
+                    _ => {
+                        let _ = write!(
+                            status,
+                            "; what did not fit went on {} new plates",
+                            plates - 1
+                        );
+                    }
+                }
+                if !fits {
+                    status.push_str("; some objects are bigger than the bed");
+                }
+                status.push('.');
+                status
+            }
         };
-        self.refresh_mesh();
+        self.refresh_plates();
     }
 
-    /// Turn the selected object, or every object when none is selected,
-    /// the way up that prints best.
+    /// Turn the selected object, or every object on the active plate when
+    /// none is selected, the way up that prints best.
     fn orient(&mut self) {
         let Some(document) = &mut self.document else {
             return;
         };
         let objects: Vec<usize> = match self.selected {
             Some(object) => vec![object],
-            None => (0..document.objects().len()).collect(),
+            None => document.plates()[self.plate].objects.clone(),
         };
         let turned = document.orient(&objects);
         self.status = match turned {
@@ -516,6 +659,7 @@ impl LayerForgeApp {
         });
     }
 
+    /// The objects, plate by plate, and the selected one's details.
     fn object_list(&mut self, ui: &mut Ui) {
         ui.heading("Objects");
         let Some(document) = &self.document else {
@@ -524,15 +668,23 @@ impl LayerForgeApp {
         };
         ui.label(file_name(document.path()));
         ui.separator();
+        let mut clicked = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for (index, object) in document.objects().iter().enumerate() {
-                let selected = self.selected == Some(index);
-                if ui.selectable_label(selected, &object.name).clicked() {
-                    self.selected = (!selected).then_some(index);
+            for (index, plate) in document.plates().iter().enumerate() {
+                ui.strong(plate_label(index, &plate.name));
+                for &object in &plate.objects {
+                    let selected = self.selected == Some(object);
+                    let name = &document.objects()[object].name;
+                    if ui.selectable_label(selected, name).clicked() {
+                        clicked = Some((!selected).then_some(object));
+                    }
                 }
             }
         });
         let Some(index) = self.selected else {
+            if let Some(object) = clicked {
+                self.select(object);
+            }
             return;
         };
         let Some(object) = document.objects().get(index) else {
@@ -553,6 +705,35 @@ impl LayerForgeApp {
                 placement.angle.to_degrees(),
                 placement.scale * 100.0
             ));
+        }
+        let current = document.plate_of(index).unwrap_or(0);
+        let mut target = current;
+        let plates = document.plates();
+        ui.horizontal(|ui| {
+            let label = ui.label("Plate");
+            // A fixed width inside the panel's: one sized to the room left
+            // grows the panel.
+            egui::ComboBox::from_id_salt("plate")
+                .width(PLATE_CHOOSER_WIDTH)
+                .selected_text(plate_label(current, &plates[current].name))
+                .show_ui(ui, |ui| {
+                    for (plate, details) in plates.iter().enumerate() {
+                        ui.selectable_value(&mut target, plate, plate_label(plate, &details.name));
+                    }
+                    ui.selectable_value(&mut target, plates.len(), "New plate");
+                })
+                .response
+                .labelled_by(label.id);
+        });
+        if let Some(object) = clicked {
+            self.select(object);
+        }
+        if target != current
+            && let Some(document) = &mut self.document
+            && document.move_to_plate(index, target)
+        {
+            self.plate = target;
+            self.refresh_plates();
         }
     }
 
@@ -623,13 +804,22 @@ impl LayerForgeApp {
     }
 
     /// Select the object under the pointer, or nothing over empty space.
+    /// Over empty space on a plate's bed, that plate becomes the active one.
     fn select_at(&mut self, pointer: Pos2) {
         let ray = self.ray_at(pointer);
-        self.selected = self
-            .document
-            .as_ref()
-            .and_then(|document| pick(document.model(), &document.transforms(), &ray))
-            .map(|(object, _)| object);
+        let Some(document) = &self.document else {
+            return;
+        };
+        let hit = pick(document.model(), &document.transforms(), &ray).map(|(object, _)| object);
+        let bed = ray
+            .at_height(0.0)
+            .and_then(|point| document.plate_at(point));
+        self.select(hit);
+        if hit.is_none()
+            && let Some(plate) = bed
+        {
+            self.plate = plate;
+        }
     }
 
     /// Begin dragging a handle of the selected object, or an object itself,
@@ -647,8 +837,8 @@ impl LayerForgeApp {
                 let centre = Gizmo::new(&document.placed_bounds(object)?).centre;
                 (object, Handle::Body, ray.at(t), centre)
             };
-        self.selected = Some(object);
         let start = document.placement(object)?;
+        self.select(Some(object));
         let drag = Drag {
             object,
             handle,
@@ -698,12 +888,19 @@ impl LayerForgeApp {
         };
         // While dragging, the GPU moves the object from where its vertices
         // were built to where the drag has it.
-        let moving = self
-            .drag
-            .as_ref()
-            .map_or(Mat4::IDENTITY, |(drag, placement)| {
-                Mat4::from(placement.transform() * drag.start.transform().inverse())
-            });
+        let moving = match (&self.drag, &self.document) {
+            (Some((drag, placement)), Some(document)) => {
+                // In the view the object also carries its plate's shift.
+                let shift = Affine3A::from_translation(document.shift_of(drag.object));
+                Mat4::from(
+                    shift
+                        * placement.transform()
+                        * drag.start.transform().inverse()
+                        * shift.inverse(),
+                )
+            }
+            _ => Mat4::IDENTITY,
+        };
         let pixels_per_point = ui.ctx().pixels_per_point();
         // Sizes are small positive numbers, so the casts cannot wrap.
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -729,13 +926,19 @@ impl LayerForgeApp {
         let Some(object) = self.selected else {
             return;
         };
+        let Some(document) = &self.document else {
+            return;
+        };
         let bounds = match &self.drag {
-            Some((drag, placement)) if drag.object == object => placement.bounds(),
-            _ => match self
-                .document
-                .as_ref()
-                .and_then(|document| document.placed_bounds(object))
-            {
+            Some((drag, placement)) if drag.object == object => {
+                let bounds = placement.bounds();
+                let shift = document.shift_of(object);
+                Aabb {
+                    min: bounds.min + shift,
+                    max: bounds.max + shift,
+                }
+            }
+            _ => match document.placed_bounds(object) {
                 Some(bounds) => bounds,
                 None => return,
             },
@@ -763,6 +966,15 @@ fn zoom_interface(ctx: &Context) {
     let (zoom, command) = ctx.input(|input| (input.zoom_delta(), input.modifiers.command));
     if command && (zoom - 1.0).abs() > f32::EPSILON {
         ctx.set_zoom_factor((ctx.zoom_factor() * zoom).clamp(ZOOM_RANGE.0, ZOOM_RANGE.1));
+    }
+}
+
+/// A plate's name for buttons and messages: its own, else "Plate N".
+fn plate_label(index: usize, name: &str) -> String {
+    if name.is_empty() {
+        format!("Plate {}", index + 1)
+    } else {
+        name.to_owned()
     }
 }
 
