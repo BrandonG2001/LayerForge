@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 
+use glam::Vec3;
+
 use crate::{CoreError, TriangleMesh};
 
 /// One print setting's value, kept as text until the slicer interprets it.
@@ -19,6 +21,57 @@ pub enum SettingValue {
 /// The bed's lowest and highest X and Y in mm when a project does not give
 /// `printable_area`: a 220 mm square.
 pub const DEFAULT_BED: [f64; 4] = [0.0, 0.0, 220.0, 220.0];
+
+/// How far apart plates sit in a project's shared coordinates, as a
+/// multiple of the bed's width (across) and depth (down). Observed in
+/// Creality Print projects on a 260 mm bed: plates 312 mm apart.
+const PLATE_PITCH: f64 = 1.2;
+
+/// Where a plate's bed sits in a project file's shared coordinates.
+///
+/// Creality Print saves every plate's objects in one coordinate system,
+/// with the plates in a square-ish grid: as many columns as the square root
+/// of the plate count, rounded up, filled along +X, rows going down -Y.
+/// Observed with two plates (one row) and four (two by two).
+///
+/// # Arguments
+///
+/// * `bed` - The bed's `[low_x, low_y, high_x, high_y]` in mm.
+/// * `plate` - The plate's index, 0 for the first.
+/// * `plates` - How many plates the project has.
+///
+/// # Returns
+///
+/// The shift from bed coordinates to the plate's, in mm.
+///
+/// # Examples
+///
+/// ```
+/// use layerforge_core::glam::Vec3;
+/// use layerforge_core::plate_origin;
+///
+/// let bed = [0.0, 0.0, 260.0, 260.0];
+/// // Four plates: two columns, so the third starts the second row.
+/// assert_eq!(plate_origin(bed, 1, 4), Vec3::new(312.0, 0.0, 0.0));
+/// assert_eq!(plate_origin(bed, 2, 4), Vec3::new(0.0, -312.0, 0.0));
+/// ```
+#[must_use]
+pub fn plate_origin(bed: [f64; 4], plate: usize, plates: usize) -> Vec3 {
+    let plates = plates.max(1);
+    // The smallest column count whose square holds every plate.
+    let root = plates.isqrt();
+    let columns = if root * root < plates { root + 1 } else { root };
+    // Plate counts and bed sizes are small; the casts lose nothing.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    let step = |index: usize, size: f64| (size * PLATE_PITCH * index as f64) as f32;
+    Vec3::new(
+        step(plate % columns, bed[2] - bed[0]),
+        // `0.0 - y` rather than `-y`: negating 0.0 gives -0.0, which
+        // files would print as "-0".
+        0.0 - step(plate / columns, bed[3] - bed[1]),
+        0.0,
+    )
+}
 
 /// Named print settings, in key order.
 ///
@@ -290,9 +343,28 @@ pub struct Model {
 
 #[cfg(test)]
 mod tests {
-    use glam::Vec3;
-
     use super::*;
+
+    #[test]
+    fn plates_fill_a_square_grid_row_by_row() {
+        let bed = [0.0, 0.0, 100.0, 50.0];
+        let spots: Vec<Vec3> = (0..5).map(|plate| plate_origin(bed, plate, 5)).collect();
+
+        // Five plates: three columns, two rows.
+        assert_eq!(
+            spots,
+            [
+                Vec3::ZERO,
+                Vec3::new(120.0, 0.0, 0.0),
+                Vec3::new(240.0, 0.0, 0.0),
+                Vec3::new(0.0, -60.0, 0.0),
+                Vec3::new(120.0, -60.0, 0.0),
+            ]
+        );
+        assert_eq!(plate_origin(bed, 1, 2), Vec3::new(120.0, 0.0, 0.0));
+        assert_eq!(plate_origin(bed, 0, 0), Vec3::ZERO);
+        assert!(plate_origin(bed, 1, 2).y.is_sign_positive());
+    }
 
     fn tetrahedron() -> TriangleMesh {
         TriangleMesh::new(

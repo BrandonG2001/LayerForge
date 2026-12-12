@@ -30,6 +30,7 @@ pub use glam;
 pub use mesh::{Aabb, EdgeReport, FaceAdjacency, TriangleMesh};
 pub use model::{
     DEFAULT_BED, Model, ModelObject, ObjectPart, PartKind, Plate, SettingValue, Settings,
+    plate_origin,
 };
 pub use overrides::{SlicedObject, slice_object_regions};
 pub use regions::{

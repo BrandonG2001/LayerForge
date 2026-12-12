@@ -7,6 +7,10 @@ use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelI
 
 /// Triangles per parallel task when testing a ray.
 const PARALLEL_MIN_LEN: usize = 4096;
+/// How far past a triangle's edges, as a fraction of the triangle, a ray
+/// still hits it. Rounding can otherwise let a ray along the edge two
+/// triangles share slip between both and hit the face behind.
+const EDGE_TOLERANCE: f32 = 1e-5;
 
 /// A half-line `origin + t * direction` for `t >= 0`; the direction need
 /// not be unit length, so `t` keeps its meaning through an affine
@@ -115,12 +119,13 @@ impl Ray {
         let from_first = self.origin - first;
         // Barycentric weights of the second and third corners.
         let weight_second = from_first.dot(cross) * inverse;
-        if !(0.0..=1.0).contains(&weight_second) {
+        let inside = -EDGE_TOLERANCE..=1.0 + EDGE_TOLERANCE;
+        if !inside.contains(&weight_second) {
             return None;
         }
         let across = from_first.cross(side);
         let weight_third = self.direction.dot(across) * inverse;
-        if weight_third < 0.0 || weight_second + weight_third > 1.0 {
+        if weight_third < -EDGE_TOLERANCE || weight_second + weight_third > 1.0 + EDGE_TOLERANCE {
             return None;
         }
         let distance = other_side.dot(across) * inverse;
@@ -201,6 +206,21 @@ mod tests {
             vec![[0, 1, 2], [0, 2, 3]],
         )
         .expect("valid square")
+    }
+
+    #[test]
+    fn a_ray_grazing_an_edge_still_hits() {
+        let triangle = [
+            Vec3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ];
+        // A rounding error past the long edge, as between two triangles
+        // sharing it.
+        let just_past = 0.5 + 2.0 * f32::EPSILON;
+
+        assert!(down_at(just_past, 0.5).hit_triangle(triangle).is_some());
+        assert_eq!(down_at(0.51, 0.5).hit_triangle(triangle), None);
     }
 
     #[test]

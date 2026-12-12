@@ -548,3 +548,73 @@ fn orient_lays_a_standing_post_down_and_undo_stands_it_up() {
     harness.run();
     assert!((height(&harness) - 40.0).abs() < 1e-3);
 }
+
+/// Click a point of the 3D view.
+fn click(harness: &mut Harness<'static, LayerForgeApp>, point: Vec3) {
+    let at = screen(harness, point);
+    harness.hover_at(at);
+    harness.run();
+    harness.drag_at(at);
+    harness.drop_at(at);
+    harness.run();
+}
+
+#[test]
+fn plates_sit_side_by_side_and_arrange_works_on_the_active_one() {
+    let cube = |name: &str| {
+        let mesh = layerforge_io::parse_stl(cube_stl().as_bytes()).expect("the cube parses");
+        layerforge_core::ModelObject::from_mesh(name, mesh)
+    };
+    let plate = |objects: Vec<usize>| layerforge_core::Plate {
+        objects,
+        ..layerforge_core::Plate::default()
+    };
+    // "b" and "c" stand in the same spot on plate 2.
+    let model = layerforge_core::Model {
+        objects: vec![cube("a"), cube("b"), cube("c")],
+        plates: vec![plate(vec![0]), plate(vec![1, 2])],
+        ..layerforge_core::Model::default()
+    };
+    let file = TemporaryFile(std::env::temp_dir().join("layerforge-gui-ui-plates.3mf"));
+    layerforge_io::write_model(&file.0, &model).expect("the project saves");
+    let mut harness = with_cube(&file);
+    assert_eq!(harness.state().plates().len(), 2);
+    assert!(harness.state().status().ends_with("on 2 plates"));
+    // In the plate bar and as a heading in the object list.
+    assert_eq!(harness.get_all_by_label("Plate 2").count(), 2);
+
+    // Plate 2's bed starts 264 mm along X (1.2 beds); clicking it there
+    // makes it the active plate, and clicking "c" selects it.
+    click(&mut harness, Vec3::new(264.0 + 10.0, 200.0, 0.0));
+    assert_eq!(harness.state().plate(), 1);
+    assert_eq!(harness.state().selected(), None);
+    click(&mut harness, Vec3::new(264.0 + 110.0, 110.0, 20.0));
+    assert!(harness.state().selected().is_some_and(|object| object > 0));
+    harness.key_press(egui::Key::A);
+    harness.run();
+
+    let spot = |harness: &Harness<'static, LayerForgeApp>, object| {
+        let bounds = harness
+            .state()
+            .placement(object)
+            .expect("three objects")
+            .bounds();
+        (bounds.min.x, bounds.min.y)
+    };
+    assert_ne!(spot(&harness, 1), spot(&harness, 2));
+    assert_eq!(spot(&harness, 0), (100.0, 100.0));
+    assert_eq!(harness.state().status(), "Arranged Plate 2.");
+
+    harness.get_by_label("Add plate").click();
+    harness.run();
+    assert_eq!(
+        (harness.state().plates().len(), harness.state().plate()),
+        (3, 2)
+    );
+    harness.get_by_label("Remove plate").click();
+    harness.run();
+    assert_eq!(harness.state().plates().len(), 2);
+    harness.key_press_modifiers(Modifiers::COMMAND, egui::Key::Z);
+    harness.run();
+    assert_eq!(harness.state().plates().len(), 3);
+}

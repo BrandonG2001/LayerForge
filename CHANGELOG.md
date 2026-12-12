@@ -8,6 +8,36 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Multiple plates:
+  - **Desktop interface:** plates show in the 3D view in the same grid
+    as in Creality Print, and the object list groups objects by plate.
+    - The tool bar picks the active plate (as does clicking its bed),
+      adds a plate, removes an empty one and locks one against arranging.
+    - The selected object's Plate box moves it to another plate or a new
+      one, standing where it stood on the bed.
+    - Arrange (A) and Orient (O) work on the active plate. What does not
+      fit spills onto new plates, each centred on its bed.
+    - Adding, removing and locking plates and moving objects between
+      them all undo.
+    - A loaded plate whose objects are off the bed moves onto it as one,
+      keeping their layout, and is arranged only if it doesn't fit that
+      way.
+  - **Project files:** Creality Print saves every plate's objects in one
+    space, with the plates in a grid 1.2 beds apart. The grid has
+    ceil(sqrt(plate count)) columns along +X, and its rows run down -Y
+    (seen in two- and four-plate projects). Reading a 3MF now moves each
+    plate's objects onto the bed, and writing puts them back, so the
+    model always holds bed coordinates.
+    `layerforge_core::plate_origin` gives the shift.
+  - **Command line:** `layerforge slice --plate N` slices one plate of a
+    project (plate 1 by default), not every object on top of each other.
+
+### Fixed
+
+- Clicking exactly on the edge two triangles share could slip between
+  them and pick the face behind. Ray-triangle tests now allow a
+  1e-5 margin.
+
 - Laying out the plate in the desktop interface:
   - **Auto-arrange:** Arrange (A) packs every object onto the bed in
     shelves, deepest footprint first, 6 mm apart and centred, keeping

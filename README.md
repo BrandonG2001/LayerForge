@@ -24,6 +24,7 @@ cargo build --release
 ./target/release/layerforge cut model.3mf --height 20 pieces.3mf
 ./target/release/layerforge slice model.3mf --adaptive 0.05 --svg layer.svg
 ./target/release/layerforge slice model.3mf --gcode model.gcode
+./target/release/layerforge slice project.3mf --plate 2 --gcode plate2.gcode
 ./target/release/layerforge-gui model.3mf
 ```
 
@@ -38,6 +39,7 @@ To arrange the plate:
 - Arrange (A) lays every object out on the bed without overlaps, 6 mm apart.
 - Orient (O) turns the selected object, or every object when none is selected, the best way up: least overhang, most of it flat on the bed.
 - A loose model (one that floats above, sinks into or lies off the bed, as most STLs do) is placed on the bed when it opens; a project already on the bed is left as saved.
+- Projects with several plates show them in a grid, as Creality Print does. Arrange and Orient work on the active plate; pick it in the tool bar or click its bed. Add plate, Remove plate (an empty one) and Locked (no arranging) are in the tool bar, and the object list's Plate box moves the selected object to another plate or a new one. Arrange puts what does not fit onto new plates.
 - Ctrl+Z undoes a change; Ctrl+Y or Ctrl+Shift+Z redoes it.
 - File > Save as writes the arranged plate as a 3MF project or an STL mesh.
 
