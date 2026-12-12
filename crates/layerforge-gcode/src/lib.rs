@@ -32,7 +32,7 @@ pub use motion::{MachineLimits, MotionSettings};
 pub use order::{Piece, Visit, order_pieces};
 pub use overhang::OverhangBand;
 pub use plan::{Extrusion, Feature, LayerContent, ObjectLayer, WallOrder, plan_layer};
-pub use scarf::ScarfSettings;
+pub use scarf::{ScarfSettings, ScarfSpeed};
 pub use template::{GcodeTemplates, fill_template, placeholders};
 pub use thumbnail::{Thumbnail, ThumbnailFormat, render_thumbnail};
 pub use travel::{RetractionMethod, RetractionSettings, ZHop};

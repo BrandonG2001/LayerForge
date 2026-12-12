@@ -13,9 +13,9 @@ use layerforge_core::{
 use layerforge_gcode::{
     CoolingSettings, DetourLimit, Extrusion, Flavor, GcodeSettings, GcodeSummary, GcodeTemplates,
     LayerContent, MachineLimits, MotionSettings, ObjectLayer, OverhangBand, PerFeature,
-    PlannedLayer, RetractionMethod, RetractionSettings, ScarfSettings, Temperatures, Thumbnail,
-    ThumbnailFormat, WallOrder, ZHop, fill_template, placeholders, plan_layer, render_thumbnail,
-    write_gcode,
+    PlannedLayer, RetractionMethod, RetractionSettings, ScarfSettings, ScarfSpeed, Temperatures,
+    Thumbnail, ThumbnailFormat, WallOrder, ZHop, fill_template, placeholders, plan_layer,
+    render_thumbnail, write_gcode,
 };
 
 /// Share of an outer wall's width, in percent, that may hang past the
@@ -137,8 +137,8 @@ pub fn write_plate_gcode(
 /// part, `all` for holes too), `seam_slope_min_length` or
 /// `seam_slope_entire_loop`, `seam_slope_steps`, `seam_slope_start_height`
 /// (in mm, or percent of `layer_height`), `seam_slope_inner_walls`, and
-/// with `seam_slope_conditional` on, `scarf_angle_threshold`, and
-/// `scarf_joint_flow_ratio`.
+/// with `seam_slope_conditional` on, `scarf_angle_threshold`,
+/// `scarf_joint_flow_ratio`, and `scarf_overhang_threshold` (in percent).
 fn scarf_settings(settings: &Settings) -> Option<ScarfSettings> {
     let holes = match settings.first("seam_slope_type").map(str::trim) {
         Some("external") => false,
@@ -169,6 +169,10 @@ fn scarf_settings(settings: &Settings) -> Option<ScarfSettings> {
         min_corner_deg: flag(settings, "seam_slope_conditional")
             .then(|| number(settings, "scarf_angle_threshold").unwrap_or(155.0)),
         flow_ratio: number(settings, "scarf_joint_flow_ratio").unwrap_or(defaults.flow_ratio),
+        max_overhang: settings
+            .first("scarf_overhang_threshold")
+            .and_then(percent)
+            .map(|share| share / 100.0),
     })
 }
 
@@ -197,7 +201,8 @@ fn overhang_speeds(settings: &Settings) -> Option<[f64; 4]> {
 /// below, by how much: a band at the overhang fan's threshold when
 /// `enable_overhang_bridge_fan` is on, and one at each quarter of the
 /// outer wall's width with [`overhang_speeds`] (the first only if its
-/// speed is set). Empty when neither is on.
+/// speed is set), and one at `scarf_overhang_threshold` for scarf seams.
+/// Empty when none of these is on.
 ///
 /// Less than [`MIN_OVERHANG_SHARE`] of the width hanging out counts as
 /// held up.
@@ -213,6 +218,8 @@ fn overhang_bands(object: &ObjectSlices) -> Result<Vec<Vec<OverhangBand>>> {
         let first = (speeds[0] > 0.0).then_some(0.0);
         shares.extend(first.into_iter().chain([0.25, 0.5, 0.75]));
     }
+    // Scarfs see how far their seams hang out.
+    shares.extend(scarf_settings(settings).and_then(|scarf| scarf.max_overhang));
     shares.sort_by(f64::total_cmp);
     shares.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
     let width = line_width(settings, "outer_wall_line_width", false)?.to_mm();
@@ -230,6 +237,20 @@ fn overhang_bands(object: &ObjectSlices) -> Result<Vec<Vec<OverhangBand>>> {
         }
     }
     Ok(layers)
+}
+
+/// How fast scarf slopes print: `scarf_joint_speed` in percent of the
+/// wall's speed, or in mm/s.
+fn scarf_speed(settings: &Settings) -> ScarfSpeed {
+    settings
+        .first("scarf_joint_speed")
+        .map(str::trim)
+        .and_then(|value| {
+            percent(value)
+                .map(|share| ScarfSpeed::Share(share / 100.0))
+                .or_else(|| value.parse().ok().map(ScarfSpeed::Fixed))
+        })
+        .unwrap_or_default()
 }
 
 /// Whether a 0/1 setting is on.
@@ -362,7 +383,6 @@ pub fn gcode_notes(settings: &Settings) -> Vec<String> {
     let mut notes = Vec::new();
     template_notes(settings, &mut notes);
     motion_notes(settings, &mut notes);
-    scarf_notes(settings, &mut notes);
     notes
 }
 
@@ -420,24 +440,6 @@ fn motion_notes(settings: &Settings, notes: &mut Vec<String>) {
     }
 }
 
-/// Notes on scarf seams.
-fn scarf_notes(settings: &Settings, notes: &mut Vec<String>) {
-    if scarf_settings(settings).is_some() {
-        if settings
-            .first("scarf_joint_speed")
-            .is_some_and(|speed| speed.trim() != "100%")
-        {
-            notes.push(
-                "scarf_joint_speed is not supported yet; scarfs print at wall speed".to_owned(),
-            );
-        }
-        notes.push(
-            "scarf_overhang_threshold is not supported yet; overhanging walls get scarfs too"
-                .to_owned(),
-        );
-    }
-}
-
 /// Filament, speeds, retraction, firmware, temperatures and custom G-code
 /// from the project's settings, each defaulting to Creality's;
 /// `layer_count` fills in `[total_layer_count]`.
@@ -451,6 +453,7 @@ fn gcode_settings(settings: &Settings, layer_count: usize) -> GcodeSettings {
         filament_density: read("filament_density", defaults.filament_density),
         slow_down_layers: number(settings, "slow_down_layers").unwrap_or(defaults.slow_down_layers),
         overhang_speeds: overhang_speeds(settings),
+        scarf_speed: scarf_speed(settings),
         speeds: PerFeature {
             outer_wall: read("outer_wall_speed", speed.outer_wall),
             inner_wall: read("inner_wall_speed", speed.inner_wall),
@@ -945,6 +948,7 @@ mod tests {
             ("seam_slope_conditional", "1"),
             ("scarf_angle_threshold", "150"),
             ("scarf_joint_flow_ratio", "0.9"),
+            ("scarf_overhang_threshold", "40%"),
         ])
         .expect("scarfed");
         let all = read(&[
@@ -965,9 +969,19 @@ mod tests {
                 inner_walls: false,
                 min_corner_deg: Some(150.0),
                 flow_ratio: 0.9,
+                max_overhang: Some(0.4),
             }
         );
         assert_eq!(all.length, None);
+        assert_eq!(all.max_overhang, None);
+        let speed = |value: &str| {
+            let mut settings = Settings::default();
+            settings.insert("scarf_joint_speed", SettingValue::Single(value.into()));
+            scarf_speed(&settings)
+        };
+        assert_eq!(speed("80%"), ScarfSpeed::Share(0.8));
+        assert_eq!(speed("35"), ScarfSpeed::Fixed(35.0));
+        assert_eq!(scarf_speed(&Settings::default()), ScarfSpeed::default());
         assert!(all.holes && all.inner_walls);
         assert!((all.start_height - 0.25).abs() < 1e-12);
     }
