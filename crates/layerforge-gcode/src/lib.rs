@@ -9,7 +9,8 @@
 //! [`RetractionSettings`] say, cooling as [`CoolingSettings`] say and
 //! accelerating as [`MotionSettings`] say. It also estimates how long the
 //! print takes, and [`render_thumbnail`] draws the plate for the file's
-//! thumbnails.
+//! thumbnails. [`read_toolpaths`] reads G-code back into the lines it
+//! prints, for the layer preview.
 
 mod arc;
 mod avoid;
@@ -19,6 +20,7 @@ mod motion;
 mod order;
 mod overhang;
 mod plan;
+mod preview;
 mod scarf;
 mod template;
 mod thumbnail;
@@ -33,6 +35,7 @@ pub use motion::{MachineLimits, MotionSettings};
 pub use order::{Piece, Visit, order_pieces};
 pub use overhang::OverhangBand;
 pub use plan::{Extrusion, Feature, FlushInto, LayerContent, ObjectLayer, WallOrder, plan_layer};
+pub use preview::{LineKind, PreviewLayer, PrintedMove, Toolpaths, read_toolpaths};
 pub use scarf::{ScarfSettings, ScarfSpeed};
 pub use template::{GcodeTemplates, fill_template, placeholders};
 pub use thumbnail::{Thumbnail, ThumbnailFormat, render_thumbnail};

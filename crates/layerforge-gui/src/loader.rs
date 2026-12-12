@@ -2,14 +2,13 @@
 //! not freeze the window while it loads.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::thread;
 
 use eframe::egui::Context;
 use layerforge_core::{Aabb, Model, ModelObject, TriangleMesh};
 use layerforge_io::{IoError, read_model};
 
 use crate::scene::{MeshVertex, model_bounds, model_vertices};
+use crate::worker::{Progress, Worker};
 
 /// One object of a model, as the object list shows it.
 #[derive(Debug, Clone, PartialEq)]
@@ -88,7 +87,7 @@ pub fn load(path: &Path) -> Result<Loaded, IoError> {
 #[derive(Debug)]
 pub struct Loading {
     path: PathBuf,
-    result: Receiver<Result<Loaded, IoError>>,
+    worker: Worker<Result<Loaded, IoError>>,
 }
 
 impl Loading {
@@ -105,19 +104,11 @@ impl Loading {
     /// The handle to poll with [`Loading::poll`].
     #[must_use]
     pub fn start(path: PathBuf, ctx: &Context) -> Self {
-        // A channel is a thread-safe queue: the worker sends one result,
-        // the interface thread checks for it each frame.
-        let (sender, result) = mpsc::channel();
-        let (worker_path, ctx) = (path.clone(), ctx.clone());
-        // `move` hands the closure ownership of the captured values, as the
-        // thread may outlive this function.
-        thread::spawn(move || {
-            // The window may have closed, dropping the receiver; then there
-            // is no one left to tell.
-            let _ = sender.send(load(&worker_path));
-            ctx.request_repaint();
-        });
-        Self { path, result }
+        let worker_path = path.clone();
+        Self {
+            path,
+            worker: Worker::start(ctx, move || load(&worker_path)),
+        }
     }
 
     /// The file being read.
@@ -138,10 +129,10 @@ impl Loading {
     /// the worker stopped without answering.
     #[must_use]
     pub fn poll(&self) -> Option<Result<Loaded, IoError>> {
-        match self.result.try_recv() {
-            Ok(result) => Some(result),
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Err(IoError::Io(std::io::Error::other(
+        match self.worker.poll() {
+            Progress::Running => None,
+            Progress::Done(result) => Some(result),
+            Progress::Stopped => Some(Err(IoError::Io(std::io::Error::other(
                 "the loading thread stopped without a result",
             )))),
         }
@@ -151,6 +142,7 @@ impl Loading {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::thread;
     use std::time::{Duration, Instant};
 
     use layerforge_core::glam::Vec3;

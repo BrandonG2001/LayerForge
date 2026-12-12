@@ -5,9 +5,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
-use super::tower::add_prime_tower;
-use super::{DEFAULT_RESOLUTION, ObjectSlices, SlicedPlate, line_width, number};
-use anyhow::Result;
 use layerforge_core::{
     Coord, Layer, Model, PartKind, Point2, SettingValue, Settings, TriangleMesh, unsupported_areas,
 };
@@ -18,6 +15,10 @@ use layerforge_gcode::{
     ScarfSpeed, Temperatures, Thumbnail, ThumbnailFormat, WallOrder, ZHop, fill_template,
     placeholders, plan_layer, render_thumbnail, write_gcode,
 };
+
+use crate::error::Result;
+use crate::tower::add_prime_tower;
+use crate::{DEFAULT_RESOLUTION, ObjectSlices, SlicedPlate, line_width, number};
 
 /// Share of an outer wall's width, in percent, that may hang past the
 /// layer below before the overhang fan comes on, when the project does
@@ -418,6 +419,7 @@ fn wall_order(settings: &Settings) -> WallOrder {
 /// # Returns
 ///
 /// One line per setting, and one for what is not written yet.
+#[must_use]
 pub fn gcode_notes(settings: &Settings) -> Vec<String> {
     let mut notes = Vec::new();
     template_notes(settings, &mut notes);

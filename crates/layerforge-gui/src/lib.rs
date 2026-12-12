@@ -13,8 +13,11 @@ pub mod loader;
 pub mod orient;
 pub mod pick;
 pub mod placement;
+pub mod preview;
 pub mod scene;
 pub mod settings_panel;
+pub mod slicing;
 pub mod theme;
+pub mod worker;
 
 pub use app::LayerForgeApp;

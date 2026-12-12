@@ -1,15 +1,16 @@
-//! The `slice` subcommand: plan layers, slice every object, summarise the
-//! result, and optionally draw one layer as SVG and write G-code.
+//! Slicing for LayerForge: plan an object's layers, slice it into setting
+//! regions, generate walls, infill, supports, brims, rafts and the skirt,
+//! summarise the result, draw a layer as SVG and write the plate's G-code.
+//!
+//! The command line and the desktop window both slice through here.
 
+mod error;
 mod gcode;
 mod tower;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::PathBuf;
 
-use anyhow::{Context, Result, bail};
-use clap::Args;
 use layerforge_core::{
     AdaptiveLayerSettings, Coord, ExPolygon, Layer, LayerSurfaces, Model, ModelObject, PartKind,
     Point2, Polygon, Settings, ShellSettings, SlicedObject, adaptive_layers, classify_regions,
@@ -81,36 +82,20 @@ const PATTERN_KEYS: [&str; 5] = [
     "ironing_pattern",
 ];
 
+pub use error::{Result, SliceError};
 pub use gcode::{gcode_notes, write_plate_gcode};
 
-/// Options of `layerforge slice`. Doc comments become `--help` text.
-#[derive(Debug, Args)]
-pub struct SliceArgs {
-    /// Model file to slice (.stl, .obj, .3mf or .step).
-    pub input: PathBuf,
-    /// Layer height in mm [default: the project's, else 0.2].
-    #[arg(long)]
+/// Layer heights that override the project's for one slice; `None` keeps
+/// the project's own (or the default when it has none).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SliceOptions {
+    /// Layer height in mm.
     pub layer_height: Option<f64>,
-    /// First layer height in mm [default: the project's, else the layer height].
-    #[arg(long)]
+    /// First layer height in mm.
     pub first_layer_height: Option<f64>,
-    /// Use adaptive layer heights, keeping the stair-step on sloped surfaces
-    /// under this many mm (for example 0.05). Layers stay within the
-    /// project's minimum and maximum layer heights, else 0.08 to 0.32 mm.
-    #[arg(long)]
+    /// Adaptive layer heights keeping the stair-step on slopes under this
+    /// many mm, within the project's least and greatest layer heights.
     pub adaptive: Option<f64>,
-    /// Draw one layer of every object to this SVG file.
-    #[arg(long)]
-    pub svg: Option<PathBuf>,
-    /// Height in mm of the layer to draw [default: half the tallest object].
-    #[arg(long, requires = "svg")]
-    pub svg_z: Option<f64>,
-    /// Write G-code for the whole plate to this file.
-    #[arg(long)]
-    pub gcode: Option<PathBuf>,
-    /// Slice this plate of a project, counting from 1 [default: the first].
-    #[arg(long, default_value_t = 1)]
-    pub plate: usize,
 }
 
 /// One object's layers, its setting regions and their surfaces.
@@ -179,11 +164,11 @@ pub struct SlicedPlate {
 ///
 /// Returns an error for invalid layer heights, geometry outside the
 /// supported coordinate range, or an unknown brim type.
-pub fn slice_model(model: &Model, args: &SliceArgs) -> Result<SlicedPlate> {
+pub fn slice_model(model: &Model, options: &SliceOptions) -> Result<SlicedPlate> {
     let mut objects = model
         .objects
         .iter()
-        .map(|object| slice_object(model, object, args))
+        .map(|object| slice_object(model, object, options))
         .collect::<Result<Vec<_>>>()?;
     add_brims(&mut objects)?;
     let skirt = skirt(&model.settings, &objects)?;
@@ -191,14 +176,21 @@ pub fn slice_model(model: &Model, args: &SliceArgs) -> Result<SlicedPlate> {
 }
 
 /// Slice one object: its layers, surfaces, walls, infill and supports.
-fn slice_object(model: &Model, object: &ModelObject, args: &SliceArgs) -> Result<ObjectSlices> {
+fn slice_object(
+    model: &Model,
+    object: &ModelObject,
+    options: &SliceOptions,
+) -> Result<ObjectSlices> {
     let object_settings = object.region_settings(&model.settings, &[]);
-    let raft = raft_plan(&object_settings, args)?;
-    let mut layers = plan_layers(object, &object_settings, args, raft.is_some())?;
+    let raft = raft_plan(&object_settings, options)?;
+    let mut layers = plan_layers(object, &object_settings, options, raft.is_some())?;
     let resolution =
         Coord::from_mm(number(&object_settings, "resolution").unwrap_or(DEFAULT_RESOLUTION))?;
-    let sliced = slice_object_regions(object, &layers, resolution)
-        .with_context(|| format!("could not slice {}", object.name))?;
+    let sliced =
+        slice_object_regions(object, &layers, resolution).map_err(|source| SliceError::Object {
+            name: object.name.clone(),
+            source: Box::new(source.into()),
+        })?;
     let volumes = support_volumes(object, &object_settings, &layers, resolution)?;
     // Sliced where the object is; printed on top of the raft.
     if let Some(plan) = &raft {
@@ -1108,12 +1100,12 @@ struct RaftPlan {
 /// crossing on alternate layers, then as many interface layers as
 /// supports have on top. Its first layer has the first layer height, the
 /// rest the layer height.
-fn raft_plan(settings: &Settings, args: &SliceArgs) -> Result<Option<RaftPlan>> {
+fn raft_plan(settings: &Settings, options: &SliceOptions) -> Result<Option<RaftPlan>> {
     let count: usize = number(settings, "raft_layers").unwrap_or(0);
     if count == 0 {
         return Ok(None);
     }
-    let (layer_height, first_layer_height) = layer_heights(settings, args);
+    let (layer_height, first_layer_height) = layer_heights(settings, options);
     let (layer_height, first_layer_height) = (
         Coord::from_mm(layer_height)?,
         Coord::from_mm(first_layer_height)?,
@@ -1158,12 +1150,12 @@ fn raft_plan(settings: &Settings, args: &SliceArgs) -> Result<Option<RaftPlan>> 
 
 /// Layer height and first layer height in mm: from the command line, then
 /// the object's settings (over the project's), then the defaults.
-fn layer_heights(settings: &Settings, args: &SliceArgs) -> (f64, f64) {
-    let layer_height = args
+fn layer_heights(settings: &Settings, options: &SliceOptions) -> (f64, f64) {
+    let layer_height = options
         .layer_height
         .or_else(|| number(settings, "layer_height"))
         .unwrap_or(DEFAULT_LAYER_HEIGHT);
-    let first_layer_height = args
+    let first_layer_height = options
         .first_layer_height
         .or_else(|| number(settings, "initial_layer_print_height"))
         .unwrap_or(layer_height);
@@ -1176,11 +1168,11 @@ fn layer_heights(settings: &Settings, args: &SliceArgs) -> (f64, f64) {
 fn plan_layers(
     object: &ModelObject,
     settings: &Settings,
-    args: &SliceArgs,
+    options: &SliceOptions,
     on_raft: bool,
 ) -> Result<Vec<Layer>> {
     let setting = |key| number::<f64>(settings, key);
-    let (layer_height, first_layer_height) = layer_heights(settings, args);
+    let (layer_height, first_layer_height) = layer_heights(settings, options);
     let first_layer_height = if on_raft {
         layer_height
     } else {
@@ -1190,7 +1182,7 @@ fn plan_layers(
     let top = mesh
         .bounding_box()
         .map_or(0.0, |bounds| f64::from(bounds.max.z));
-    let layers = match args.adaptive {
+    let layers = match options.adaptive {
         Some(max_cusp_mm) => adaptive_layers(
             &mesh,
             &AdaptiveLayerSettings {
@@ -1431,7 +1423,7 @@ pub fn layer_svg(plate: &SlicedPlate, z_mm: Option<f64>) -> Result<String> {
         .map(|(_, raft)| raft)
         .collect();
     if regions.is_empty() && rafts.is_empty() {
-        bail!("no object has a layer at {z} mm");
+        return Err(SliceError::NoLayerAt(z));
     }
     let skirt = || {
         plate
@@ -1783,24 +1775,59 @@ fn push_path(svg: &mut String, polygon: &Polygon) {
 
 #[cfg(test)]
 mod tests {
-    use layerforge_core::SettingValue;
     use layerforge_core::glam::Vec3;
+    use layerforge_core::{SettingValue, TriangleMesh};
     use layerforge_path::{FuzzyMode, FuzzyNoise, FuzzyWalls, IroningType};
 
     use super::*;
-    use crate::tests::{cube_model, tetrahedron_model};
 
-    fn args() -> SliceArgs {
-        SliceArgs {
-            input: PathBuf::new(),
-            layer_height: None,
-            first_layer_height: None,
-            adaptive: None,
-            svg: None,
-            svg_z: None,
-            gcode: None,
-            plate: 1,
+    fn options() -> SliceOptions {
+        SliceOptions::default()
+    }
+
+    /// A one-object model holding `mesh` as an object named `tet`.
+    fn model(mesh: TriangleMesh) -> Model {
+        Model {
+            objects: vec![ModelObject::from_mesh("tet", mesh)],
+            ..Model::default()
         }
+    }
+
+    /// A one-object model holding a closed 6 mm tetrahedron named `tet`.
+    fn tetrahedron_model() -> Model {
+        let vertices = vec![Vec3::ZERO, Vec3::X * 6.0, Vec3::Y * 6.0, Vec3::Z * 6.0];
+        let triangles = vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+        model(TriangleMesh::new(vertices, triangles).expect("valid tetrahedron"))
+    }
+
+    /// A one-object model holding a closed 10 mm cube named `cube`.
+    fn cube_model() -> Model {
+        let size = 10.0;
+        let vertices: Vec<Vec3> = [0.0, size]
+            .iter()
+            .flat_map(|&z| {
+                [(0.0, 0.0), (size, 0.0), (size, size), (0.0, size)]
+                    .map(|(x, y)| Vec3::new(x, y, z))
+            })
+            .collect();
+        // Two triangles per face, wound anticlockwise seen from outside.
+        let triangles = vec![
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [1, 2, 6],
+            [1, 6, 5],
+            [2, 3, 7],
+            [2, 7, 6],
+            [3, 0, 4],
+            [3, 4, 7],
+        ];
+        let mut cube = model(TriangleMesh::new(vertices, triangles).expect("valid cube"));
+        cube.objects[0].name = "cube".into();
+        cube
     }
 
     #[test]
@@ -1808,15 +1835,15 @@ mod tests {
         let mut model = tetrahedron_model();
         let object = &model.objects[0];
 
-        let defaults = plan_layers(object, &model.settings, &args(), false).expect("valid");
+        let defaults = plan_layers(object, &model.settings, &options(), false).expect("valid");
         model
             .settings
             .insert("layer_height", SettingValue::Single("0.3".into()));
-        let project = plan_layers(object, &model.settings, &args(), false).expect("valid");
-        let explicit = SliceArgs {
+        let project = plan_layers(object, &model.settings, &options(), false).expect("valid");
+        let explicit = SliceOptions {
             layer_height: Some(0.5),
             first_layer_height: Some(0.4),
-            ..args()
+            ..options()
         };
         let command_line = plan_layers(object, &model.settings, &explicit, false).expect("valid");
 
@@ -1830,9 +1857,9 @@ mod tests {
     #[test]
     fn adaptive_layers_use_the_cusp_argument() {
         let model = tetrahedron_model();
-        let adaptive = SliceArgs {
+        let adaptive = SliceOptions {
             adaptive: Some(0.05),
-            ..args()
+            ..options()
         };
 
         let layers =
@@ -1849,9 +1876,9 @@ mod tests {
     #[test]
     fn invalid_heights_are_reported() {
         let model = tetrahedron_model();
-        let zero = SliceArgs {
+        let zero = SliceOptions {
             layer_height: Some(0.0),
-            ..args()
+            ..options()
         };
 
         assert!(slice_model(&model, &zero).is_err());
@@ -1859,7 +1886,7 @@ mod tests {
 
     #[test]
     fn slices_are_summarised() {
-        let slices = slice_model(&tetrahedron_model(), &args()).expect("valid");
+        let slices = slice_model(&tetrahedron_model(), &options()).expect("valid");
 
         let text = describe_slices(&slices);
 
@@ -1880,7 +1907,7 @@ mod tests {
 
     #[test]
     fn svg_draws_the_middle_layer_with_y_up() {
-        let slices = slice_model(&tetrahedron_model(), &args()).expect("valid");
+        let slices = slice_model(&tetrahedron_model(), &options()).expect("valid");
 
         let svg = layer_svg(&slices, None).expect("a layer at 3 mm");
 
@@ -1914,7 +1941,7 @@ mod tests {
             settings: dense,
         });
 
-        let slices = slice_model(&model, &args()).expect("valid");
+        let slices = slice_model(&model, &options()).expect("valid");
         let text = describe_slices(&slices);
 
         assert_eq!(
@@ -1950,7 +1977,7 @@ mod tests {
             .settings
             .insert("layer_height", SettingValue::Single("0.3".into()));
 
-        let slices = slice_model(&model, &args()).expect("valid");
+        let slices = slice_model(&model, &options()).expect("valid");
 
         assert_eq!(slices.objects[0].layers.len(), 20);
     }
@@ -1983,7 +2010,7 @@ mod tests {
         model
             .settings
             .insert("seam_position", SettingValue::Single("back".into()));
-        let slices = slice_model(&model, &args()).expect("valid");
+        let slices = slice_model(&model, &options()).expect("valid");
 
         // Every outer wall starts at its back (largest Y).
         for outer in slices.objects[0].pieces[0]
@@ -1998,13 +2025,13 @@ mod tests {
         model
             .settings
             .insert("seam_position", SettingValue::Single("front".into()));
-        assert!(slice_model(&model, &args()).is_err());
+        assert!(slice_model(&model, &options()).is_err());
     }
 
     #[test]
     fn infill_follows_the_settings() {
         let mut model = tetrahedron_model();
-        let base = slice_model(&model, &args()).expect("valid");
+        let base = slice_model(&model, &options()).expect("valid");
         let length = |slices: &SlicedPlate| -> f64 {
             slices.objects[0].pieces[0]
                 .infill
@@ -2022,7 +2049,7 @@ mod tests {
                 .insert(key, SettingValue::Single(value.into()));
         }
 
-        let slices = slice_model(&model, &args()).expect("valid");
+        let slices = slice_model(&model, &options()).expect("valid");
 
         // No sparse infill: only the solid shells are filled.
         assert!(length(&slices) < length(&base));
@@ -2240,7 +2267,7 @@ mod tests {
         model
             .settings
             .insert("thumbnails", SettingValue::Single("32x32/CR_PNG".into()));
-        let slices = slice_model(&model, &args()).expect("valid");
+        let slices = slice_model(&model, &options()).expect("valid");
         let mut out = Vec::new();
 
         let summary = write_plate_gcode(&slices, &model, &mut out).expect("writes");
@@ -2288,7 +2315,7 @@ mod tests {
     fn parts_print_with_their_own_filament() {
         let model = two_filament_blocks();
 
-        let slices = slice_model(&model, &args()).expect("valid");
+        let slices = slice_model(&model, &options()).expect("valid");
         let mut out = Vec::new();
         let summary = write_plate_gcode(&slices, &model, &mut out).expect("writes");
 
@@ -2327,7 +2354,7 @@ mod tests {
             "flush_volumes_matrix",
             SettingValue::List(vec!["0".into(), "50".into(), "80".into(), "0".into()]),
         );
-        let slices = slice_model(&model, &args()).expect("valid");
+        let slices = slice_model(&model, &options()).expect("valid");
         let mut out = Vec::new();
 
         write_plate_gcode(&slices, &model, &mut out).expect("writes");
@@ -2367,7 +2394,7 @@ mod tests {
                     .settings
                     .insert(key, SettingValue::Single(value.into()));
             }
-            let slices = slice_model(&model, &args()).expect("valid");
+            let slices = slice_model(&model, &options()).expect("valid");
             let mut out = Vec::new();
             write_plate_gcode(&slices, &model, &mut out).expect("writes");
             let text = String::from_utf8(out).expect("ASCII");
@@ -2397,7 +2424,7 @@ mod tests {
                 .settings
                 .insert(key, SettingValue::Single(value.into()));
         }
-        let slices = slice_model(&model, &args()).expect("valid");
+        let slices = slice_model(&model, &options()).expect("valid");
 
         let error = write_plate_gcode(&slices, &model, Vec::new()).expect_err("no room");
 
@@ -2412,7 +2439,7 @@ mod tests {
                 ("overhang_fan_threshold", threshold),
                 ("overhang_fan_speed", "80"),
             ]);
-            let slices = slice_model(&model, &args()).expect("valid");
+            let slices = slice_model(&model, &options()).expect("valid");
             let mut out = Vec::new();
             write_plate_gcode(&slices, &model, &mut out).expect("writes");
             String::from_utf8(out).expect("ASCII")
@@ -2439,7 +2466,7 @@ mod tests {
             // The tiny part's layers would otherwise slow everything down.
             ("slow_down_for_layer_cooling", "0"),
         ]);
-        let slices = slice_model(&model, &args()).expect("valid");
+        let slices = slice_model(&model, &options()).expect("valid");
         let mut out = Vec::new();
 
         write_plate_gcode(&slices, &model, &mut out).expect("writes");
@@ -2456,7 +2483,7 @@ mod tests {
     /// 54.7 degrees from horizontal. Supports are on, with `settings`.
     /// The G-code a model slices to.
     fn gcode_of(model: &Model) -> String {
-        let plate = slice_model(model, &args()).expect("the model slices");
+        let plate = slice_model(model, &options()).expect("the model slices");
         let mut out = Vec::new();
         write_plate_gcode(&plate, model, &mut out).expect("the G-code writes");
         String::from_utf8(out).expect("G-code is text")
@@ -2488,7 +2515,7 @@ mod tests {
                 let steep = [("support_threshold_angle", "60")];
                 upside_down_tetrahedron(&[&steep[..], scenario].concat())
             })
-            .chain([crate::tests::cube_model()]);
+            .chain([cube_model()]);
         for model in models {
             let filled = Model {
                 settings: layerforge_core::catalogue::with_defaults(&model.settings),
@@ -2587,7 +2614,7 @@ mod tests {
         // Automatic support under the whole slope, then none under a
         // blocker over the whole object.
         let auto = upside_down_tetrahedron(&[("support_threshold_angle", "60")]);
-        let everywhere = support_area(&slice_model(&auto, &args()).expect("valid"));
+        let everywhere = support_area(&slice_model(&auto, &options()).expect("valid"));
         assert!(everywhere > 0.0);
         let mut blocked = auto.clone();
         blocked.objects[0].parts.push(box_part(
@@ -2595,18 +2622,18 @@ mod tests {
             Vec3::splat(-1.0),
             Vec3::splat(7.0),
         ));
-        assert!(support_area(&slice_model(&blocked, &args()).expect("valid")) <= 0.0);
+        assert!(support_area(&slice_model(&blocked, &options()).expect("valid")) <= 0.0);
 
         // Manual: nothing at Creality's 30 degrees without enforcers, and
         // support only under the enforcer with one over the half x < 3.
         let mut manual = upside_down_tetrahedron(&[("support_type", "normal(manual)")]);
-        assert!(support_area(&slice_model(&manual, &args()).expect("valid")) <= 0.0);
+        assert!(support_area(&slice_model(&manual, &options()).expect("valid")) <= 0.0);
         manual.objects[0].parts.push(box_part(
             PartKind::SupportEnforcer,
             Vec3::new(-1.0, -1.0, -1.0),
             Vec3::new(3.0, 7.0, 7.0),
         ));
-        let enforced = slice_model(&manual, &args()).expect("valid");
+        let enforced = slice_model(&manual, &options()).expect("valid");
         let half = support_area(&enforced);
         assert!(half > 0.0 && half < everywhere, "{half} {everywhere}");
         let reach = enforced.objects[0]
@@ -2624,7 +2651,7 @@ mod tests {
         // Under a 60 degree threshold.
         let model = upside_down_tetrahedron(&[("support_threshold_angle", "60")]);
 
-        let slices = slice_model(&model, &args()).expect("slices");
+        let slices = slice_model(&model, &options()).expect("slices");
 
         let supports = &slices.objects[0].supports;
         assert_eq!(supports.len(), slices.objects[0].layers.len());
@@ -2723,7 +2750,7 @@ mod tests {
                 .insert(key, SettingValue::Single(value.into()));
         }
 
-        let plate = slice_model(&model, &args()).expect("valid");
+        let plate = slice_model(&model, &options()).expect("valid");
 
         assert_ne!(plate.objects[0].brim.loops, []);
         assert_eq!(plate.skirt.len(), 3);
@@ -2758,7 +2785,7 @@ mod tests {
                 .insert(key, SettingValue::Single(value.into()));
         }
 
-        let plate = slice_model(&model, &args()).expect("valid");
+        let plate = slice_model(&model, &options()).expect("valid");
 
         let object = &plate.objects[0];
         // Raft layers of 0.3, 0.2 and 0.2 mm, then a 0.1 mm gap.
@@ -2841,7 +2868,7 @@ mod tests {
         }
 
         let ironing = ironing_settings(&model.settings).expect("valid");
-        let slices = slice_model(&model, &args()).expect("valid");
+        let slices = slice_model(&model, &options()).expect("valid");
 
         assert_eq!(ironing.kind, IroningType::Top);
         assert!((ironing.flow_ratio - 0.12).abs() < 1e-12);
@@ -2851,7 +2878,7 @@ mod tests {
         model
             .settings
             .insert("ironing_type", SettingValue::Single("everywhere".into()));
-        assert!(slice_model(&model, &args()).is_err());
+        assert!(slice_model(&model, &options()).is_err());
     }
 
     #[test]
@@ -2861,7 +2888,7 @@ mod tests {
             .settings
             .insert("wall_loops", SettingValue::Single("1".into()));
 
-        let slices = slice_model(&model, &args()).expect("valid");
+        let slices = slice_model(&model, &options()).expect("valid");
 
         assert!(
             slices.objects[0].pieces[0]
@@ -2874,7 +2901,7 @@ mod tests {
 
     #[test]
     fn svg_above_every_object_is_an_error() {
-        let slices = slice_model(&tetrahedron_model(), &args()).expect("valid");
+        let slices = slice_model(&tetrahedron_model(), &options()).expect("valid");
 
         assert!(layer_svg(&slices, Some(50.0)).is_err());
     }
@@ -2889,7 +2916,7 @@ mod tests {
                 ));
         }
 
-        let slices = slice_model(&model, &args()).expect("valid");
+        let slices = slice_model(&model, &options()).expect("valid");
 
         assert!(describe_slices(&slices).contains("No layers"));
     }

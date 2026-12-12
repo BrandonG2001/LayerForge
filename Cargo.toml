@@ -18,6 +18,7 @@ layerforge-core = { path = "crates/layerforge-core", version = "0.1.0" }
 layerforge-gcode = { path = "crates/layerforge-gcode", version = "0.1.0" }
 layerforge-io = { path = "crates/layerforge-io", version = "0.1.0" }
 layerforge-path = { path = "crates/layerforge-path", version = "0.1.0" }
+layerforge-slicer = { path = "crates/layerforge-slicer", version = "0.1.0" }
 anyhow = "1.0.100"
 # Thumbnails in G-code are written as base64 text.
 base64 = "0.22"

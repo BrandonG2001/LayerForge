@@ -1,0 +1,18 @@
+[package]
+name = "layerforge-slicer"
+description = "Turns a LayerForge model into layers, toolpaths and G-code"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+layerforge-core.workspace = true
+layerforge-gcode.workspace = true
+layerforge-path.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

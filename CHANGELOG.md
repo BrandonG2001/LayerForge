@@ -8,6 +8,26 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Layer preview:
+  - **Desktop interface:** Slice plate (Ctrl+R) slices the active plate in
+    the background and opens the new Preview tab. It shows the printed
+    lines as shaded tubes, as wide and tall as they print.
+    - A layer slider (or Up and Down) picks the top layer. A move slider
+      (or Left and Right) steps the nozzle through that layer, showing the
+      G-code line it has reached.
+    - Lines can be coloured by feature, speed, flow or line width. Each
+      feature can be hidden, and "This layer only" leaves out the layers
+      below. The legend also gives the print time and filament.
+    - File > Export G-code saves the sliced plate. The legend warns when
+      the plate has changed since slicing.
+  - **G-code:** `layerforge_gcode::read_toolpaths` reads G-code back into
+    printed moves by layer. Each move has its width (from the plastic it
+    pushes out), speed, flow, feature and source line. It understands
+    absolute and relative positions and extrusion, and arcs. It reads a
+    56 MB file in about 135 ms.
+- **New crate:** `layerforge-slicer` holds the slicing pipeline that was
+  inside the command line, so the window can slice too. It has its own
+  `SliceError` and takes `SliceOptions` for layer-height overrides.
 - Settings panels:
   - **Desktop interface:** a Settings panel on the right shows the
     project's printer, filament and process settings by group.
