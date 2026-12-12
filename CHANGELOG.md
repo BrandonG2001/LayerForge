@@ -8,6 +8,20 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Background slicing with progress and cancel:
+  - **Desktop interface:** while a plate slices, the tool bar shows a
+    progress bar with the current stage (slicing layers, finding
+    surfaces, walls and infill, supports, writing G-code). Cancel, or
+    Escape, stops slicing and keeps the last preview. Opening another
+    file also cancels a slice in progress.
+  - **Slicer:** `SliceMonitor` is shared between the slicing thread and
+    whoever watches it. `slice_model` and `write_plate_gcode` take one.
+    They report progress at each stage of each object and at each layer
+    planned, and stop with the new `SliceError::Cancelled` once it is
+    cancelled. Objects count by triangle count. The stage shares were
+    measured on a detailed model: two thirds slicing, a quarter planning
+    moves, the rest writing.
+
 - Layer preview:
   - **Desktop interface:** Slice plate (Ctrl+R) slices the active plate in
     the background and opens the new Preview tab. It shows the printed
@@ -70,6 +84,11 @@ All notable changes to this project are documented here. The format follows
     `layerforge_core::plate_origin` gives the shift.
   - **Command line:** `layerforge slice --plate N` slices one plate of a
     project (plate 1 by default), not every object on top of each other.
+
+### Changed
+
+- **Slicer:** `slice_model` and `write_plate_gcode` take a `&SliceMonitor`
+  as their last argument; pass `&SliceMonitor::default()` to ignore it.
 
 ### Fixed
 

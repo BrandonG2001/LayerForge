@@ -11,7 +11,7 @@ use layerforge_core::{
     Model, ModelObject, ObjectPart, PartKind, Plate, RepairReport, TriangleMesh,
 };
 use layerforge_slicer::{
-    SliceOptions, SlicedPlate, describe_slices, gcode_notes, layer_svg, slice_model,
+    SliceMonitor, SliceOptions, SlicedPlate, describe_slices, gcode_notes, layer_svg, slice_model,
     write_plate_gcode,
 };
 
@@ -127,7 +127,7 @@ fn main() -> Result<()> {
             let mut model = plate_model(load(&args.input)?, args.plate)?;
             // What the settings panel shows for anything left unset.
             model.settings = layerforge_core::catalogue::with_defaults(&model.settings);
-            let slices = slice_model(&model, &args.options())?;
+            let slices = slice_model(&model, &args.options(), &SliceMonitor::default())?;
             if let Some(path) = &args.svg {
                 fs::write(path, layer_svg(&slices, args.svg_z)?)
                     .with_context(|| format!("could not write {}", path.display()))?;
@@ -148,7 +148,7 @@ fn main() -> Result<()> {
 fn write_gcode(slices: &SlicedPlate, model: &Model, path: &Path) -> Result<String> {
     let file =
         fs::File::create(path).with_context(|| format!("could not create {}", path.display()))?;
-    let summary = write_plate_gcode(slices, model, file)
+    let summary = write_plate_gcode(slices, model, file, &SliceMonitor::default())
         .with_context(|| format!("could not write {}", path.display()))?;
     let mut report = format!(
         "G-code: {} layers, about {}, {:.2} m ({:.1} g) of filament, {:.1} m printed, \

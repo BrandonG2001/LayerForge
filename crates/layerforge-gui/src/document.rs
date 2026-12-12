@@ -1183,7 +1183,8 @@ mod tests {
         assert_eq!(model.settings.first("layer_height"), Some("0.2"));
         assert_eq!(document.plate_model(2), Model::default());
 
-        let sliced = crate::slicing::slice(&model).expect("the cube slices");
+        let sliced = crate::slicing::slice(&model, &layerforge_slicer::SliceMonitor::default())
+            .expect("the cube slices");
         // 10 mm of 0.2 mm layers.
         assert_eq!(sliced.toolpaths.layers.len(), 50);
         assert_eq!(sliced.summary.layers, 50);

@@ -30,6 +30,9 @@ pub enum SliceError {
         #[source]
         source: Box<SliceError>,
     },
+    /// The slice was cancelled through its [`crate::SliceMonitor`].
+    #[error("slicing was cancelled")]
+    Cancelled,
     /// A layer was asked for at a height no object reaches.
     #[error("no object has a layer at {0} mm")]
     NoLayerAt(f64),

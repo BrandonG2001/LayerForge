@@ -43,6 +43,8 @@ const REDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y)
 const REDO_SHIFTED: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z);
 const SLICE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::R);
+/// Width of the tool bar's slicing progress bar, in points.
+const PROGRESS_WIDTH: f32 = 220.0;
 /// Width of the preview's legend, in points.
 const LEGEND_WIDTH: f32 = 230.0;
 /// Room the preview's sliders keep from the 3D view's edges, in points.
@@ -234,6 +236,16 @@ impl LayerForgeApp {
         self.slicing = Some(Slicing::start(model, self.plate, document.revision(), ctx));
     }
 
+    /// Stop slicing, if a plate is being sliced; the last preview stays.
+    pub fn cancel_slicing(&mut self) {
+        // `take` empties the slot and hands back what was in it; dropping
+        // the handle discards whatever the worker still sends.
+        if let Some(slicing) = self.slicing.take() {
+            slicing.cancel();
+            self.status = "Slicing cancelled.".into();
+        }
+    }
+
     /// Save the last slice's G-code.
     ///
     /// # Arguments
@@ -395,14 +407,19 @@ impl LayerForgeApp {
     }
 
     /// Tool keys (M, R, S), arrange (A), orient (O), undo and redo, and
-    /// slicing (Ctrl+R); in the preview, the arrow keys step through
-    /// layers (up and down) and moves (left and right).
+    /// slicing (Ctrl+R, Escape to cancel); in the preview, the arrow keys
+    /// step through layers (up and down) and moves (left and right).
     fn keyboard(&mut self, ctx: &Context) {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
         if ctx.input_mut(|input| input.consume_shortcut(&SLICE)) {
             self.slice_plate(ctx);
+        }
+        if self.slicing.is_some()
+            && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.cancel_slicing();
         }
         if self.mode == Mode::Preview {
             self.preview_keys(ctx);
@@ -545,6 +562,8 @@ impl LayerForgeApp {
 
     /// Make a freshly read model the open one, and frame it.
     fn show_loaded(&mut self, path: PathBuf, loaded: Loaded) {
+        // A slice of the old model is no use; its status is replaced below.
+        self.cancel_slicing();
         if let Some(renderer) = &mut self.renderer {
             renderer.set_mesh(&loaded.vertices);
         }
@@ -558,7 +577,6 @@ impl LayerForgeApp {
         self.drag = None;
         self.plate = 0;
         self.mode = Mode::Prepare;
-        self.slicing = None;
         self.preview = None;
         if let Some(renderer) = &mut self.renderer {
             renderer.clear_paths();
@@ -790,13 +808,30 @@ impl LayerForgeApp {
             }
             self.plate_bar(ui);
             ui.separator();
-            let slice =
-                egui::Button::new("Slice plate").shortcut_text(ui.ctx().format_shortcut(&SLICE));
-            if ui
-                .add_enabled(open && self.slicing.is_none(), slice)
-                .clicked()
-            {
-                self.slice_plate(ui.ctx());
+            if let Some(slicing) = &self.slicing {
+                let progress = slicing.progress();
+                ui.add(
+                    egui::ProgressBar::new(progress)
+                        .desired_width(PROGRESS_WIDTH)
+                        .text(format!(
+                            "{} {:.0}%",
+                            slicing.stage().label(),
+                            progress * 100.0
+                        )),
+                );
+                if ui
+                    .button("Cancel")
+                    .on_hover_text("Stop slicing (Escape)")
+                    .clicked()
+                {
+                    self.cancel_slicing();
+                }
+            } else {
+                let slice = egui::Button::new("Slice plate")
+                    .shortcut_text(ui.ctx().format_shortcut(&SLICE));
+                if ui.add_enabled(open, slice).clicked() {
+                    self.slice_plate(ui.ctx());
+                }
             }
         });
     }

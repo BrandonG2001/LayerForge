@@ -755,3 +755,24 @@ fn slicing_shows_the_layer_preview_to_step_through_and_export() {
     harness.run();
     harness.get_by_label_contains("slice it again");
 }
+
+#[test]
+fn slicing_shows_its_progress_and_escape_cancels_it() {
+    let file = TemporaryFile::new("layerforge-gui-ui-cancel.stl", &cube_stl());
+    let mut harness = with_cube(&file);
+
+    harness.key_press_modifiers(Modifiers::COMMAND, egui::Key::R);
+    // The key starts slicing; the tool bar then offers Cancel.
+    harness.step();
+    assert!(harness.state().is_slicing());
+    harness.get_by_label("Cancel");
+    // Escape is read before the finished slice would be, so it always
+    // cancels.
+    harness.key_press(egui::Key::Escape);
+    harness.step();
+
+    assert!(!harness.state().is_slicing());
+    assert_eq!(harness.state().status(), "Slicing cancelled.");
+    assert!(harness.state().preview().is_none());
+    harness.get_by_label_contains("Slice plate");
+}
