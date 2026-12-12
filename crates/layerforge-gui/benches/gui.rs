@@ -1,5 +1,5 @@
 //! Benchmarks for the interface's heavy steps: turning a model into GPU
-//! vertices, and a whole frame of the window.
+//! vertices, picking, orienting, arranging, and a whole frame of the window.
 
 use std::hint::black_box;
 
@@ -7,9 +7,11 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use eframe::egui::vec2;
 use egui_kittest::Harness;
 use layerforge_core::glam::Affine3A;
-use layerforge_core::glam::Vec3;
+use layerforge_core::glam::{Quat, Vec2, Vec3};
 use layerforge_core::{Model, ModelObject, TriangleMesh};
 use layerforge_gui::LayerForgeApp;
+use layerforge_gui::arrange::{SPACING, arrange};
+use layerforge_gui::orient::best_tilt;
 use layerforge_gui::pick::{Ray, pick};
 use layerforge_gui::scene::{bed_lines, model_vertices};
 
@@ -57,6 +59,22 @@ fn bench_scene(criterion: &mut Criterion) {
     };
     criterion.bench_function("pick_1m_triangles", |bencher| {
         bencher.iter(|| pick(black_box(&model), &[Affine3A::IDENTITY], black_box(&ray)));
+    });
+    let sphere_mesh = &model.objects[0].parts[0].mesh;
+    criterion.bench_function("orient_1m_triangles", |bencher| {
+        bencher.iter(|| best_tilt(black_box(&[sphere_mesh]), Quat::IDENTITY));
+    });
+    // A hundred parts of mixed sizes on a 350 mm bed.
+    let sizes: Vec<Vec2> = (0..100u8)
+        .map(|index| {
+            Vec2::new(
+                10.0 + f32::from(index % 7) * 4.0,
+                8.0 + f32::from(index % 5) * 5.0,
+            )
+        })
+        .collect();
+    criterion.bench_function("arrange_100_objects", |bencher| {
+        bencher.iter(|| arrange(black_box(&sizes), [0.0, 0.0, 350.0, 350.0], SPACING));
     });
     criterion.bench_function("bed_lines_350mm", |bencher| {
         bencher.iter(|| bed_lines(black_box([0.0, 0.0, 350.0, 350.0])));

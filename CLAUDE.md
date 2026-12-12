@@ -70,7 +70,8 @@ shared doc: https://claude.ai/artifact/NhPAKYkzruEU42a7NVySnt. Tick items there 
       gray), Ctrl+scroll UI zoom, egui_kittest UI tests
 - [x] Phase 7: plate view orbit, pan and zoom; object list selection
 - [x] Phase 7: pick objects in the view, move/rotate/scale gizmos, save as 3MF or STL
-- [ ] Phase 7: multiple plates, auto-arrange (place loose imports on the bed), auto-orient
+- [x] Phase 7: auto-arrange (place loose imports on the bed), auto-orient
+- [ ] Phase 7: multiple plates
 - [ ] Phase 7: settings panels with search, simple and advanced modes
 - [ ] Phase 7: layer preview (slider, feature colours, speed and flow, G-code scrubbing)
 - [ ] Phase 7: background slicing with progress and cancel

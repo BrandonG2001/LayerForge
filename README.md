@@ -35,6 +35,9 @@ To arrange the plate:
 - Drag an object to move it across the bed.
 - Pick a tool from the tool bar or with a key: Move (M), Rotate (R) or Scale (S).
 - Drag that tool's handles: the arrows move along X or Y, the ring turns about the vertical, and the square scales evenly.
+- Arrange (A) lays every object out on the bed without overlaps, 6 mm apart.
+- Orient (O) turns the selected object, or every object when none is selected, the best way up: least overhang, most of it flat on the bed.
+- A loose model (one that floats above, sinks into or lies off the bed, as most STLs do) is placed on the bed when it opens; a project already on the bed is left as saved.
 - Ctrl+Z undoes a change; Ctrl+Y or Ctrl+Shift+Z redoes it.
 - File > Save as writes the arranged plate as a 3MF project or an STL mesh.
 
