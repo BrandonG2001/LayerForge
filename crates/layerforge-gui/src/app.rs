@@ -10,7 +10,7 @@ use eframe::egui::{
 };
 use eframe::egui_wgpu::RenderState;
 use layerforge_core::glam::{Affine3A, Mat4, Vec2, Vec3};
-use layerforge_core::{Aabb, DEFAULT_BED, Model, Plate};
+use layerforge_core::{Aabb, DEFAULT_BED, Model, Plate, Settings};
 use layerforge_io::IoError;
 
 use crate::camera::OrbitCamera;
@@ -21,6 +21,7 @@ use crate::loader::{Loaded, Loading};
 use crate::pick::{Ray, pick};
 use crate::placement::Placement;
 use crate::scene::{bed_lines, model_vertices, view_bounds};
+use crate::settings_panel::SettingsPanel;
 use crate::theme::Theme;
 
 /// The smallest and largest interface zoom Ctrl+scroll reaches.
@@ -29,6 +30,8 @@ pub const ZOOM_RANGE: (f32, f32) = (0.5, 3.0);
 const MODEL_EXTENSIONS: [&str; 5] = ["3mf", "stl", "obj", "step", "stp"];
 /// The object list's least width, in points.
 const OBJECT_PANEL_WIDTH: f32 = 220.0;
+/// The settings panel's least width, in points.
+const SETTINGS_PANEL_WIDTH: f32 = 340.0;
 /// Width of the selected object's plate chooser, in points.
 const PLATE_CHOOSER_WIDTH: f32 = 110.0;
 const UNDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
@@ -45,6 +48,7 @@ pub struct LayerForgeApp {
     document: Option<Document>,
     /// The plate arranging and orienting work on.
     plate: usize,
+    settings_panel: SettingsPanel,
     loading: Option<Loading>,
     selected: Option<usize>,
     tool: Tool,
@@ -80,6 +84,7 @@ impl LayerForgeApp {
             camera: OrbitCamera::default(),
             document: None,
             plate: 0,
+            settings_panel: SettingsPanel::default(),
             loading: None,
             selected: None,
             tool: Tool::default(),
@@ -123,6 +128,12 @@ impl LayerForgeApp {
     #[must_use]
     pub fn placement(&self, object: usize) -> Option<Placement> {
         self.document.as_ref()?.placement(object)
+    }
+
+    /// The open model's print settings.
+    #[must_use]
+    pub fn settings(&self) -> Option<&Settings> {
+        self.document.as_ref().map(Document::settings)
     }
 
     /// The open model's plates, each with the objects on it.
@@ -256,6 +267,19 @@ impl LayerForgeApp {
             .default_size(OBJECT_PANEL_WIDTH)
             .min_size(OBJECT_PANEL_WIDTH)
             .show(ui, |ui| self.object_list(ui));
+        // As wide as its widest editor at least, so editing never widens it
+        // and shifts the 3D view.
+        let changed = Panel::right("settings")
+            .default_size(SETTINGS_PANEL_WIDTH)
+            .min_size(SETTINGS_PANEL_WIDTH)
+            .show(ui, |ui| {
+                self.settings_panel.show(ui, self.document.as_mut())
+            })
+            .inner;
+        if changed {
+            // The bed's shape may have changed.
+            self.refresh_plates();
+        }
         CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.viewport(ui));

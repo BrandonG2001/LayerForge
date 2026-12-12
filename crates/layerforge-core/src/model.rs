@@ -131,6 +131,19 @@ impl Settings {
         self.values.insert(key.into(), value)
     }
 
+    /// Remove a setting.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - Setting name.
+    ///
+    /// # Returns
+    ///
+    /// The value it had, if it was present.
+    pub fn remove(&mut self, key: &str) -> Option<SettingValue> {
+        self.values.remove(key)
+    }
+
     /// Add or replace every setting of `overrides`.
     ///
     /// # Arguments

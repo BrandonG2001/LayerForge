@@ -2454,6 +2454,63 @@ mod tests {
 
     /// The 6 mm tetrahedron flipped point down: its sloping face leans
     /// 54.7 degrees from horizontal. Supports are on, with `settings`.
+    /// The G-code a model slices to.
+    fn gcode_of(model: &Model) -> String {
+        let plate = slice_model(model, &args()).expect("the model slices");
+        let mut out = Vec::new();
+        write_plate_gcode(&plate, model, &mut out).expect("the G-code writes");
+        String::from_utf8(out).expect("G-code is text")
+    }
+
+    #[test]
+    fn the_catalogues_defaults_slice_as_leaving_settings_out_does() {
+        // Supports are on in each, under the tetrahedron's slopes at a 60
+        // degree threshold; the scenarios turn on the features whose
+        // settings would otherwise go unused.
+        let scenarios: [&[(&str, &str)]; 8] = [
+            &[],
+            &[("support_type", "tree(auto)")],
+            &[("brim_type", "outer_only"), ("skirt_loops", "2")],
+            &[("raft_layers", "2")],
+            &[("ironing_type", "top"), ("top_shell_layers", "1")],
+            &[("fuzzy_skin", "external")],
+            &[("wall_generator", "classic"), ("seam_slope_type", "all")],
+            &[
+                ("enable_overhang_speed", "1"),
+                ("reduce_crossing_wall", "1"),
+                ("enable_arc_fitting", "1"),
+                ("default_acceleration", "5000"),
+            ],
+        ];
+        let models = scenarios
+            .iter()
+            .map(|scenario| {
+                let steep = [("support_threshold_angle", "60")];
+                upside_down_tetrahedron(&[&steep[..], scenario].concat())
+            })
+            .chain([crate::tests::cube_model()]);
+        for model in models {
+            let filled = Model {
+                settings: layerforge_core::catalogue::with_defaults(&model.settings),
+                ..model.clone()
+            };
+
+            let (bare, full) = (gcode_of(&model), gcode_of(&filled));
+
+            // The first line that differs, rather than two whole files.
+            let difference = bare
+                .lines()
+                .zip(full.lines())
+                .enumerate()
+                .find(|(_, (a, b))| a != b);
+            assert!(
+                bare == full,
+                "{:?}: first difference {difference:?}",
+                model.settings
+            );
+        }
+    }
+
     fn upside_down_tetrahedron(settings: &[(&str, &str)]) -> Model {
         let vertices = vec![
             Vec3::new(0.0, 0.0, 6.0),

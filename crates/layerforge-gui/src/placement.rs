@@ -7,7 +7,7 @@
 //! GPU show a drag by changing one matrix.
 
 use layerforge_core::glam::{Affine3A, Quat, Vec3};
-use layerforge_core::{Aabb, Model, Plate};
+use layerforge_core::{Aabb, Model, Plate, SettingValue};
 
 /// The smallest and largest scale a drag may reach.
 pub const SCALE_RANGE: (f32, f32) = (0.01, 100.0);
@@ -197,14 +197,37 @@ pub struct PlateChange {
     pub after: Vec<Plate>,
 }
 
+/// One project setting before and after an edit; `None` is unset.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettingChange {
+    /// The setting's key.
+    pub key: String,
+    /// Its value before.
+    pub before: Option<SettingValue>,
+    /// Its value after.
+    pub after: Option<SettingValue>,
+}
+
 /// Changes made together, undone and redone together: one drag, every
-/// object an arrange moved and the plates it added, or a plate added.
+/// object an arrange moved and the plates it added, a plate added, or a
+/// setting changed.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Edit {
     /// The placement changes, at most one per object.
     pub changes: Vec<Change>,
     /// The plates' change, if they changed.
     pub plates: Option<PlateChange>,
+    /// The setting's change, if one changed.
+    pub setting: Option<SettingChange>,
+}
+
+impl Edit {
+    /// The setting change, when that is all the edit is.
+    fn only_setting(&self) -> Option<&SettingChange> {
+        self.setting
+            .as_ref()
+            .filter(|_| self.changes.is_empty() && self.plates.is_none())
+    }
 }
 
 /// The edits that can be undone, and those undone that can be redone.
@@ -222,14 +245,37 @@ impl History {
     /// # Arguments
     ///
     /// * `edit` - The edit.
+    ///
+    /// Changes to one setting in a row join into one edit, so typing a
+    /// value or dragging it undoes in one step.
     pub fn record(&mut self, mut edit: Edit) {
         edit.changes.retain(|change| change.before != change.after);
         // `take_if` empties the option when the closure says so, like
         // popping a value that turns out to be a no-op.
         edit.plates.take_if(|plates| plates.before == plates.after);
-        if !edit.changes.is_empty() || edit.plates.is_some() {
+        edit.setting
+            .take_if(|setting| setting.before == setting.after);
+        if edit.changes.is_empty() && edit.plates.is_none() && edit.setting.is_none() {
+            return;
+        }
+        self.redo.clear();
+        let joins = self.undo.last().is_some_and(|last| {
+            last.only_setting()
+                .zip(edit.only_setting())
+                .is_some_and(|(last, new)| last.key == new.key)
+        });
+        if !joins {
             self.undo.push(edit);
-            self.redo.clear();
+            return;
+        }
+        if let (Some(joined), Some(new)) = (
+            self.undo.last_mut().and_then(|last| last.setting.as_mut()),
+            edit.setting,
+        ) {
+            joined.after = new.after;
+            if joined.before == joined.after {
+                self.undo.pop();
+            }
         }
     }
 
@@ -376,6 +422,35 @@ mod tests {
     }
 
     #[test]
+    fn edits_of_one_setting_in_a_row_join_and_cancel_out() {
+        let value = |text: &str| Some(SettingValue::Single(text.into()));
+        let set = |key: &str, before, after| Edit {
+            setting: Some(SettingChange {
+                key: key.into(),
+                before,
+                after,
+            }),
+            ..Edit::default()
+        };
+        let mut history = History::default();
+
+        history.record(set("wall_loops", None, value("3")));
+        history.record(set("wall_loops", value("3"), value("4")));
+        history.record(set("layer_height", None, value("0.1")));
+
+        assert_eq!(
+            history.undo(),
+            Some(&set("layer_height", None, value("0.1")))
+        );
+        assert_eq!(history.undo(), Some(&set("wall_loops", None, value("4"))));
+        assert!(!history.can_undo());
+        // Back where it started: the joined edit drops out.
+        history.redo();
+        history.record(set("wall_loops", value("4"), None));
+        assert!(!history.can_undo());
+    }
+
+    #[test]
     fn undo_and_redo_walk_whole_edits_and_a_new_edit_drops_the_redo() {
         let mut history = History::default();
         let moved = Placement {
@@ -389,7 +464,7 @@ mod tests {
         };
         let both = Edit {
             changes: vec![change(0), change(1)],
-            plates: None,
+            ..Edit::default()
         };
         history.record(both.clone());
         // Nothing changes: not recorded.
@@ -403,6 +478,7 @@ mod tests {
                 before: vec![Plate::default()],
                 after: vec![Plate::default()],
             }),
+            setting: None,
         });
 
         assert!(history.can_undo());
@@ -412,11 +488,11 @@ mod tests {
         history.undo();
         // Adding a plate is an edit of its own.
         let added = Edit {
-            changes: Vec::new(),
             plates: Some(PlateChange {
                 before: vec![Plate::default()],
                 after: vec![Plate::default(); 2],
             }),
+            ..Edit::default()
         };
         history.record(added.clone());
         assert!(!history.can_redo());

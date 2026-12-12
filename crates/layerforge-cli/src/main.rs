@@ -81,7 +81,9 @@ fn main() -> Result<()> {
             )
         }
         Command::Slice(args) => {
-            let model = plate_model(load(&args.input)?, args.plate)?;
+            let mut model = plate_model(load(&args.input)?, args.plate)?;
+            // What the settings panel shows for anything left unset.
+            model.settings = layerforge_core::catalogue::with_defaults(&model.settings);
             let slices = slice::slice_model(&model, &args)?;
             if let Some(path) = &args.svg {
                 fs::write(path, slice::layer_svg(&slices, args.svg_z)?)

@@ -618,3 +618,55 @@ fn plates_sit_side_by_side_and_arrange_works_on_the_active_one() {
     harness.run();
     assert_eq!(harness.state().plates().len(), 3);
 }
+
+#[test]
+fn the_settings_panel_switches_views_searches_and_undoes_an_edit() {
+    use egui::accesskit::Role;
+
+    let file = TemporaryFile::new("layerforge-gui-ui-settings.stl", &cube_stl());
+    let mut harness = with_cube(&file);
+
+    // The simple view of the process settings leaves the finer ones out.
+    harness.get_by_role_and_label(Role::SpinButton, "Layer height");
+    assert!(harness.query_by_label("Resolution").is_none());
+    harness.get_by_label("Advanced").click();
+    harness.run();
+    harness.get_by_role_and_label(Role::SpinButton, "Resolution");
+
+    harness.get_by_label("Printer").click();
+    harness.run();
+    harness.get_by_role_and_label(Role::SpinButton, "Retraction length");
+
+    // A search spans every section and leaves only what matches.
+    // The search box is the first text input, above the settings.
+    harness
+        .get_all_by_role(Role::TextInput)
+        .next()
+        .expect("the panel has a search box")
+        .click();
+    harness.run();
+    harness
+        .get_all_by_role(Role::TextInput)
+        .next()
+        .expect("the panel has a search box")
+        .type_text("enable_support");
+    harness.run();
+    assert!(harness.query_by_label("Retraction length").is_none());
+
+    harness
+        .get_by_role_and_label(Role::CheckBox, "Supports")
+        .click();
+    harness.run();
+    let enabled = |harness: &Harness<'static, LayerForgeApp>| {
+        harness
+            .state()
+            .settings()
+            .and_then(|settings| settings.first("enable_support"))
+            .map(str::to_owned)
+    };
+    assert_eq!(enabled(&harness).as_deref(), Some("1"));
+
+    harness.key_press_modifiers(Modifiers::COMMAND, egui::Key::Z);
+    harness.run();
+    assert_eq!(enabled(&harness), None);
+}

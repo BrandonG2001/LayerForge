@@ -9,14 +9,18 @@
 use std::path::{Path, PathBuf};
 
 use layerforge_core::glam::{Affine3A, Vec2, Vec3};
-use layerforge_core::{Aabb, Model, PartKind, Plate, TriangleMesh, plate_origin};
+use layerforge_core::{
+    Aabb, Model, PartKind, Plate, SettingValue, Settings, TriangleMesh, plate_origin,
+};
 use layerforge_io::{IoError, write_model};
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 
 use crate::arrange::{SPACING, arrange};
 use crate::loader::{Loaded, ObjectSummary};
 use crate::orient::best_tilt;
-use crate::placement::{Change, Edit, History, Placement, PlateChange, placed_model};
+use crate::placement::{
+    Change, Edit, History, Placement, PlateChange, SettingChange, placed_model,
+};
 
 /// How far, in mm, an object may sit off the bed's surface or past its
 /// edge and still count as on the bed.
@@ -98,6 +102,32 @@ impl Document {
     #[must_use]
     pub fn objects(&self) -> &[ObjectSummary] {
         &self.objects
+    }
+
+    /// The project's print settings.
+    #[must_use]
+    pub fn settings(&self) -> &Settings {
+        &self.model.settings
+    }
+
+    /// Set or unset a project setting, as an edit; edits of one setting in
+    /// a row undo together. Changing the bed's shape moves the plates.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The setting's key.
+    /// * `value` - Its new value, or `None` to unset it so the default
+    ///   applies.
+    pub fn set_setting(&mut self, key: &str, value: Option<SettingValue>) {
+        let before = self.write_setting(key, value.clone());
+        self.history.record(Edit {
+            setting: Some(SettingChange {
+                key: key.to_owned(),
+                before,
+                after: value,
+            }),
+            ..Edit::default()
+        });
     }
 
     /// The bed every plate has, `[low_x, low_y, high_x, high_y]` in mm.
@@ -463,7 +493,8 @@ impl Document {
     /// # Returns
     ///
     /// The first object whose placement the edit changed. `None` when
-    /// there was nothing to undo, or the edit changed only plates.
+    /// there was nothing to undo, or the edit changed only plates or a
+    /// setting.
     pub fn undo(&mut self) -> Option<usize> {
         let edit = self.history.undo()?;
         for change in &edit.changes {
@@ -472,7 +503,11 @@ impl Document {
         if let Some(plates) = &edit.plates {
             self.plates.clone_from(&plates.before);
         }
-        edit.changes.first().map(|change| change.object)
+        let first = edit.changes.first().map(|change| change.object);
+        if let Some(setting) = edit.setting.clone() {
+            self.write_setting(&setting.key, setting.before);
+        }
+        first
     }
 
     /// Make the last undone edit again.
@@ -480,7 +515,8 @@ impl Document {
     /// # Returns
     ///
     /// The first object whose placement the edit changed. `None` when
-    /// there was nothing to redo, or the edit changed only plates.
+    /// there was nothing to redo, or the edit changed only plates or a
+    /// setting.
     pub fn redo(&mut self) -> Option<usize> {
         let edit = self.history.redo()?;
         for change in &edit.changes {
@@ -489,7 +525,11 @@ impl Document {
         if let Some(plates) = &edit.plates {
             self.plates.clone_from(&plates.after);
         }
-        edit.changes.first().map(|change| change.object)
+        let first = edit.changes.first().map(|change| change.object);
+        if let Some(setting) = edit.setting.clone() {
+            self.write_setting(&setting.key, setting.after);
+        }
+        first
     }
 
     /// The undo and redo lists.
@@ -514,6 +554,18 @@ impl Document {
         let mut placed = placed_model(&self.model, &transforms);
         placed.plates.clone_from(&self.plates);
         write_model(path, &placed)
+    }
+
+    /// Set or unset a setting without recording it, keeping the bed in
+    /// step; returns the value it had.
+    fn write_setting(&mut self, key: &str, value: Option<SettingValue>) -> Option<SettingValue> {
+        let settings = &mut self.model.settings;
+        let before = match value {
+            Some(value) => settings.insert(key, value),
+            None => settings.remove(key),
+        };
+        self.bed = settings.bed_bounds();
+        before
     }
 
     /// Where a plate sits in the 3D view, from the first.
@@ -559,7 +611,11 @@ impl Document {
             before: std::mem::replace(&mut self.plates, after.clone()),
             after,
         });
-        self.history.record(Edit { changes, plates });
+        self.history.record(Edit {
+            changes,
+            plates,
+            setting: None,
+        });
     }
 
     /// A plate's objects with vertices moved to their packed spots on the
@@ -995,6 +1051,40 @@ mod tests {
         assert_eq!(saved.plates[1].objects, [1]);
         let corner = saved.objects[1].parts[0].mesh.vertices()[0];
         assert!(corner.distance(Vec3::new(30.0, 0.0, 0.0)) < 1e-4);
+    }
+
+    #[test]
+    fn a_setting_edit_undoes_and_a_new_bed_moves_the_plates() {
+        let mut document = document(vec![cube_at(0.0)]);
+        let single = |text: &str| Some(SettingValue::Single(text.into()));
+        let bed = |size: &str| {
+            Some(SettingValue::List(
+                [
+                    "0x0",
+                    &format!("{size}x0"),
+                    &format!("{size}x{size}"),
+                    &format!("0x{size}"),
+                ]
+                .map(str::to_owned)
+                .to_vec(),
+            ))
+        };
+
+        document.set_setting("wall_loops", single("3"));
+        document.set_setting("wall_loops", single("4"));
+        document.set_setting("printable_area", bed("300"));
+
+        assert_eq!(document.bed(), [0.0, 0.0, 300.0, 300.0]);
+        assert_eq!(document.plate_bed(0)[2], 300.0);
+        assert_eq!(document.undo(), None);
+        assert_eq!(document.bed(), [0.0, 0.0, 220.0, 220.0]);
+        document.undo();
+        assert_eq!(document.settings().first("wall_loops"), None);
+        assert!(!document.history().can_undo());
+        document.redo();
+        assert_eq!(document.settings().first("wall_loops"), Some("4"));
+        document.set_setting("wall_loops", None);
+        assert_eq!(document.settings().first("wall_loops"), None);
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! files. Slicing works in fixed-point integer coordinates ([`Coord`]) so
 //! polygon clipping and offsetting are exact and repeatable.
 
+pub mod catalogue;
 mod coord;
 mod cut;
 mod error;
